@@ -67,6 +67,8 @@ from swerve_core import WallDist  # noqa: E402  (vendored)
 from planner_driver_core import PlanDriver, PlanDriverParams  # noqa: E402  (vendored)
 from map_core import lane_room, load_map  # noqa: E402  (vendored)
 from guard_lite import guard_lite  # noqa: E402
+import physical_path_guard as _g  # noqa: E402  (27 Dec AC: brake-table length for the planner's guard pre-check)
+ppg_load_brake_table = _g.load_brake_table
 from motion_core import MovingParams  # noqa: E402  (vendored)
 from off_map_core import OffMapDetector, OffMapParams  # noqa: E402  (vendored)
 
@@ -98,7 +100,8 @@ STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 FTG_KEYS = tuple(k for k in rd.DEFAULTS if k.startswith('ftg_') and k != 'ftg_unknown_speed_mps')
 MPC_KEYS = ('controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
             'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s',
-            'mpc_steer_gain', 'mpc_steer_gain_right')      # 25 Dec: Zaid's steering gains (1.0 / 0.0 = off, as in the PP driver)
+            'mpc_steer_gain', 'mpc_steer_gain_right',      # 25 Dec: Zaid's steering gains (1.0 / 0.0 = off, as in the PP driver)
+            'mpc_play_rad', 'mpc_cg_front_m')              # 26 Dec: Zaid's steering play compensation (0.0 = off)
 DEFAULTS = dict(
     path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
     amcl_pose_topic='/amcl_shadow/pose', speed_topic='/odom_vesc_observe', scan_topic='/scan',
@@ -131,6 +134,14 @@ DEFAULTS = dict(
     # 24 Dec: 3 = a remembered box the laser looks straight through in 3 scans in a row is forgotten; 0 = as before
     # (every box is kept 2 s, also a wall that looked like a box for a moment)
     box_clear_scans=0,
+    # 27 Dec AC: guard_brake_a > 0 = the planner's guard pre-check looks as far ahead as the mux (brake table at this
+    # current, SESSION_GUARD_LENGTH=brake_table; the car uses 15); 0 = guard_lite's fixed 0.80 m as before
+    guard_brake_a=0.0,
+    # 27 Dec AC: true = when the planner's steering sees only silent beams (no return) in its swept path and nothing
+    # measured, keep that steering (the mux lets such a path pass too) instead of searching every other steering first;
+    # a measured obstacle is searched around as before. 26 Dec bags: 51-61 % of planner steps, 5.3-6.5 checks per step,
+    # 7-11 % of the steering replaced by another angle. false = as before
+    guard_keep_unknown=False,
     blocked_extra_m=0.0,      # 23 Dec: 0.05 = no stop-and-go at a gap that is just too small
     # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
@@ -153,7 +164,31 @@ TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_righ
                 'status_ttl_s', 'speed_ttl_s',
                 # 22 Dec: MPC steering on the planned path (controller mpc); the MPC options are pure_pursuit_driver's
                 'controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
-                'mpc_ref_x_m', 'mpc_steer_gain', 'mpc_steer_gain_right')
+                'mpc_ref_x_m', 'mpc_steer_gain', 'mpc_steer_gain_right', 'mpc_play_rad', 'mpc_cg_front_m')
+
+
+def way_found(r):
+    """26 Dec: did the planner find a way in this step (not BLOCKED / DEAD_END / STOP, no fallback)?"""
+    return r['state'] in ('FOLLOW', 'AVOID', 'RETURN') and r.get('planner') in ('FOLLOW', 'AVOID') \
+        and r.get('used') == 'planner'
+
+
+def plan_in_base(plan_xy, pose, length=2.0):
+    """26 Dec (auto-resume with the planner): the planner's path (map points) from the point nearest the car forward
+    `length` m, in the base_link frame of `pose` -> (px, py) or None. Only read by the supervisor while the car stands."""
+    if plan_xy is None or pose is None:
+        return None
+    x, y = np.asarray(plan_xy[0], float), np.asarray(plan_xy[1], float)
+    if x.size < 2:
+        return None
+    k = int(np.argmin(np.hypot(x - pose[0], y - pose[1])))
+    x, y = x[k:], y[k:]
+    if x.size < 2:
+        return None
+    n = int(np.searchsorted(np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))]), length)) + 1
+    dx, dy = x[:n] - pose[0], y[:n] - pose[1]
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    return c * dx + s * dy, -s * dx + c * dy
 
 
 class AmclAge:
@@ -229,6 +264,12 @@ def validate(p):
                                                q['free_line'] == 'race' and q['box_a_brake_mps2'] > 0):
         raise ValueError('box_speed_mode space needs controller mpc, mpc_box anchor, box_on_line around, free_line race and '
                          'box_a_brake_mps2 > 0 (with Pure Pursuit 1 of 40 simulated laps touched a wall, 25 Dec)')
+    ga = float(q['guard_brake_a'])                                          # 27 Dec AC
+    if not (math.isfinite(ga) and 0.0 <= ga <= 40.0):
+        raise ValueError('guard_brake_a must be 0 (off) or the brake current in A, got %r' % (q['guard_brake_a'],))
+    q['guard_brake_a'] = ga
+    if not isinstance(q['guard_keep_unknown'], bool):
+        raise ValueError('guard_keep_unknown must be true or false, got %r' % (q['guard_keep_unknown'],))
     if not 0.5 <= float(q['box_v_max_mps']) <= RACE_CEILING:
         raise ValueError('box_v_max_mps %r outside 0.5..%g' % (q['box_v_max_mps'], RACE_CEILING))
     if not isinstance(q['box_align'], bool):
@@ -325,6 +366,22 @@ def around_params(pp, grid):
     pp.off_map.p.chunk_m = 0.12
 
 
+def plan_selector(rdp, guard, keep_unknown):
+    """the planner's guard pre-check: reactive_driver.select, or with keep_unknown (27 Dec AC) the wanted steering itself
+    when its swept path holds only silent beams and nothing measured (else select as before)"""
+    if not keep_unknown:
+        return lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard)
+
+    def sel(scan, speed, d0):
+        g0 = guard(scan, speed, d0)
+        if g0.get('ready'):
+            return d0, 'GUARD_PASS', g0, 1
+        if g0.get('reason') != rd.MEASURED and 'nearest_obstacle_m' in g0 and g0.get('relevant_ray_count') is not None:
+            return d0, 'UNKNOWN_ONLY', g0, 1
+        return rd.select(scan, speed, d0, rdp, guard)
+    return sel
+
+
 def build(q, path_x, path_y, closed=True, wheelbase=None):
     """Parameters + path -> BehaviorDriver (planner with this repo's Tracker and guard selection, FTG = this repo's
     reactive_driver in mode ftg, the FSM, the moving layer when moving is on)."""
@@ -357,7 +414,22 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     pp.space_speed, pp.space_v_max, pp.space_a_lat = q['box_speed_mode'] == 'space', q['box_v_max_mps'], q['a_lat_mps2']
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
-    planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
+    gsel = guard_lite
+    if q['guard_brake_a'] > 0:
+        # 27 Dec AC (opt-in): the planner's guard pre-check looks at least as far ahead as the mux (SESSION_GUARD_LENGTH=
+        # brake_table: brake table at guard_brake_a, 0.85 / 1.10 / 1.50 m at 2.0 / 2.5 / 3.0 m/s at 15 A), and never less
+        # than guard_lite's old fixed 0.80 m (below 2 m/s that is longer than the mux's 0.20-0.50 m: a margin beside a box,
+        # kept). Before, it always looked 0.80 m ahead, so above 2 m/s the planner passed steering that the mux then
+        # stopped (and its slower retry before a DEAD_END changed nothing). 0 = as before.
+        gtab = ppg_load_brake_table(Path(__file__).resolve().parents[2] / 'config' / 'real_car' / 'brake_table.yaml')
+        if float(q['guard_brake_a']) not in gtab:
+            raise ValueError('guard_brake_a %r: brake_table.yaml has rows for %s A' % (q['guard_brake_a'], sorted(gtab)))
+
+        def gsel(scan, speed, steer, _t=gtab, _a=float(q['guard_brake_a'])):
+            L = max(_g.LOOKAHEAD_TRAVEL_M, _g.brake_table_length(_t, _a, speed, speed)['length_m'])
+            return guard_lite(scan, speed, steer, lookahead_travel_m=L,
+                              unknown_end_m=max(_g.UNKNOWN_END_M, L + _g.SPEED_TRAVEL_ZONE_EXTRA_M))
+    planner = PlanDriver(path, pp, trk, ppd.make_path, plan_selector(rdp, gsel, q['guard_keep_unknown']))
     # 22 Dec: with fallback_action stop FTG's command is never used, so it is not computed (~40 % of the tick)
     ftg = NoFtg() if q['fallback_action'] == 'stop' else rd.Driver(ftg_dict(q))
     lim = PoseLimits(q['max_xy_std_m'], q['max_yaw_std_deg'], q['max_amcl_age_s'], q['max_pose_age_s'])
@@ -510,6 +582,52 @@ def self_test_25dec_space_speed():
     assert cap(0.30, 3.0) > cap(0.30, 1.5) > cap(0.30, 0.3), 'far from the box: only slow enough to brake in time'
 
 
+def self_test_27dec_guard():
+    """27 Dec AC guard_brake_a: 0 = guard_lite exactly as before; 15 = the brake-table length (a wall 1.2 m ahead
+    passes at 2.0 m/s and stops the check at 3.0 m/s, as in the mux); bad values refused."""
+    from types import SimpleNamespace
+    for bad in (dict(guard_brake_a=-1.0), dict(guard_brake_a=float('nan')), dict(guard_brake_a=50.0)):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % (bad,))
+        except ValueError:
+            pass
+    assert validate({})['guard_brake_a'] == 0.0
+    r = np.full(1081, 6.0)
+    ang = -math.radians(135) + math.radians(0.25) * np.arange(1081)
+    r[np.abs(ang) < math.radians(8)] = 1.2 + _g.LIDAR_X_M               # a wall 1.2 m ahead of the car
+    sc = SimpleNamespace(ranges=r, angle_min=-math.radians(135), angle_increment=math.radians(0.25),
+                         range_min=0.05, range_max=30.0)
+    tab = ppg_load_brake_table(Path(__file__).resolve().parents[2] / 'config' / 'real_car' / 'brake_table.yaml')
+    def g15(v):
+        L = max(_g.LOOKAHEAD_TRAVEL_M, _g.brake_table_length(tab, 15.0, v, v)['length_m'])
+        return guard_lite(sc, v, 0.0, lookahead_travel_m=L, unknown_end_m=max(_g.UNKNOWN_END_M, L + _g.SPEED_TRAVEL_ZONE_EXTRA_M))
+    assert guard_lite(sc, 3.0, 0.0)['ready'], 'old: fixed 0.80 m does not see a wall 1.2 m ahead'
+    assert g15(2.0)['ready'] and not g15(3.0)['ready'], (g15(2.0)['reason'], g15(3.0)['reason'])
+    r2 = r.copy()
+    r2[np.abs(ang) < math.radians(12)] = 0.7 + _g.LIDAR_X_M             # 0.7 m ahead: the old 0.80 m margin stays at 0.5 m/s
+    sc.ranges = r2
+    assert not g15(0.5)['ready'] and not guard_lite(sc, 0.5, 0.0)['ready']
+    # guard_keep_unknown: silent beams straight ahead, walls far at the sides -> the wanted steering, one check
+    rdp = rd.validate(dict(speed_mps=1.0))
+    for v_ in (True, 'yes', 1):
+        if v_ is not True:
+            try:
+                validate(dict(guard_keep_unknown=v_))
+                raise AssertionError('accepted %r' % (v_,))
+            except ValueError:
+                pass
+    r3 = np.full(1081, 3.0)
+    r3[np.abs(ang) < math.radians(20)] = np.inf
+    sc.ranges = r3
+    old, new = plan_selector(rdp, guard_lite, False)(sc, 1.0, 0.05), plan_selector(rdp, guard_lite, True)(sc, 1.0, 0.05)
+    assert new[0] == 0.05 and new[1] == 'UNKNOWN_ONLY' and new[3] == 1, new[:2]
+    assert old[3] > 1, old[1:4:2]
+    sc.ranges = r2                                                       # measured obstacle: searched as before
+    assert plan_selector(rdp, guard_lite, True)(sc, 0.5, 0.0)[:2] == plan_selector(rdp, guard_lite, False)(sc, 0.5, 0.0)[:2]
+    print('PASS 27 Dec guard_brake_a (0 = guard_lite as before; 15 A: max(0.80 m, brake table): wall 1.2 m ahead clear at 2.0, blocks at 3.0 m/s, as the mux; 0.7 m ahead still blocks at 0.5 m/s; guard_keep_unknown keeps the wanted steering on silent beams in 1 check, searches a measured obstacle as before)')
+
+
 def self_test_25dec():
     """25 Dec: unknown -p names are refused; Zaid's steering gains reach the planner's MPC; mpc_box pp = the MPC steers on
     the free line and Pure Pursuit around a box; defaults unchanged"""
@@ -560,6 +678,13 @@ def self_test_25dec():
 
 
 def self_test():
+    # 26 Dec: the path for the supervisor's auto-resume
+    px, py = plan_in_base((np.arange(-1.0, 6.0, 0.1), np.zeros(70)), (1.0, 0.2, math.pi / 2), length=2.0)
+    assert abs(px[0] + 0.2) < 1e-6 and abs(py[0]) < 0.051 and -2.2 < py[-1] < -1.9, (px[0], py[0], py[-1])
+    assert plan_in_base((np.zeros(0), np.zeros(0)), (0.0, 0.0, 0.0)) is None and plan_in_base(None, (0.0, 0.0, 0.0)) is None
+    ok_ = dict(state='AVOID', planner='AVOID', used='planner')
+    assert way_found(ok_) and not way_found(dict(ok_, planner='BLOCKED')) and not way_found(dict(ok_, state='STOP')) \
+        and not way_found(dict(ok_, used='ftg'))
     probs = sources_problems()
     assert not probs, 'vendored behaviour files differ from BEHAVIOR_SOURCES: %s' % probs
     self_test_22dec_race()
@@ -643,6 +768,7 @@ def self_test():
     self_test_24dec_false_stop()
     self_test_25dec()
     self_test_25dec_space_speed()
+    self_test_27dec_guard()                 # 27 Dec AC
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)
@@ -879,7 +1005,9 @@ def main_node():
     import rclpy
     from ackermann_msgs.msg import AckermannDriveStamped
     from geometry_msgs.msg import PoseWithCovarianceStamped
+    from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Odometry
+    from nav_msgs.msg import Path as PathMsg
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
     from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -939,6 +1067,7 @@ def main_node():
             self.state, self.mv_action = None, None
             self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
             self.st_pub = self.create_publisher(String, '/behavior_driver/status', 10)
+            self.plan_pub = self.create_publisher(PathMsg, '/pure_pursuit/plan', 10)     # 26 Dec: auto-resume
             amcl_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                   reliability=ReliabilityPolicy.RELIABLE)       # = pure_pursuit_driver (latched pose)
             self.create_subscription(PoseWithCovarianceStamped, q['amcl_pose_topic'], self.on_amcl, amcl_qos)
@@ -1081,6 +1210,21 @@ def main_node():
             out.drive.speed = float(r['speed'])
             out.drive.steering_angle = float(r['steer'])
             self.pub.publish(out)
+            # 26 Dec: the path for the supervisor's auto-resume check. Never while driving (AUTO_ACTIVE): nothing changes there
+            if mux_mode != 'AUTO_ACTIVE' and v < 0.05 and way_found(r):
+                tp = self.bd.planner.tracker.path       # this scan's path (set by the planner when it found a way)
+                pq = plan_in_base((tp['x'], tp['y']), pose)
+                if pq is not None:
+                    pl = PathMsg()
+                    pl.header.stamp = self.get_clock().now().to_msg()
+                    pl.header.frame_id = 'base_link'
+                    for qx, qy in zip(*pq):
+                        ps = PoseStamped()
+                        ps.header = pl.header
+                        ps.pose.position.x, ps.pose.position.y = float(qx), float(qy)
+                        ps.pose.orientation.w = 1.0
+                        pl.poses.append(ps)
+                    self.plan_pub.publish(pl)
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items()}
             st.update(n_boxes=int(self.bd.planner.mem[0].size), n_on_wall=self.bd.planner.n_on_wall,
                       steer_by=self.bd.planner.steer_by, **self.bd.planner.space_info,

@@ -29,18 +29,23 @@ def _angles(amin, da, n):
     return _rays[key]
 
 
-def guard_lite(scan, speed_mps, steer_rad):
+def guard_lite(scan, speed_mps, steer_rad, lookahead_travel_m=None, unknown_end_m=None):
+    """27 Dec AC: lookahead_travel_m / unknown_end_m as the mux passes them (brake_table mode); None = the fixed
+    defaults of swept_path_guard (0.80 / 1.20 m), bit for bit as before."""
+    look = g.LOOKAHEAD_TRAVEL_M if lookahead_travel_m is None else float(lookahead_travel_m)
+    uend = g.UNKNOWN_END_M if unknown_end_m is None else float(unknown_end_m)
+    kw = {} if lookahead_travel_m is None and unknown_end_m is None else dict(lookahead_travel_m=look, unknown_end_m=uend)
     amin, da = float(scan.angle_min), float(scan.angle_increment)
     rmin, rmax = float(scan.range_min), float(scan.range_max)
     rr = np.asarray(scan.ranges, dtype=np.float64)
     if rr.ndim != 1 or rr.size < 1000 or not (da > 0 and rmin >= 0 and rmax > rmin and speed_mps >= 0) \
             or not math.isfinite(steer_rad) or abs(steer_rad) > .5:
-        return g.swept_path_guard(scan, speed_mps, steer_rad)       # odd input: the original decides
+        return g.swept_path_guard(scan, speed_mps, steer_rad, **kw)       # odd input: the original decides
     sec, ang, ca, sa = _angles(amin, da, rr.size)
     if ang.size < 40:
-        return g.swept_path_guard(scan, speed_mps, steer_rad)
+        return g.swept_path_guard(scan, speed_mps, steer_rad, **kw)
     ranges = rr[sec]
-    cx, cy, co, si = g._trajectory(steer_rad, g.LOOKAHEAD_TRAVEL_M)
+    cx, cy, co, si = g._trajectory(steer_rad, look)
     m = g.EXTRA_MARGIN_M
     ox = co * (g.LIDAR_X_M - cx) + si * (g.LIDAR_Y_M - cy)
     oy = -si * (g.LIDAR_X_M - cx) + co * (g.LIDAR_Y_M - cy)
@@ -49,14 +54,14 @@ def guard_lite(scan, speed_mps, steer_rad):
     dy = co * sa
     dy -= si * ca
     if (np.abs(dx) < 1e-10).any() or (np.abs(dy) < 1e-10).any():   # a ray parallel to a body side
-        return g.swept_path_guard(scan, speed_mps, steer_rad)
+        return g.swept_path_guard(scan, speed_mps, steer_rad, **kw)
     t1, t2 = (g.REAR_BODY_X_M - m - ox) / dx, (g.FRONT_BODY_X_M + m - ox) / dx
     t3, t4 = (-g.BODY_HALF_WIDTH_M - m - oy) / dy, (g.BODY_HALF_WIDTH_M + m - oy) / dy
     entry = np.maximum(np.maximum(np.minimum(t1, t2), np.minimum(t3, t4)), 0.)
     out = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
     cross = out >= entry
-    far = np.where(cross & (out >= g.UNKNOWN_START_M) & (entry <= g.UNKNOWN_END_M),
-                   np.minimum(out, g.UNKNOWN_END_M), 0.).max(axis=0)
+    far = np.where(cross & (out >= g.UNKNOWN_START_M) & (entry <= uend),
+                   np.minimum(out, uend), 0.).max(axis=0)
     rel = far > 0
     used = int(np.count_nonzero(rel))
     if used < 30:
@@ -83,8 +88,8 @@ def guard_lite(scan, speed_mps, steer_rad):
     return dict(d, ready=True, reason='SWEEP_PRECONDITION_PASS_NOT_SAFETY_CERTIFIED')
 
 
-def same(scan, v, st):
-    a, b = g.swept_path_guard(scan, v, st), guard_lite(scan, v, st)
+def same(scan, v, st, **kw):
+    a, b = g.swept_path_guard(scan, v, st, **kw), guard_lite(scan, v, st, **kw)
     return all(a.get(k) == b.get(k) for k in ('ready', 'reason', 'nearest_obstacle_m', 'relevant_ray_count'))
 
 
@@ -101,6 +106,8 @@ def self_test(n=400):
                              range_min=0.05, range_max=30.0)
         st = float(rng.uniform(-0.35, 0.35)) if k % 10 else 0.0
         assert same(sc, 0.5, st), (k, st)
+        for L in (0.5, 0.85, 1.10, 1.50):                    # 27 Dec AC: the brake-table lengths too
+            assert same(sc, 0.5, st, lookahead_travel_m=L, unknown_end_m=max(g.UNKNOWN_END_M, L + g.SPEED_TRAVEL_ZONE_EXTRA_M)), (k, st, L)
         seen.add(guard_lite(sc, 0.5, st)['reason'])
     assert len(seen) >= 3, seen
     print('PASS guard_lite: same ready / reason / nearest / ray count as swept_path_guard on %d scans (%d reasons)'
