@@ -220,10 +220,11 @@ INPUT_EVENT = struct.Struct('llHHi')       # struct input_event on 64-bit Linux:
 
 def ps4_input_devices(text, match, vendor):
     """/proc/bus/input/devices text -> dict(bus, gamepad, motion): bus of the DS4 gamepad ('0005' Bluetooth, '0003'
-    USB, None = no controller), its name, and the event device of its motion sensors (name ending with `match`)."""
-    out = dict(bus=None, gamepad=None, motion=None)
+    USB, None = no controller), its name, and the event device of its motion sensors (name ending with `match`);
+    also the gamepad's sysfs path (S: Sysfs=, for ps4_hidraw), its js handler and how many Sony gamepads exist."""
+    out = dict(bus=None, gamepad=None, motion=None, sysfs=None, js=None, gamepads=0)
     for block in text.strip().split('\n\n'):
-        bus = ven = event = None
+        bus = ven = event = sysfs = js = None
         name = ''
         for line in block.splitlines():
             if line.startswith('I:'):
@@ -231,17 +232,45 @@ def ps4_input_devices(text, match, vendor):
                 bus, ven = f.get('Bus'), (f.get('Vendor') or '').lower()
             elif line.startswith('N: Name='):
                 name = line[len('N: Name='):].strip().strip('"')
+            elif line.startswith('S: Sysfs='):
+                sysfs = line[len('S: Sysfs='):].strip()
             elif line.startswith('H: Handlers='):
-                ev = [h for h in line[len('H: Handlers='):].split() if h.startswith('event')]
+                hs = line[len('H: Handlers='):].split()
+                ev = [h for h in hs if h.startswith('event')]
                 event = '/dev/input/' + ev[0] if ev else None
+                js = next(('/dev/input/' + h for h in hs if h.startswith('js')), None)
         if ven != str(vendor).lower():
             continue
         if name.endswith(match):
             out['motion'] = event
             out['bus'] = out['bus'] or bus
-        elif 'Touchpad' not in name and out['gamepad'] is None:
-            out['gamepad'], out['bus'] = name, bus
+        elif 'Touchpad' not in name:
+            out['gamepads'] += 1
+            if out['gamepad'] is None:
+                out.update(gamepad=name, bus=bus, sysfs=sysfs, js=js)
     return out
+
+
+HID_DEVICE = re.compile(r'^([0-9A-F]{4}):([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]+$', re.I)
+
+
+def ps4_hidraw(input_sysfs, vendor, sys_root='/sys', dev_root='/dev'):
+    """The hidraw node of the SAME controller as the gamepad input device (28 Nov), never a guessed hidraw0: the
+    gamepad's Sysfs path is .../<bus>:<vendor>:<product>.<n>/input/inputN; that HID device's hidraw/ directory names
+    its one hidrawM. -> (HID device name or None, '/dev/hidrawM' or None, why-not or None). Roots: self-test."""
+    if not input_sysfs:
+        return None, None, 'no Sysfs path for the gamepad in /proc/bus/input/devices'
+    hid = (Path(sys_root) / input_sysfs.lstrip('/')).parent.parent
+    m = HID_DEVICE.match(hid.name)
+    if not m or m.group(2).lower() != str(vendor).lower():
+        return None, None, 'gamepad parent %s is not a %s HID device' % (hid, vendor)
+    try:
+        names = sorted(e.name for e in (hid / 'hidraw').iterdir() if e.name.startswith('hidraw'))
+    except OSError as exc:
+        return hid.name, None, 'no hidraw under %s (%s)' % (hid, exc.strerror or exc)
+    if len(names) != 1:
+        return hid.name, None, '%d hidraw nodes under %s: %s' % (len(names), hid, names)
+    return hid.name, str(Path(dev_root) / names[0]), None
 
 
 class LinkWatch:
@@ -249,17 +278,23 @@ class LinkWatch:
     fresh header stamp, and the kernel keeps that state when the Bluetooth link drops until its supervision timeout
     (seconds): /ps4/joy then stays 'fresh' with R1 held. The DS4 motion-sensor input device gets an event with every
     input report (MSC_TIMESTAMP + IMU), whatever the hands do, so its silence is the link loss. A reader thread
-    counts raw input_event records; read error / end of file = device removed. Time injected for tests."""
+    counts raw input_event records; read error / end of file = device removed. Time injected for tests.
+    source 'hidraw' (28 Nov, no Motion Sensors device on hid-generic): the same, from /dev/hidrawN opened read-only;
+    one read() = one input report, its length and report id are kept (reduced mode = 10 bytes, id 0x01).
+    min_rate: reports/s the controller check requires with the controller still (None = not checked)."""
 
-    def __init__(self, ttl):
-        self.ttl = float(ttl)
+    def __init__(self, ttl, source='motion_sensors', min_rate=None):
+        self.ttl, self.source = float(ttl), source
+        self.min_rate = None if min_rate is None else float(min_rate)
+        self.what = 'motion-sensor event' if source == 'motion_sensors' else '%s report' % source
         self.at = self.wall = self.path = self.lost = None
         self.count, self.max_gap = 0, 0.0
         self.recent = []
+        self.reports = {}                       # hidraw: (length, report id) -> count
         self.stop = False
         self.lock = threading.Lock()
 
-    def event(self, now, wall=None):
+    def event(self, now, wall=None, data=None):
         with self.lock:
             if self.at is not None:
                 gap = now - self.at
@@ -267,6 +302,9 @@ class LinkWatch:
                 self.recent = (self.recent + [gap])[-500:]
             self.at, self.wall = now, wall or time.time()
             self.count += 1
+            if data is not None and self.source == 'hidraw':
+                k = (len(data), data[0] if data else None)
+                self.reports[k] = self.reports.get(k, 0) + 1
 
     def set_lost(self, why):
         with self.lock:
@@ -277,7 +315,7 @@ class LinkWatch:
             if self.lost:
                 return 'PS4_LINK_LOST(%s)' % self.lost
             if self.at is None:
-                return 'PS4_LINK_LOST(no motion-sensor event yet)'
+                return 'PS4_LINK_LOST(no %s yet)' % self.what
             if now - self.at >= self.ttl:
                 return 'PS4_LINK_LOST(no report for %.2f s)' % (now - self.at)
         return None
@@ -295,17 +333,22 @@ class LinkWatch:
             if not data:
                 self.set_lost('device closed')
                 return
-            self.event(clock())
+            self.event(clock(), data=data)
 
     def start(self, path):
+        # Read-only, never written, no ioctl: hidraw gives each open file its own copy of every report, so joy_node
+        # (evdev / js via hid-generic) is not affected and the controller's report mode is not touched.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)     # PermissionError -> caller refuses
         self.path = path
         threading.Thread(target=self.read_loop, args=(fd,), daemon=True).start()
 
     def stats(self):
         with self.lock:
-            return dict(path=self.path, events=self.count, max_gap_s=round(self.max_gap, 4), lost=self.lost,
-                        recent_max_gap_s=round(max(self.recent), 4) if self.recent else None)
+            return dict(source=self.source, path=self.path, ttl_s=self.ttl, events=self.count,
+                        max_gap_s=round(self.max_gap, 4), lost=self.lost,
+                        recent_max_gap_s=round(max(self.recent), 4) if self.recent else None,
+                        reports={'%d bytes id 0x%02x' % (n, i if i is not None else 0): c
+                                 for (n, i), c in sorted(self.reports.items())})
 
 
 class Ps4Pad:
@@ -539,7 +582,10 @@ def ps4_controller_check(pad, cfg, clock, sleep, say):
         raise SystemExit('PS4 check: %s not seen within %.0f s' % (what, timeout))
     say('PS4 check 1/4: hands off the controller (sticks centred, no button) for 1.5 s ...')
     wait(lambda: pad.snapshot()[2] is not None, '/ps4/joy (start joy_node: see SESSION_HANDOFF)')
+    link = pad.link
+    n0, t0 = (link.count if link else 0), clock()
     sleep(1.5)
+    link_rate = (link.count - n0) / max(clock() - t0, 1e-6) if link else None
     with pad.lock:
         recent = pad.gaps[-60:]
     gap = max(recent) if recent else float('inf')
@@ -549,6 +595,12 @@ def ps4_controller_check(pad, cfg, clock, sleep, say):
     prob = pad.problem(clock())
     if prob:
         raise SystemExit('PS4 check: %s' % prob)
+    if link is not None and link.min_rate is not None and link_rate < link.min_rate:
+        raise SystemExit('PS4 check: %s heartbeat %.0f reports/s with the controller still < %.0f Hz (%s): a link '
+                         'drop could not be told from a slow link. Re-pair the controller'
+                         % (link.source, link_rate, link.min_rate, link.path))
+    if link is not None:
+        say('PS4 check: %s heartbeat %.0f reports/s at rest (%s)' % (link.source, link_rate, link.path))
     buttons, rest, _ = pad.snapshot()
     if any(buttons):
         raise SystemExit('PS4 check: button(s) %s pressed at rest: release everything and start again'
@@ -593,7 +645,8 @@ def ps4_controller_check(pad, cfg, clock, sleep, say):
         % (pad.dead, pad.brake, pad.kill[0], pad.steer_axis, pad.steer_sign, pad.thr_axis, pad.thr_sign, gap))
     return dict(deadman_button=pad.dead, brake_button=pad.brake, kill_buttons=pad.kill, steer_axis=pad.steer_axis,
                 steer_sign=pad.steer_sign, throttle_axis=pad.thr_axis, throttle_sign=pad.thr_sign, max_gap_s=gap,
-                n_buttons=len(buttons), n_axes=len(rest), sticks_seen=found)
+                n_buttons=len(buttons), n_axes=len(rest), sticks_seen=found,
+                link_rate_hz=None if link_rate is None else round(link_rate, 1))
 
 
 def ramp_speed(target, elapsed, accel):
@@ -2033,6 +2086,29 @@ def self_test_28nov(p, world):
     assert 'last_joy_wall=1000.0' in ms.events[-2]['detail']
     # brake onset bound: runner zero + mux tick (0.05 s) + converter tick (0.02 s) < 0.3 s
     assert (t_zero - t_last) + 0.05 + 0.02 < 0.3, t_zero - t_last
+    # hidraw heartbeat (28 Nov): joy_node keeps autorepeating R1 + stick up with fresh stamps, the hidraw reports stop
+    # -> CONTROLLER_LOST + zero (brake) within hidraw_ttl_s 0.10 s + one runner tick
+    hlw = LinkWatch(float(cfg['hidraw_ttl_s']), 'hidraw', min_rate=float(cfg['hidraw_min_rate_hz']))
+    hpad = Ps4Pad(cfg, hlw)
+    mh = Machine(tp, p, live=False, ground_ok=True)
+    t = armed(mh, 0.0)
+    t_link, t_zero = None, None
+    while t < 3.0:
+        t += 0.005                                                       # 200 Hz: hidraw reports until 1.0 s
+        if t < 1.0:
+            hlw.event(t, data=bytes([0x01] + [0] * 9))
+            t_link = t
+        if abs(t / 0.02 - round(t / 0.02)) < 1e-6:                       # 50 Hz runner tick + joy autorepeat
+            hpad.update(t, ps4_btn(5), ps4_axes(a4=1.0), 0.003)
+            out = mh.step(t, None, hpad.held(t), tw(thr=1.0, prob=hpad.problem(t)))
+            if t < 1.0:
+                assert out[0] > 0 and mh.state == 'DRIVING', (t, out, mh.state)
+            elif out[0] == 0.0 and mh.state == 'STOPPING':
+                t_zero = t
+                break
+    assert t_zero is not None and t_zero - t_link <= float(cfg['hidraw_ttl_s']) + 0.02 + 1e-9, (t_zero, t_link)
+    assert [e['event'] for e in mh.events[-2:]] == ['CONTROLLER_LOST', 'ZERO_COMMAND'], mh.events[-2:]
+    assert mh.events[-2]['detail'].startswith('PS4_LINK_LOST(no report'), mh.events[-2]
     pad.update(5.0, ps4_btn(5), PS4_REST, 0.26)                         # delivered 0.26 s late (old stamp)
     assert pad.problem(5.0).startswith('PS4_STAMP_OLD') and not pad.held(5.0)
     pad.update(5.1, ps4_btn(5), PS4_REST, 0.20)
@@ -2090,10 +2166,12 @@ def self_test_28nov(p, world):
             'I: Bus=0011 Vendor=0001 Product=0001 Version=ab41\nN: Name="AT Translated Set 2 keyboard"\n'
             'H: Handlers=sysrq kbd event3 \n')
     assert ps4_input_devices(devs, 'Motion Sensors', '054c') == dict(
-        bus='0005', gamepad='Wireless Controller', motion='/dev/input/event6')
+        bus='0005', gamepad='Wireless Controller', motion='/dev/input/event6', sysfs=None, js='/dev/input/js0',
+        gamepads=1)
     usb = devs.replace('Bus=0005', 'Bus=0003').replace('Wireless Controller Motion Sensors', 'Other')
     assert ps4_input_devices(usb, 'Motion Sensors', '054c')['bus'] == '0003'
-    assert ps4_input_devices('', 'Motion Sensors', '054c') == dict(bus=None, gamepad=None, motion=None)
+    assert ps4_input_devices('', 'Motion Sensors', '054c') == dict(bus=None, gamepad=None, motion=None, sysfs=None,
+                                                                   js=None, gamepads=0)
     tmp = Path(os.environ.get('TMPDIR', '/tmp'))
     probe = tmp / ('ps4_devices_selftest_%d' % os.getpid())
     try:
@@ -2113,6 +2191,7 @@ def self_test_28nov(p, world):
     finally:
         if probe.exists():
             probe.unlink()
+    self_test_28nov_hidraw(cfg, tp)
     print('PASS: 28 Nov: keyboard runner + mux safety_mode teleop refused (old mux = autonomy); --speed default 0.3,')
     print('      1.5 accepted, 1.6 / NaN / 0.1 refused (code ceiling over the yaml); mux cap + VESC speed_max check')
     print('      (vesc_teleop_erpm12620 for > 0.33 m/s); VESC yaml matched by parameters; stopping distance 0.125 /')
@@ -2123,6 +2202,158 @@ def self_test_28nov(p, world):
     print('      stamp; link heartbeat (autorepeat hides the drop, the heartbeat does not; fd reader; device closed);')
     print('      /proc/bus/input/devices parse; Bluetooth without heartbeat / no controller / synthetic refusals;')
     print('      --speed > 1.0 only after an analysed L1 stop from >= 0.9 m/s within 1.25 x the estimate.')
+    print('PASS: 28 Nov hidraw heartbeat (hid-generic, no Motion Sensors): hidraw found via the gamepad\'s HID parent')
+    print('      in sysfs (not guessed); lost after 0.10 s with joy_node autorepeating -> CONTROLLER_LOST + zero')
+    print('      (Machine) <= 0.12 s; report length / id kept; wrong (non-Sony parent, 2 nodes) / unreadable /')
+    print('      writable / missing / two controllers refused; Motion Sensors still preferred; check')
+    print('      1/4 refuses < 50 reports/s at rest; heartbeat source in the START line.')
+
+
+def self_test_28nov_hidraw(cfg, tp):
+    """28 Nov: Bluetooth DS4 on hid-generic: hidraw heartbeat (ps4_hidraw, LinkWatch 'hidraw', ps4_link_setup,
+    controller-check rate, START line). Fake /proc, /sys and /dev trees in TMPDIR; nothing real opened."""
+    import shutil
+    import tempfile
+    assert float(cfg['hidraw_ttl_s']) == 0.10 and float(cfg['hidraw_min_rate_hz']) == 50.0, cfg
+    hid = '0005:054C:09CC.0003'
+    sysfs = '/devices/platform/bus@0/3610000.usb/usb1/1-3/1-3:1.0/bluetooth/hci0/hci0:256/%s/input/input12' % hid
+    devs = ('I: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name="Wireless Controller"\nP: Phys=x\n'
+            'S: Sysfs=%s\nH: Handlers=event5 js0 \n\n'
+            'I: Bus=0011 Vendor=0001 Product=0001 Version=ab41\nN: Name="AT Translated Set 2 keyboard"\n'
+            'S: Sysfs=/devices/platform/i8042/serio0/input/input3\nH: Handlers=sysrq kbd event3 \n' % sysfs)
+    d = ps4_input_devices(devs, 'Motion Sensors', '054c')
+    assert d == dict(bus='0005', gamepad='Wireless Controller', motion=None, sysfs=sysfs, js='/dev/input/js0',
+                     gamepads=1), d
+    root = Path(tempfile.mkdtemp(prefix='ps4_hidraw_selftest_'))
+    try:
+        sys_root, dev_root = root / 'sys', root / 'dev'
+        (sys_root / sysfs.lstrip('/')).mkdir(parents=True)
+        dev_root.mkdir()
+        hraw = sys_root / sysfs.lstrip('/') / '..' / '..' / 'hidraw'
+        assert ps4_hidraw(sysfs, '054c', str(sys_root))[1] is None             # no hidraw dir yet
+        (hraw / 'hidraw2').mkdir(parents=True)
+        assert ps4_hidraw(sysfs, '054c', str(sys_root)) == (hid, '/dev/hidraw2', None)
+        assert ps4_hidraw(sysfs, '045e', str(sys_root))[1] is None             # another vendor's HID parent
+        assert ps4_hidraw(None, '054c', str(sys_root))[1] is None
+        assert ps4_hidraw('/devices/virtual/input/input9', '054c', str(sys_root))[1] is None
+        (hraw / 'hidraw7').mkdir()
+        assert 'hidraw nodes' in ps4_hidraw(sysfs, '054c', str(sys_root))[2]   # two nodes: ambiguous
+        (hraw / 'hidraw7').rmdir()
+        # LinkWatch hidraw: ttl 0.10 s, the hazard (joy_node autorepeat fresh, no report), report length / id kept
+        link = LinkWatch(0.10, 'hidraw', min_rate=50.0)
+        pl = Ps4Pad(cfg, link)
+        pl.update(0.0, ps4_btn(5), PS4_REST, 0.0)
+        assert pl.problem(0.0) == 'PS4_LINK_LOST(no hidraw report yet)', pl.problem(0.0)
+        link.event(0.0, data=bytes([0x01] + [0] * 9))
+        for k in range(1, 5):
+            pl.update(0.02 * k, ps4_btn(5), PS4_REST, 0.002)
+        assert pl.held(0.08) and pl.problem(0.099) is None
+        assert pl.problem(0.10).startswith('PS4_LINK_LOST(no report') and not pl.held(0.10)
+        assert link.stats()['reports'] == {'10 bytes id 0x01': 1} and link.stats()['source'] == 'hidraw'
+        # ps4_link_setup: /proc text in a file, fake /sys, fake /dev/hidraw2
+        proc = root / 'devices'
+        proc.write_text(devs)
+
+        def setup(pad_=None):
+            return ps4_link_setup(pad_ or Ps4Pad(cfg), cfg, False, str(proc), str(sys_root), str(dev_root))
+
+        def refused(why):
+            try:
+                setup()
+                raise AssertionError(why)
+            except SystemExit as exc:
+                assert why in str(exc), (why, exc)
+        # wrong hidraw: the gamepad's parent is not a Sony HID device / has no or two hidraw nodes -> refused
+        wrong = '/devices/platform/x/0003:046D:C52B.0001/input/input4'
+        (sys_root / wrong.lstrip('/') / '..' / '..' / 'hidraw' / 'hidraw0').mkdir(parents=True)
+        proc.write_text(devs.replace(sysfs, wrong))
+        refused('is not a 054c HID device')
+        proc.write_text(devs)
+        (hraw / 'hidraw7').mkdir()
+        refused('2 hidraw nodes')
+        (hraw / 'hidraw7').rmdir()
+        refused('cannot read %s' % (dev_root / 'hidraw2'))     # node missing / unreadable -> udev rule hint
+        unread = dev_root / 'hidraw2'
+        unread.write_bytes(b'')
+        os.chmod(str(unread), 0o200)                            # exists, not readable (and writable: still refused)
+        if not os.access(str(unread), os.R_OK):
+            refused('WRITABLE')
+            os.chmod(str(unread), 0o000)
+            refused('Permission denied')                        # unreadable -> the udev hint
+            refused(HIDRAW_RULE)
+        unread.unlink()
+        refused(HIDRAW_RULE)
+        node = dev_root / 'hidraw2'
+        os.mkfifo(str(node), 0o600)
+        wfd = os.open(str(node), os.O_RDWR | os.O_NONBLOCK)    # writer end, opened while still writable
+        refused('WRITABLE')                                     # rw for the user: SDL HIDAPI could take it over
+        os.chmod(str(node), 0o440)
+        if not os.access(str(node), os.W_OK):                   # (root ignores mode bits: skip the rest as root)
+            pad4 = Ps4Pad(cfg)
+            lk = setup(pad4)
+            assert lk['heartbeat'] == 'hidraw' and lk['heartbeat_device'] == str(node), lk
+            assert lk['hid_device'] == hid and lk['heartbeat_ttl_s'] == 0.10 and pad4.link.source == 'hidraw', lk
+            os.write(wfd, bytes([0x01] + [0] * 9))
+            t_w = time.time() + 1.0
+            while pad4.link.count < 1 and time.time() < t_w:
+                time.sleep(0.01)
+            assert pad4.link.count >= 1 and pad4.link.stats()['reports'] == {'10 bytes id 0x01': 1}, pad4.link.stats()
+            pad4.link.stop = True
+        os.close(wfd)
+        # Motion Sensors still preferred; two Sony gamepads refused; USB unchanged
+        proc.write_text(devs.replace('H: Handlers=event5 js0 \n\n', 'H: Handlers=event5 js0 \n\nI: Bus=0005 Vendor=054c '
+                                     'Product=09cc Version=8100\nN: Name="Wireless Controller Motion Sensors"\n'
+                                     'H: Handlers=event6 \n\n'))
+        try:
+            setup()
+            raise AssertionError('motion sensors path not taken')
+        except SystemExit as exc:
+            assert 'event6' in str(exc) and 'group input' in str(exc), exc   # tried event6 (absent here), not hidraw
+        proc.write_text(devs + '\nI: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name="Wireless Controller"\n'
+                        'H: Handlers=event9 js1 \n')
+        refused('2 Sony gamepads')
+        proc.write_text(devs.replace('Bus=0005', 'Bus=0003'))
+        assert setup()['heartbeat'] == 'none'
+    finally:
+        shutil.rmtree(str(root), ignore_errors=True)
+    # controller check 1/4: reports/s at rest (fake clock: joy 50 Hz, hidraw at `hz`)
+    for hz, ok in ((198.0, True), (40.0, False)):
+        clk, nxt, nxr = [0.0], [0.0], [0.0]
+        lw = LinkWatch(0.10, 'hidraw', min_rate=50.0)
+        pad5 = Ps4Pad(cfg, lw)
+
+        def sl(dt, pad_=pad5, lw_=lw, hz_=hz):
+            t_end = clk[0] + dt
+            while min(nxt[0], nxr[0]) <= t_end:
+                if nxr[0] <= nxt[0]:
+                    clk[0] = nxr[0]
+                    lw_.event(clk[0])
+                    nxr[0] += 1.0 / hz_
+                else:
+                    clk[0] = nxt[0]
+                    pad_.update(clk[0], ps4_btn(), PS4_REST, 0.003)
+                    nxt[0] += 0.02
+            clk[0] = t_end
+        sl(0.05)
+        msgs = []
+        try:
+            ps4_controller_check(pad5, dict(cfg, check_timeout_s=0.5), lambda: clk[0], sl, msgs.append)
+            assert False, 'stopped at step 2 (no stick in this script)'
+        except SystemExit as exc:
+            if ok:
+                assert 'not seen within' in str(exc) and any('198 reports/s' in m for m in msgs), (exc, msgs)
+            else:
+                assert '40 reports/s' in str(exc) and '< 50 Hz' in str(exc), exc
+    # START line + run_info heartbeat
+    info = dict(link=dict(heartbeat='hidraw', heartbeat_device='/dev/hidraw0', heartbeat_ttl_s=0.10,
+                          hid_device='0005:054C:09CC.0001'), link_rate_hz=198.3)
+    ti = teleop_start_info(tp, dict(brake_current_a=5.0), ['vesc_teleop_erpm12620.yaml'], {}, info)
+    assert 'heartbeat=hidraw:/dev/hidraw0 ttl=0.10s rate=198Hz' in ti['start_line'], ti['start_line']
+    assert ti['heartbeat']['source'] == 'hidraw' and ti['heartbeat']['rate_at_rest_hz'] == 198.3, ti['heartbeat']
+    ti = teleop_start_info(tp, dict(brake_current_a=5.0), ['vesc_teleop_erpm12620.yaml'], {},
+                           dict(link=dict(heartbeat='motion_sensors', heartbeat_device='/dev/input/event6',
+                                          heartbeat_ttl_s=0.20), link_rate_hz=250.0))
+    assert 'heartbeat=motion_sensors:/dev/input/event6 ttl=0.20s rate=250Hz' in ti['start_line'], ti['start_line']
 
 
 def self_test():
@@ -3372,39 +3603,74 @@ def run(args):
         drive_session(args, p, prof, r, node)
 
 
-def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices'):
-    """Bluetooth link heartbeat (LinkWatch) from the DS4 motion-sensor device. Bluetooth (Bus 0005) without it is
-    refused (link_required_on_bluetooth); USB without it is allowed (a cable pull removes the device: joy_node goes
-    silent). No DS4 in the kernel list: refused unless synthetic (laptop stub test, hidden --ps4-synthetic), and a
-    real DS4 present refuses synthetic. -> dict for run_info.json."""
+HIDRAW_RULE = 'config/real_car/udev/99-ds4-hidraw.rules'
+
+
+def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', sys_root='/sys', dev_root='/dev'):
+    """Bluetooth link heartbeat (LinkWatch). Source 1: the DS4 motion-sensor input device (hid-sony / hid-playstation).
+    Source 2 (28 Nov), only on Bluetooth without it (hid-generic, the Jetson kernel): /dev/hidrawN of the same HID
+    device as the gamepad (ps4_hidraw), read-only; refused if the user can WRITE it (SDL's HIDAPI driver in joy_node
+    opens hidraw read-write and would take the controller over: other mapping, report mode switched). Bluetooth
+    (Bus 0005) with neither is refused (link_required_on_bluetooth); USB without one is allowed (a cable pull removes
+    the device: joy_node goes silent). No DS4 in the kernel list: refused unless synthetic (laptop stub test, hidden
+    --ps4-synthetic), and a real DS4 present refuses synthetic. -> dict for run_info.json (heartbeat = the source)."""
     try:
         text = Path(devices_path).read_text()
     except OSError:
         text = ''
     dev = ps4_input_devices(text, str(cfg['link_device_match']), str(cfg['link_vendor']))
+    none = dict(heartbeat='none', heartbeat_device=None, heartbeat_ttl_s=None, hid_device=None)
     if synthetic:
         if dev['bus'] is not None:
             raise SystemExit('--ps4-synthetic refused: a real controller is connected (%s)' % dev['gamepad'])
-        return dict(dev, link='synthetic (laptop stub test): no link heartbeat')
+        return dict(dev, link='synthetic (laptop stub test): no link heartbeat', **dict(none, heartbeat='synthetic'))
     if dev['bus'] is None:
         raise SystemExit('teleop_ps4: no Sony controller in %s (vendor %s): pair / plug it in (SESSION_HANDOFF)'
                          % (devices_path, cfg['link_vendor']))
     bluetooth = dev['bus'] == '0005'
-    if dev['motion'] is None:
-        if bluetooth and cfg['link_required_on_bluetooth']:
-            raise SystemExit('teleop_ps4: controller on Bluetooth but no "%s" device: a link drop could not be seen '
-                             '(joy_node repeats the last state). Use the USB cable.' % cfg['link_device_match'])
-        return dict(dev, link='none (USB: a cable pull removes the device)')
-    link = LinkWatch(float(cfg['link_ttl_s']))
+    required = bluetooth and cfg['link_required_on_bluetooth']
+    if dev['motion'] is not None:
+        link = LinkWatch(float(cfg['link_ttl_s']), 'motion_sensors')
+        try:
+            link.start(dev['motion'])
+        except OSError as exc:
+            if required:
+                raise SystemExit('teleop_ps4: cannot read %s (%s): add the user to group input (sudo usermod -aG '
+                                 'input $USER, log out and in), or use the USB cable' % (dev['motion'], exc))
+            return dict(dev, link='none (%s unreadable: %s; USB)' % (dev['motion'], exc), **none)
+        pad.link = link
+        return dict(dev, link='heartbeat motion_sensors %s, ttl %.2f s' % (dev['motion'], link.ttl),
+                    heartbeat='motion_sensors', heartbeat_device=dev['motion'], heartbeat_ttl_s=link.ttl,
+                    hid_device=None)
+    if not bluetooth:
+        return dict(dev, link='none (USB: a cable pull removes the device)', **none)
+    # Bluetooth, no Motion Sensors device (hid-generic): hidraw of the same controller.
+    if dev['gamepads'] != 1:
+        raise SystemExit('teleop_ps4: %d Sony gamepads connected: the hidraw heartbeat must belong to the one '
+                         'joy_node reads. Connect only one controller' % dev['gamepads'])
+    hid, raw, why = ps4_hidraw(dev['sysfs'], str(cfg['link_vendor']), sys_root, dev_root)
+    if raw is None:
+        if required:
+            raise SystemExit('teleop_ps4: controller on Bluetooth, no "%s" device and no hidraw heartbeat (%s): a '
+                             'link drop could not be seen (joy_node repeats the last state). Use the USB cable.'
+                             % (cfg['link_device_match'], why))
+        return dict(dev, link='none (Bluetooth, no heartbeat: %s)' % why, **dict(none, hid_device=hid))
+    if os.access(raw, os.W_OK):
+        raise SystemExit('teleop_ps4: %s is WRITABLE by this user: SDL in joy_node could open it through HIDAPI '
+                         '(read-write), change the button order and switch the report mode. Install the READ-only '
+                         '%s (README) instead of a read-write rule' % (raw, HIDRAW_RULE))
+    link = LinkWatch(float(cfg['hidraw_ttl_s']), 'hidraw', min_rate=float(cfg['hidraw_min_rate_hz']))
     try:
-        link.start(dev['motion'])
+        link.start(raw)
     except OSError as exc:
-        if bluetooth and cfg['link_required_on_bluetooth']:
-            raise SystemExit('teleop_ps4: cannot read %s (%s): add the user to group input (sudo usermod -aG input '
-                             '$USER, log out and in), or use the USB cable' % (dev['motion'], exc))
-        return dict(dev, link='none (%s unreadable: %s; USB)' % (dev['motion'], exc))
+        if required:
+            raise SystemExit('teleop_ps4: cannot read %s of %s (%s): install %s (sudo, tools/real_car_tests/README '
+                             '"PS4 hidraw heartbeat"), or use the USB cable' % (raw, hid, exc.strerror or exc,
+                                                                                HIDRAW_RULE))
+        return dict(dev, link='none (%s unreadable: %s)' % (raw, exc), **dict(none, hid_device=hid))
     pad.link = link
-    return dict(dev, link='heartbeat %s, ttl %.2f s' % (dev['motion'], link.ttl))
+    return dict(dev, link='heartbeat hidraw %s (%s), ttl %.2f s, min %.0f Hz' % (raw, hid, link.ttl, link.min_rate),
+                heartbeat='hidraw', heartbeat_device=raw, heartbeat_ttl_s=link.ttl, hid_device=hid)
 
 
 def ps4_precheck(node, cfg, synthetic=False):
@@ -3552,21 +3818,30 @@ def t3_precheck(prof, p, steer_cap, converter_params, base_off, clip):
                                      float(prof.get('clear_extra_m', 0.0))))
 
 
-def teleop_start_info(prof, converter_params, vesc_yamls, vesc_params):
+def teleop_start_info(prof, converter_params, vesc_yamls, vesc_params, ps4_info=None):
     """teleop_ps4 start-up record: safety mode, throttle mode, teleop_max_speed_mps, brake current, VESC yaml (matched
-    from the running vesc_driver), stopping-distance estimate. -> dict (start_line = the runner_events START detail)."""
+    from the running vesc_driver), stopping-distance estimate, link heartbeat source (ps4_precheck: motion_sensors |
+    hidraw | none | synthetic, device, ttl, rate at rest). -> dict (start_line = the runner_events START detail)."""
     cfg, v = prof['ps4_cfg'], float(prof['speed'])
     lat, dec = float(cfg['deadman_latency_s']), float(cfg['floor_decel_mps2'])
     d = stopping_distance(v, lat, dec)
     yaml_txt = ','.join(vesc_yamls) if vesc_yamls else 'UNKNOWN(speed_max %s, servo %s..%s)' % (
         vesc_params.get('speed_max'), vesc_params.get('servo_min'), vesc_params.get('servo_max'))
+    lk = (ps4_info or {}).get('link') or {}
+    rate = (ps4_info or {}).get('link_rate_hz')
+    heartbeat = dict(source=lk.get('heartbeat', 'unknown'), device=lk.get('heartbeat_device'),
+                     ttl_s=lk.get('heartbeat_ttl_s'), hid_device=lk.get('hid_device'), rate_at_rest_hz=rate)
+    hb_txt = '%s%s%s%s' % (heartbeat['source'], ':%s' % heartbeat['device'] if heartbeat['device'] else '',
+                           ' ttl=%.2fs' % heartbeat['ttl_s'] if heartbeat['ttl_s'] is not None else '',
+                           ' rate=%.0fHz' % rate if rate is not None else '')
     line = ('safety_mode=%s throttle_mode=%s teleop_max_speed_mps=%.2f brake_current_a=%s vesc_yaml=%s '
-            'stop_estimate_m=%.2f (v*%.2f + v^2/(2*%.1f); braking floor-verified only at %.1f m/s)'
+            'heartbeat=%s stop_estimate_m=%.2f (v*%.2f + v^2/(2*%.1f); braking floor-verified only at %.1f m/s)'
             % (prof.get('safety_mode', 'autonomy'), prof['throttle_mode'], v, converter_params.get('brake_current_a'),
-               yaml_txt, d, lat, dec, float(cfg['decel_verified_at_mps'])))
+               yaml_txt, hb_txt, d, lat, dec, float(cfg['decel_verified_at_mps'])))
     return dict(safety_mode=prof.get('safety_mode', 'autonomy'), throttle_mode=prof['throttle_mode'],
                 teleop_max_speed_mps=v, brake_current_a=converter_params.get('brake_current_a'),
-                vesc_yaml=vesc_yamls, vesc_params=vesc_params, stop_estimate_m=d, start_line=line)
+                vesc_yaml=vesc_yamls, vesc_params=vesc_params, stop_estimate_m=d, heartbeat=heartbeat,
+                start_line=line)
 
 
 def teleop_start_text(prof, ti):
@@ -3728,7 +4003,7 @@ def drive_session(args, p, prof, r, node):
     teleop_ps4 = None
     if prof.get('ps4'):
         vparams = node.get_params('vesc_driver', list(VESC_MATCH_KEYS))
-        teleop_ps4 = teleop_start_info(prof, converter_params, vesc_yaml_match(vparams, vp.CONFIG), vparams)
+        teleop_ps4 = teleop_start_info(prof, converter_params, vesc_yaml_match(vparams, vp.CONFIG), vparams, ps4_info)
     info = dict(test=args.test, profile=prof, live=args.live, fast=bool(args.fast), started=stamp, git_commit=commit,
                 teleop_ps4=teleop_ps4, safety_mode=prof.get('safety_mode'),
                 stop_method=method, converter=prof['converter'], converter_params=converter_params,

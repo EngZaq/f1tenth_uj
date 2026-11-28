@@ -124,7 +124,8 @@ python3 ~/f1tenth_uj/tools/real_car_tests/analyze.py <results folder printed by 
   from every `/ps4/joy` message), circle = KILL. Controller check (4 steps) verifies the configured axes / signs and
   R1 / L1 / circle, and names the index it saw on a mismatch. Ramp 0.5 m/s^2 on increases, stops immediate.
 - **Controller loss:** `/ps4/joy` > 0.20 s, header stamp > 0.25 s / zero / future, or the Bluetooth **link heartbeat**
-  (`LinkWatch`, DS4 "Motion Sensors" evdev device, > 0.20 s or removed) = deadman released (`CONTROLLER_LOST`). Needed
+  (`LinkWatch`, DS4 "Motion Sensors" evdev device, > 0.20 s or removed; on the Jetson's hid-generic the controller's
+  hidraw, > 0.10 s: "PS4 hidraw heartbeat" below) = deadman released (`CONTROLLER_LOST`). Needed
   because joy_node's autorepeat re-publishes the last state (R1 held) with fresh stamps after a link drop. joy_node
   must run `autorepeat_rate 50`, `deadzone 0.0`, `sticky_buttons false` (precheck).
 - **Speed:** `--speed` 0.15..1.5 (default 0.3; 1.6 refused), equal to the mux cap; vesc_driver `speed_max` must reach it
@@ -134,7 +135,8 @@ python3 ~/f1tenth_uj/tools/real_car_tests/analyze.py <results folder printed by 
 - **Events** (`runner_events.csv`): START, ARMED, DEADMAN_RELEASED, BRAKE_BUTTON (pressed / released), STICK_STOP,
   NO_JUMP_START, KILL, CONTROLLER_LOST (with `last_joy_wall` / `last_link_wall`), CONTROLLER_OK, WARN, WARN_CLEAR.
 - **`teleop_onset.py <run>`**: brake onset per stop event from the bag (converter STOP_BRAKE), CONTROLLER_LOST verdict
-  (< 0.3 s PASS, >= 0.5 s use USB), L1 stop distance (VESC, LiDAR, estimate).
+  (< 0.3 s PASS, >= 0.5 s use USB), L1 stop distance (VESC, LiDAR, estimate). hidraw heartbeat run (`run_info.json`):
+  every CONTROLLER_LOST row is referenced to the last hidraw report (joy_node's autorepeat continues after the loss).
 - **`teleop_stub_test.py --work <dir>`** (LAPTOP ONLY, refuses with a VESC device / domain 42 / no localhost-only):
   real mux + converter + runner (pty), stub VESC, fake joy_node / LiDAR / IMU; phase A teleop, phase B autonomy.
   `--converter-table <yaml>` picks the converter steering table (default the T3 table).
@@ -142,6 +144,40 @@ python3 ~/f1tenth_uj/tools/real_car_tests/analyze.py <results folder printed by 
   ground-checked (linkage play ~2 deg, fix 29 Nov; T3 not redone): `servo_offset` override 0.36 (straight), left
   (0, 0.36) -> (0.28, 0.10), right (0, 0.36) -> (-0.28, 0.68) = the full driving clip; `vesc_teleop_erpm12620.yaml`
   clips at 0.10-0.68, so both ends pass. Teleop / mapping at <= 0.5 m/s only; replaced by a new T3 table after the fix.
+
+### PS4 hidraw heartbeat (28 Nov, Bluetooth on the Jetson)
+
+The Jetson kernel has no `hid_sony` / `hid_playstation`: the DS4 (054C:09CC) runs on hid-generic = `js0` + one event
+device + `/dev/hidrawN`, no "Motion Sensors" device. The runner then uses **hidraw as the link heartbeat** (Motion
+Sensors stays first when it exists):
+
+- The node is found via sysfs: the gamepad's `S: Sysfs=` (`/proc/bus/input/devices`) is
+  `.../0005:054C:09CC.xxxx/input/inputN`; that HID device's `hidraw/` names its one `hidrawM`. Never a guessed hidraw0.
+  More than one Sony gamepad = refused.
+- Opened **read-only**, never written, no ioctl / feature report: the controller stays in reduced mode 0x01 (10-byte
+  reports), joy_node (evdev) is unaffected. Report length / id counts go to `runner_summary.json` `ps4_link.reports`.
+- No report for `hidraw_ttl_s` 0.10 s = `PS4_LINK_LOST` = `CONTROLLER_LOST` -> brake. Controller check 1/4 (hands off
+  1.5 s) refuses < `hidraw_min_rate_hz` 50 reports/s (measured 28 Nov: 198/s).
+- Source in the START line (`heartbeat=hidraw:/dev/hidrawM ttl=0.10s rate=198Hz`) and `run_info.json`
+  (`teleop_ps4.heartbeat`, `ps4.link`).
+- **Permissions:** install `config/real_car/udev/99-ds4-hidraw.rules` once (read-only for group ftenth, mode 0640):
+
+  ```bash
+  sudo install -m 0644 config/real_car/udev/99-ds4-hidraw.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --action=add --subsystem-match=hidraw   # or reconnect the controller
+  ls -l /dev/hidraw*                                           # crw-r----- 1 root ftenth
+  ```
+
+  Never make it writable: SDL 2.0.20 in joy_node opens hidraw read-write for HIDAPI and would take the controller over
+  (other button order, report mode switched). The runner **refuses a hidraw the user can write**.
+- **Stand test** (wheels in the air; launch, joy_node and runner exactly as SESSION_HANDOFF step b; ask first, car ON
+  THE STAND): check 1/4 prints `hidraw heartbeat N reports/s at rest`; START line `heartbeat=hidraw:...`.
+  (h1) options, R1 held, stick centred, controller still 30 s -> no `CONTROLLER_LOST`. (h2) options, R1, stick up
+  (wheels spin at 0.3 m/s), switch the controller off (hold PS 10 s) -> `CONTROLLER_LOST` (`PS4_LINK_LOST`) -> brake.
+  `q`, then `teleop_onset.py <run>`: the CONTROLLER_LOST row (reference "last hidraw report") PASS < 0.3 s.
+  `runner_summary.json` `ps4_link`: `max_gap_s` (Bluetooth pauses; near 0.10 s = propose a new TTL with the numbers,
+  never changed silently) and `reports` (expect only `10 bytes id 0x01`).
 
 ## T1: stop behaviour on the stand (F-01)
 

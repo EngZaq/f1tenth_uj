@@ -14,7 +14,8 @@
 #   buttons: 0 cross, 1 circle, 2 triangle, 3 square, 4 L1, 5 R1, 6 L2, 7 R2, 8 share, 9 options, 10 PS,
 #            11 L3, 12 R3 (13 buttons)
 #   axes:    0 left X, 1 left Y, 2 L2, 3 right X, 4 right Y, 5 R2, 6 d-pad X, 7 d-pad Y (8 axes)
-# If SDL opens the controller through HIDAPI (/dev/hidraw* readable by the user, e.g. a steam udev rule) the order
+# If SDL opens the controller through HIDAPI (/dev/hidraw* READ-WRITE for the user, e.g. a steam udev rule; SDL
+# 2.0.20 opens hidraw O_RDWR, so the read-only 99-ds4-hidraw.rules does not trigger it) the order
 # is SDL's game-controller order instead: buttons 0 cross, 1 circle, 2 square, 3 triangle, 4 share, 5 PS,
 # 6 options, 7 L3, 8 R3, 9 L1, 10 R1; axes 0 left X, 1 left Y, 2 right X, 3 right Y, 4 L2, 5 R2. The check then
 # names the indices it saw: change them here (deadman 10, brake 9, kill [1, 0, 2], arm 6, placement 3,
@@ -52,6 +53,14 @@ ps4_teleop:
   link_device_match: Motion Sensors # /proc/bus/input/devices Name suffix of the DS4 motion-sensor device
   link_vendor: '054c'               # Sony
   link_required_on_bluetooth: true  # controller on Bluetooth (Bus=0005) without a heartbeat device: refused
+  # hidraw heartbeat (28 Nov): used on Bluetooth only when there is NO Motion Sensors device (the Jetson kernel has
+  # no hid_sony / hid_playstation: the DS4 runs on hid-generic = js0 + one event device + /dev/hidrawN). The node is
+  # found via sysfs under the SAME HID device (0005:054C:09CC.xxxx) as the gamepad, opened read-only, never written
+  # (no feature report: the controller stays in reduced mode 0x01, joy_node's mapping unchanged). Needs
+  # config/real_car/udev/99-ds4-hidraw.rules (READ-only for ftenth; a hidraw writable by the user is refused).
+  # Measured 28 Nov, controller still: 198 reports/s, 10-byte reports (0x01).
+  hidraw_ttl_s: 0.10                # no hidraw report for this long = link LOST = CONTROLLER_LOST -> brake
+  hidraw_min_rate_hz: 50.0          # controller check 1/4 (hands off 1.5 s): fewer reports/s = refused
   check_max_gap_s: 0.10             # controller check: /ps4/joy max gap at rest (autorepeat 50 Hz -> 0.02 s)
   check_timeout_s: 30.0             # each controller-check step
   # --- what joy_node must run with (runner precheck reads its parameters) -------------------------------------

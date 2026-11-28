@@ -25,7 +25,12 @@ For Moatasem and for the next Claude Code session. Read this, then
   **Bluetooth link heartbeat** lost (0.20 s) = deadman released. **joy_node autorepeat DOES hide a Bluetooth drop**
   (it re-publishes the last state, R1 held, with a fresh stamp until the kernel removes the device after the link
   supervision timeout, seconds), so the runner also reads the DS4 "Motion Sensors" input device, which reports with
-  every input report whatever the hands do. Bluetooth without that device = refused (use USB). joy_node:
+  every input report whatever the hands do. **Jetson (28 Nov): no `hid_sony` / `hid_playstation` in the kernel, the DS4
+  runs on hid-generic (js0 + event5 + hidraw, NO Motion Sensors device): the runner then uses the controller's
+  `/dev/hidrawN` as the heartbeat** (found via sysfs under the same `0005:054C:09CC.xxxx` HID device as the gamepad,
+  read-only, no feature report, reduced mode 0x01 kept; lost after **0.10 s** = `CONTROLLER_LOST` -> brake; check 1/4
+  refuses < 50 reports/s at rest; measured 198/s). Needs the read-only udev rule (step a). Bluetooth with neither
+  heartbeat = refused (use USB). joy_node:
   `autorepeat_rate 50` (a still hand keeps the stream), `deadzone 0.0` (one deadzone: the yaml's 0.10). Pipeline
   bound: runner 0.20-0.22 s + mux tick 0.05 + converter 0.02 < 0.3 s. VESC firmware timeout 250 ms / 5 A unchanged.
 - **Speed:** `--speed` = teleop_max_speed_mps (default 0.3, floor 0.15, hard ceiling 1.5 in code: 1.6 refused) = launch
@@ -40,6 +45,9 @@ For Moatasem and for the next Claude Code session. Read this, then
   0.06 s. Teleop: obstacle 0.5 m and no front return = WARN only, no brake; keyboard runner and a plain MANUAL
   refused. Autonomy: the same two scenes latch `LATCH_STOP_FRONT_SCAN_NOT_CLEAR` (0.06 / 0.07 s). If the stand
   CONTROLLER_LOST onset is >= 0.3 s with joy_node silent: `joy_ttl_s: 0.15` in `ps4_teleop.yaml` (margin) or USB.
+  hidraw heartbeat (28 Nov, Jetson): self-tests cover the sysfs lookup, 0.10 s loss -> CONTROLLER_LOST + zero with
+  joy_node autorepeating, the 50 Hz refusal, wrong / unreadable / writable hidraw refused, Motion Sensors preferred;
+  `teleop_onset.py` takes the last hidraw report as the CONTROLLER_LOST reference. **Not yet run on the car.**
 
 - **Provisional teleop steering table (28 Nov):** `config/real_car/t1b_converter_teleop_provisional.yaml` (linear,
   NOT ground-checked; linkage play ~2 deg, fix 29 Nov; T3 not redone): straight 0.36 (converter `servo_offset`
@@ -64,9 +72,16 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
                                           # controller: hold SHARE + PS until the light bar flashes fast
                                           # pair <MAC> / trust <MAC> / connect <MAC> / scan off / quit
    grep -B1 -A5 "Wireless Controller" /proc/bus/input/devices
-                                          # need BOTH "Wireless Controller" and "Wireless Controller Motion Sensors"
-                                          # (Bus=0005 Bluetooth, 0003 USB); no Motion Sensors on Bluetooth = USB only
+                                          # Bus=0005 Bluetooth, 0003 USB. "Wireless Controller Motion Sensors" only
+                                          # with hid_sony / hid_playstation; the Jetson has neither (hid-generic):
+                                          # one "Wireless Controller" (event5 js0) -> hidraw heartbeat below
    groups | grep -w input || echo "sudo usermod -aG input $USER, then log out and in"
+   # Bluetooth on the Jetson, ONCE: hidraw READ-only for ftenth (never rw: SDL in joy_node would take the controller
+   # over through HIDAPI; the runner refuses a writable hidraw). README "PS4 hidraw heartbeat".
+   sudo install -m 0644 ~/f1tenth_uj/config/real_car/udev/99-ds4-hidraw.rules /etc/udev/rules.d/
+   sudo udevadm control --reload-rules
+   sudo udevadm trigger --action=add --subsystem-match=hidraw    # or reconnect the controller
+   ls -l /dev/hidraw*                     # crw-r----- 1 root ftenth (the runner finds the right one via sysfs)
    ros2 run joy joy_enumerate_devices     # device 0
    # terminal C, stays running (start it AFTER preflight.sh clean + the launch):
    ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false
@@ -87,9 +102,12 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    ~/f1tenth_uj/tools/real_car_tests/preflight.sh stack t1b
    python3 ~/f1tenth_uj/tools/real_car_tests/run_test.py --test teleop_ps4 --speed 0.3 --fast
    ```
-   Controller check (4 prompts: hands off; LEFT stick left; RIGHT stick up; press R1, L1, circle). The START line
-   must read `safety_mode=teleop throttle_mode=fixed teleop_max_speed_mps=0.30 brake_current_a=5.0
-   vesc_yaml=vesc_teleop_erpm12620.yaml`. Then, each from options + R1 held + stick centred, then stick UP (wheels
+   Controller check (4 prompts: hands off; LEFT stick left; RIGHT stick up; press R1, L1, circle). Bluetooth on the
+   Jetson: `PS4 link: heartbeat hidraw /dev/hidrawN (0005:054C:09CC.xxxx), ttl 0.10 s` and check 1/4 prints the
+   reports/s at rest (>= 50, expect ~198). The START line must read `safety_mode=teleop throttle_mode=fixed
+   teleop_max_speed_mps=0.30 brake_current_a=5.0 vesc_yaml=vesc_teleop_erpm12620.yaml heartbeat=hidraw:/dev/hidrawN
+   ttl=0.10s rate=...Hz` (USB: `heartbeat=none`). **hidraw first checks** (before 1-5): (h1) options, R1 held, stick
+   centred, controller still **30 s** -> no `CONTROLLER_LOST` in the runner output; (h2) = step (5) below. Then, each from options + R1 held + stick centred, then stick UP (wheels
    at 0.3 m/s): (1) **L1** -> wheels brake, still ARMED; release L1 with the stick still up -> wheels stay still;
    centre, up -> spin. (2) **stick to centre** -> brake; up -> spin. (3) **R1 release** -> brake, segment ends.
    (4) options, R1, up, **circle** -> brake, latched: R1 + stick do nothing until options. (5) options, R1, up, then
@@ -100,7 +118,9 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    ```
    Every row: brake onset after the event. **CONTROLLER_LOST row: PASS < 0.3 s; 0.3-0.5 MARGINAL (repeat); >= 0.5 s:
    use the USB cable for all floor runs.** Its reference says which detector fired (last link report = heartbeat;
-   last /ps4/joy = joy_node silent).
+   last /ps4/joy = joy_node silent; **last hidraw report** = any CONTROLLER_LOST of a hidraw run). A
+   `CONTROLLER_LOST` with the controller still (h1) = a Bluetooth pause >= 0.10 s: note `ps4_link.max_gap_s` from
+   `runner_summary.json`; do not change `hidraw_ttl_s` without a measured proposal.
 **c) Floor teleop steps** (hall / corridor, spotter, hand on the disconnect; in `safety_mode:=teleop` the 0.80 m gate
    only warns: YOU are the obstacle stop). Car still 10 s at start (IMU). Per step: A as in b) with
    `max_speed_mps:=<v>`, B `run_test.py --test teleop_ps4 --speed <v> --fast`, a few minutes of driving with one L1
