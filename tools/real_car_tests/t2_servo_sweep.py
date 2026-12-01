@@ -24,9 +24,28 @@ Rules (Moatasem, 14 Nov; two servos already burned on this car), values in vehic
   DIR/extend_right.json records the last free point, the stop and the proposed right driving clip
   (= last free point, one step before the stop). The left side is never commanded.
 
+- --centre VALUE (1 Dec): sweep from VALUE instead of vehicle_params steering.servo_offset; it must
+  be inside the approved t2 range (and the driver clip). vehicle_params.yaml is not changed.
+- --measure-at LIST (1 Dec): the sweep still visits every 0.02 point with the binding prompt, but asks
+  for wheel angles only at the grid point nearest each listed value (printed at the start), plus
+  each side's last free point (end of travel) when that side ends. That last point is approached
+  outward (from one step inside), like the other points of its side.
+- --backlash-check (1 Dec): after both sides (no relaunch pending): centre-0.08, then 0.02 steps up
+  to the centre and measure (approach from the left), then centre+0.08, steps down, measure (approach
+  from the right). Never further out than that side's last free point.
+- The options of a new sweep are stored in DIR/run.json; --resume / --extend-right / --fit use them.
+- points.csv column approach: from_left = the last servo move was upward (servo increasing, i.e.
+  coming from the left-steer side), from_right = downward, unknown = no move yet (start point).
+- fit.json adds: per_side (offset, gain servo/rad and deg/servo; one backlash branch each: left =
+  points approached from_right, right = from_left), centre_by_approach (servo
+  where the mean of the two wheel angles is 0, per approach direction, and their midpoint),
+  backlash_deg (mean angle) / backlash_servo from that pair inside it, and the measure_at plan.
+  The top-level backlash_deg / backlash_servo keep their old meaning (centre_from_<side> pair).
+
 Wheel angles in degrees, + = wheel turned LEFT (servo below the centre steers left: gain -0.50).
 
   t2_servo_sweep.py                  new sweep
+  t2_servo_sweep.py --centre 0.36 --measure-at 0.30,0.22,0.12,0.36,0.42,0.50,0.60 --backlash-check
   t2_servo_sweep.py --resume DIR     continue after relaunching with a wider clip
   t2_servo_sweep.py --extend-right DIR   right-side limit extension, linked to that run
   t2_servo_sweep.py --fit DIR        fit only (offline)
@@ -47,7 +66,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import params as vp  # noqa: E402
 
-FIELDS = ['wall', 'kind', 'side', 'servo', 'servo_seen', 'left_deg', 'right_deg', 'binding', 'note']
+FIELDS = ['wall', 'kind', 'side', 'servo', 'servo_seen', 'left_deg', 'right_deg', 'binding', 'note',
+          'approach']
 FORBIDDEN_NODES = {'physical_drive_mux', 'ackermann_to_vesc_node', 't1b_stop_converter',
                    'real_car_test_runner'}
 ZERO_LIMITS = ['speed_min', 'speed_max', 'current_min', 'current_max', 'brake_min', 'brake_max',
@@ -55,6 +75,13 @@ ZERO_LIMITS = ['speed_min', 'speed_max', 'current_min', 'current_max', 'brake_mi
 RATE_HZ = 50.0
 EXT_TAG = 'extend_right'
 VESC_SERVO_MAX = 1.0    # VESC firmware truncates the servo output to 0..1 (pwm_servo.c)
+BACKLASH_SPAN = 0.08    # --backlash-check: start this far from the centre on each side
+BACKLASH_DWELL_S = 0.3  # --backlash-check: pause at each step on the way back to the centre
+BACKLASH_NOTES = {'left': ('backlash_from_left', 'centre_from_left'),
+                  'right': ('backlash_from_right', 'centre_from_right')}
+SIGN_HELP = ('  Sign: + = wheel turned LEFT, - = wheel turned RIGHT (degrees, left wheel first).\n'
+             '  Example: "12.5 9.8" = both wheels left, "-9.8 -12.5" = both wheels right. '
+             's = skip, q = quit.')
 
 
 # ---------------------------------------------------------------- pure logic
@@ -111,7 +138,7 @@ def linear_fit(xs, ys):
     return offset, gain, rms
 
 
-def fit_rows(rows, centre):
+def fit_rows(rows, centre, plan=None):
     """Servo -> angle results from measured rows (binding rows excluded)."""
     meas = [r for r in rows if r['kind'] == 'measure' and r['left_deg'] not in ('', None)]
     pts = [(float(r['servo']), equivalent_angle(float(r['left_deg']), float(r['right_deg'])), r)
@@ -126,8 +153,13 @@ def fit_rows(rows, centre):
         out.update(offset=round(off, 4), gain=round(g, 4), rms_servo=round(rms, 5),
                    rms_deg=round(math.degrees(rms / abs(g)), 3) if g else None,
                    centre=centre, offset_disagrees_with_centre=abs(off - centre) > 0.005)
+    # Per-side fit = one backlash branch: rows with an approach recorded join the side whose outward
+    # moves share it (left: from_right, right: from_left; 'unknown' joins neither); older rows
+    # without the column are split by the wheel-angle sign as before.
+    outward = {'left': 'from_right', 'right': 'from_left'}
     for name, sel in (('left', lambda d: d >= -1e-3), ('right', lambda d: d <= 1e-3)):
-        sub = [(s, d) for s, d, _ in pts if sel(d)]
+        sub = [(s, d) for s, d, r in pts
+               if (r.get('approach') == outward[name] if r.get('approach') else sel(d))]
         f = linear_fit([d for _, d in sub], [s for s, _ in sub])
         if f:
             out['%s_offset' % name], out['%s_gain' % name] = round(f[0], 4), round(f[1], 4)
@@ -137,6 +169,18 @@ def fit_rows(rows, centre):
     out['max_right_rad'] = round(min(angles), 4)
     out['max_left_servo'] = min((s for s, d, _ in pts if d == max(angles)), default=None)
     out['max_right_servo'] = max((s for s, d, _ in pts if d == min(angles)), default=None)
+    per_side = {}
+    for name in ('left', 'right'):
+        g = out.get('%s_gain' % name)
+        if g is not None:
+            per_side[name] = dict(offset=out['%s_offset' % name], gain_servo_per_rad=g,
+                                  gain_deg_per_servo=round(math.degrees(1.0 / g), 2) if g else None,
+                                  rms_servo=out['%s_rms_servo' % name],
+                                  approach=sorted({r.get('approach') or 'unknown' for r in meas
+                                                   if r['side'] == name}))
+    out['per_side'] = per_side
+    # Legacy top-level backlash (unchanged, so refitting older runs gives the same numbers):
+    # equivalent Ackermann angle of the centre_from_<side> pair, full-fit gain.
     c = {r['note']: equivalent_angle(float(r['left_deg']), float(r['right_deg']))
          for r in meas if r['note'] in ('centre_from_left', 'centre_from_right')}
     if len(c) == 2:
@@ -144,6 +188,11 @@ def fit_rows(rows, centre):
         out['backlash_deg'] = round(math.degrees(dd), 3)
         if full and full[1]:
             out['backlash_servo'] = round(abs(dd * full[1]), 4)
+    cba = centre_by_approach(meas, out)
+    if cba:
+        out['centre_by_approach'] = cba
+    if plan:
+        out['measure_at'] = [dict(p, measured=measured_at(rows, p['side'], p['grid'])) for p in plan]
     out['binding'] = [dict(servo=float(r['servo']), side=r['side'], note=r['note'])
                       for r in rows if r['kind'] == 'pulse' and r['binding'] == 'yes']
     out['ended_by_operator'] = [dict(servo=float(r['servo']), side=r['side'], note=r['note'])
@@ -157,6 +206,107 @@ def fit_rows(rows, centre):
         if stops:
             out['%s_stop_servo' % side] = stops[0]
     return out
+
+
+def centre_by_approach(meas, fit):
+    """Centre per approach direction: servo where the mean of the two wheel angles is 0, from the
+    centre measurement approached from that side (--backlash-check row, else the older
+    centre_from_<side> row): centre = servo - g * mean (rad), g = near-centre gain (mean of the
+    per-side gains, else the full fit). Backlash = from_left - from_right (mean angle, deg) and the
+    centre gap (servo). None without any centre measurement of a known side."""
+    gains = [fit[k] for k in ('left_gain', 'right_gain') if fit.get(k)]
+    g = sum(gains) / len(gains) if len(gains) == 2 else fit.get('gain')
+    cen = {}
+    for side, notes in BACKLASH_NOTES.items():
+        for note in notes:
+            rs = [r for r in meas if r['note'] == note]
+            if rs:
+                r = rs[-1]
+                mean = 0.5 * (float(r['left_deg']) + float(r['right_deg']))
+                c = round(float(r['servo']) - g * math.radians(mean), 4) if g else None
+                cen[side] = dict(servo=float(r['servo']), mean_deg=round(mean, 3), centre_servo=c,
+                                 source=note, approach=r.get('approach') or 'unknown')
+                break
+    if not cen:
+        return None
+    res = dict(from_left=cen.get('left'), from_right=cen.get('right'),
+               near_centre_gain=round(g, 4) if g else None)
+    if len(cen) == 2:
+        res['backlash_deg'] = round(cen['left']['mean_deg'] - cen['right']['mean_deg'], 3)
+        cl, cr = cen['left']['centre_servo'], cen['right']['centre_servo']
+        if cl is not None and cr is not None:
+            res['midpoint_servo'] = round(0.5 * (cl + cr), 4)
+            res['backlash_servo'] = round(abs(cl - cr), 4)
+    return res
+
+
+def approach_label(direction):
+    """+1 = last servo move upward (came from the left-steer side), -1 = downward, None = no move."""
+    return {1: 'from_left', -1: 'from_right'}.get(direction, 'unknown')
+
+
+def check_centre(value, rules):
+    """--centre: finite and strictly inside the approved t2 range; rounded to 0.001."""
+    lo, hi = float(rules['approved_servo_min']), float(rules['approved_servo_max'])
+    v = float(value)
+    if not math.isfinite(v) or not lo < round(v, 3) < hi:
+        raise SystemExit('--centre %s: must be inside the approved t2 range (%.3f < centre < %.3f).'
+                         % (value, lo, hi))
+    return round(v, 3)
+
+
+def side_grid(side, centre, rules):
+    """The points the sweep visits on one side inside the approved range, in visiting order."""
+    lo, hi = float(rules['approved_servo_min']), float(rules['approved_servo_max'])
+    out, e = [], centre
+    while True:
+        e = next_point(side, e, rules)
+        if not lo - 1e-9 <= e <= hi + 1e-9:
+            return out
+        out.append(e)
+
+
+def parse_list(text):
+    try:
+        vals = [float(x) for x in text.split(',') if x.strip()]
+    except ValueError:
+        raise SystemExit('--measure-at: comma-separated servo values, e.g. 0.30,0.22,0.36')
+    if not vals:
+        raise SystemExit('--measure-at: empty list')
+    return vals
+
+
+def measure_plan(values, centre, rules):
+    """--measure-at: the sweep grid point nearest each value (tie: the one nearer the centre)."""
+    lo, hi = float(rules['approved_servo_min']), float(rules['approved_servo_max'])
+    plan = []
+    for v in values:
+        if not math.isfinite(v) or not lo - 1e-9 <= v <= hi + 1e-9:
+            raise SystemExit('--measure-at %s: outside the approved t2 range %.3f..%.3f.' % (v, lo, hi))
+        v = round(v, 3)
+        if abs(v - centre) < 1e-6:
+            plan.append(dict(requested=v, side='centre', grid=centre))
+            continue
+        side = 'left' if v < centre else 'right'
+        grid = side_grid(side, centre, rules)
+        if not grid:
+            raise SystemExit('--measure-at %s: no sweep point on the %s side.' % (v, side))
+        g = min(grid, key=lambda x: (round(abs(x - v), 6), abs(x - centre)))
+        plan.append(dict(requested=v, side=side, grid=g))
+    return plan
+
+
+def plan_targets(plan, side, servo):
+    """Requested values of the plan that map to this grid point of this side."""
+    return [p['requested'] for p in plan or [] if p['side'] == side and abs(p['grid'] - servo) < 1e-6]
+
+
+def backlash_path(centre, side, edge, step, span=BACKLASH_SPAN):
+    """--backlash-check: servo values from centre -/+ span (never past that side's last free point)
+    back to the centre in step steps; [] if that side has no free point a full step out."""
+    sign = -1 if side == 'left' else 1
+    n = int(math.floor(min(span, abs(edge - centre)) / step + 1e-6))
+    return [round(centre + sign * k * step, 3) for k in range(n, -1, -1)] if n else []
 
 
 def extend_state(rows):
@@ -407,13 +557,160 @@ def self_test():
     # an extension that already ended commands nothing and asks nothing
     idle = FakeNode()
     assert extend_right(idle, rules, rows_x, None, None, 1.0) is None and idle.went == []
+    self_test_centre_options(rules)
     print('PASS: sweep order (0.02 inside the range, then 0.01), live range 0.10-0.60 grid and')
     print('      edges, clip relaunch values,')
     print('      equivalent Ackermann angle, linear + per-side fit, backlash, binding record,')
     print('      resume edges, side ended by operator (e), one relaunch for both sides,')
     print('      --extend-right (y / e / clip pause, stop never passed, last free point measured,')
-    print('      fit max_right + last free / stop, summary driving clip).')
+    print('      fit max_right + last free / stop, summary driving clip),')
+    print('      --centre (approved range only), --measure-at (nearest grid point, tie nearer the centre,')
+    print('      outside range refused, binding prompt at every 0.02 point, last free point measured')
+    print('      outward), --backlash-check (0.02 steps to the centre from -0.08 / +0.08, never past a')
+    print('      free point), approach per point, centre per approach + midpoint + backlash, run.json.')
     print('      No ROS imported; nothing published.')
+
+
+def self_test_centre_options(rules):
+    """--centre / --measure-at / --backlash-check on a fake servo with backlash (no ROS)."""
+    import tempfile
+    from types import SimpleNamespace
+    r = dict(rules, approved_servo_min=0.10, approved_servo_max=0.60, inside_step=0.02,
+             outside_step=0.01, pulse_s=0.0)
+    # --centre: strictly inside the approved range
+    assert check_centre(0.36, r) == 0.36 and check_centre('0.3604', r) == 0.36
+    for bad in (0.10, 0.60, 0.05, 0.65, float('nan'), float('inf')):
+        try:
+            check_centre(bad, r)
+        except SystemExit:
+            continue
+        raise AssertionError('centre %r accepted' % bad)
+    # grid from 0.36: 0.02 steps reach both edges exactly
+    assert side_grid('left', 0.36, r) == [round(0.34 - 0.02 * k, 3) for k in range(13)]
+    assert side_grid('right', 0.36, r) == [round(0.38 + 0.02 * k, 3) for k in range(12)]
+    today = parse_list('0.30,0.22,0.12,0.36,0.42,0.50,0.60')
+    plan = measure_plan(today, 0.36, r)
+    assert [(q['side'], q['grid']) for q in plan] == [
+        ('left', 0.30), ('left', 0.22), ('left', 0.12), ('centre', 0.36), ('right', 0.42),
+        ('right', 0.50), ('right', 0.60)], plan
+    # off-grid values (centre 0.335): nearest grid point, tie -> the one nearer the centre
+    q = measure_plan([0.30, 0.305, 0.50], 0.335, r)
+    assert [x['grid'] for x in q] == [0.295, 0.315, 0.495], q
+    for bad in ('0.09', '0.61', 'x', ''):
+        try:
+            measure_plan(parse_list(bad), 0.36, r)
+        except SystemExit:
+            continue
+        raise AssertionError('measure-at %r accepted' % bad)
+    assert backlash_path(0.36, 'left', 0.10, 0.02) == [0.28, 0.30, 0.32, 0.34, 0.36]
+    assert backlash_path(0.36, 'right', 0.60, 0.02) == [0.44, 0.42, 0.40, 0.38, 0.36]
+    assert backlash_path(0.36, 'left', 0.32, 0.02) == [0.32, 0.34, 0.36]   # never past the free point
+    assert backlash_path(0.36, 'right', 0.36, 0.02) == []
+    assert approach_label(1) == 'from_left' and approach_label(-1) == 'from_right'
+    assert approach_label(None) == 'unknown'
+    assert '+ = wheel turned LEFT' in SIGN_HELP and '"12.5 9.8"' in SIGN_HELP and '"-9.8 -12.5"' in SIGN_HELP
+
+    true_c, back = 0.362, 0.03          # model: centre 0.362, 0.03 servo backlash, gains -0.45 / -0.50
+
+    class Car:
+        def __init__(self):
+            self.pos, self.dir, self.went = 0.36, None, []
+
+        def go(self, v):
+            v = round(v, 3)
+            if abs(v - self.pos) > 1e-6:
+                self.dir = 1 if v > self.pos else -1
+            self.pos = v
+            self.went.append(v)
+
+        def approach(self):
+            return approach_label(self.dir)
+
+        def wheels(self):
+            eff = self.pos - (self.dir or 0) * back / 2      # linkage lags the servo
+            d = math.degrees((eff - true_c) / (-0.45 if eff < true_c else -0.50))
+            return round(d, 3), round(d, 3)
+
+    def run_sweep(answers, plan, backlash=True):
+        car, rows, it = Car(), [], iter(answers)
+
+        def record(**kw):
+            rows.append({k: kw.get(k, '') for k in FIELDS})
+
+        def measure(servo, side, note=''):
+            car.go(servo)
+            ld, rd = car.wheels()
+            record(kind='measure', side=side, servo=servo, left_deg=ld, right_deg=rd, note=note,
+                   approach=car.approach())
+        saved = globals()['ask']
+        globals()['ask'] = lambda prompt, timeout: next(it)
+        try:
+            if plan_targets(plan, 'centre', 0.36):
+                measure(0.36, 'centre', 'centre_start')
+            relaunch = sweep_sides(car, r, 0.36, rows, record, measure, 0.10, 0.60, plan)
+            if backlash and not relaunch:
+                backlash_check(car, r, 0.36, rows, measure, dwell=0.0)
+        finally:
+            globals()['ask'] = saved
+        assert next(it, 'END') == 'END', 'unused answers'          # no prompt skipped
+        return car, rows, relaunch
+
+    # Today: 13 left points n + e at the 0.09 clip prompt, 12 right points n + e at 0.61
+    car, rows, relaunch = run_sweep(['n'] * 13 + ['e'] + ['n'] * 12 + ['e'], plan)
+    assert relaunch is None and min(car.went) == 0.10 and max(car.went) == 0.60
+    pulses = [float(x['servo']) for x in rows if x['kind'] == 'pulse']
+    assert pulses == side_grid('left', 0.36, r) + side_grid('right', 0.36, r)  # prompt at every point
+    lo_new, hi_new, lo, hi = [], [], 0.36, 0.36                  # outward only: each new extreme once
+    for v in car.went:
+        if v < lo - 1e-9:
+            lo = v
+            lo_new.append(v)
+        if v > hi + 1e-9:
+            hi = v
+            hi_new.append(v)
+    assert lo_new == side_grid('left', 0.36, r) and hi_new == side_grid('right', 0.36, r)
+    m = [(x['servo'], x['note'], x['approach']) for x in rows if x['kind'] == 'measure']
+    assert m == [(0.36, 'centre_start', 'unknown'),
+                 (0.30, 'measure_at 0.300', 'from_right'), (0.22, 'measure_at 0.220', 'from_right'),
+                 (0.12, 'measure_at 0.120', 'from_right'), (0.10, 'last_free', 'from_right'),
+                 (0.42, 'measure_at 0.420', 'from_left'), (0.50, 'measure_at 0.500', 'from_left'),
+                 (0.60, 'measure_at 0.600', 'from_left'),          # 0.60 = last free, measured once
+                 (0.36, 'backlash_from_left', 'from_left'), (0.36, 'backlash_from_right', 'from_right')], m
+    i = len(car.went) - 1 - car.went[::-1].index(0.28)
+    assert car.went[i:] == [0.28, 0.30, 0.32, 0.34, 0.36, 0.36, 0.44, 0.42, 0.40, 0.38, 0.36, 0.36], car.went[i:]
+    f = fit_rows(rows, 0.36, plan)
+    cb = f['centre_by_approach']
+    assert abs(cb['from_left']['centre_servo'] - (true_c + back / 2)) < 0.003, cb
+    assert abs(cb['from_right']['centre_servo'] - (true_c - back / 2)) < 0.003, cb
+    assert abs(cb['midpoint_servo'] - true_c) < 0.002 and abs(cb['backlash_servo'] - back) < 0.003, f
+    assert cb['backlash_deg'] > 0 and 'backlash_deg' not in f and all(x['measured'] for x in f['measure_at'])
+    assert abs(f['per_side']['right']['gain_servo_per_rad'] + 0.50) < 0.02, f['per_side']
+    assert f['per_side']['left']['approach'] == ['from_right'], f['per_side']
+    assert f['per_side']['right']['approach'] == ['from_left'], f['per_side']
+    # binding at 0.30 on the left: side ends at 0.32, measured approached outward from 0.34; nothing
+    # below 0.30 is ever commanded; the backlash check starts at 0.32, not 0.28
+    car, rows, _ = run_sweep(['n', 'n', 'y'] + ['n'] * 12 + ['e'], plan)
+    assert min(car.went) == 0.30 and car.went.count(0.30) == 1
+    lf = [x for x in rows if x['note'] == 'last_free']
+    assert len(lf) == 1 and lf[0]['servo'] == 0.32 and lf[0]['approach'] == 'from_right'
+    assert 0.28 not in car.went
+    assert [x['measured'] for x in fit_rows(rows, 0.36, plan)['measure_at']][:3] == [False] * 3
+    # clip pause on the right (Enter): no backlash check yet, one relaunch returned
+    car, rows, relaunch = run_sweep(['n'] * 13 + ['e'] + ['n'] * 12 + [''], plan)
+    assert relaunch == (0.10, 0.615) and not any(x['note'].startswith('backlash') for x in rows)
+    # run.json: resume / fit reuse the stored options; options on the command line are refused
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, 'run.json').write_text(json.dumps(dict(centre=0.36, measure_at=plan, backlash_check=True)))
+        a = SimpleNamespace(resume=d, extend_right=None, fit=None, centre=None, measure_at=None,
+                            backlash_check=False)
+        c, pl, bk, _ = resolve_options(a, {}, r)
+        assert c == 0.36 and pl == plan and bk
+        try:
+            resolve_options(SimpleNamespace(**dict(vars(a), centre=0.335)), {}, r)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError('--centre accepted on a run with run.json')
 
 
 # ---------------------------------------------------------------- operator I/O
@@ -438,16 +735,128 @@ def ask(prompt, timeout):
     return line
 
 
+# ---------------------------------------------------------------- sweep loop (no ROS; self-tested)
+
+def sweep_sides(node, rules, centre, rows, record, measure, clip_lo, clip_hi, plan=None):
+    """Both sides outward from the centre, left first (rules in the module doc). Without a plan every
+    confirmed point is measured and the centre is measured after each side (centre_from_<side>).
+    With a --measure-at plan only its grid points and each side's last free point are measured.
+    Returns the clip pair for one pending relaunch, or None."""
+    edges = edges_from_rows(rows, centre)
+    step = float(rules['inside_step'])
+    relaunch = None
+    for side in ('left', 'right'):
+        edge, done = edges[side]
+        start_edge, ended = edge, False
+        while not done:
+            target = next_point(side, edge, rules)
+            need = clip_needed(target, clip_lo, clip_hi, float(rules['clip_margin']))
+            if need:
+                ans = (ask('%s side: next point %.3f is outside the driver clip %.3f..%.3f. '
+                           'Enter = pause for a wider clip, e = end this side here:' % (
+                               side, target, clip_lo, clip_hi), 300) or '').lower()
+                if ans == 'e':
+                    record(kind='end', side=side, servo=edge, binding='end',
+                           note='ended by operator at the clip, next %.3f' % target)
+                    print('%s side ends at %.3f (operator).' % (side, edge))
+                    ended = True
+                else:
+                    relaunch = merge_clip(relaunch, need)
+                break
+            # First visit: at most pulse_s at the new point, then back to the confirmed edge.
+            node.go(target)
+            time.sleep(float(rules['pulse_s']))
+            node.go(edge)
+            ans = None
+            while ans not in ('y', 'n', 'e'):
+                ans = (ask('Binding, end stop or noise at %.3f? [y/n, e = no binding, end side here]:'
+                           % target, 300) or '').lower()
+            if ans == 'e':
+                record(kind='pulse', side=side, servo=target, binding='end',
+                       note='no binding; side ended by operator at %.3f' % edge)
+                print('%s side ends at %.3f (operator).' % (side, edge))
+                ended = True
+                break
+            record(kind='pulse', side=side, servo=target, binding='yes' if ans == 'y' else 'no')
+            if ans == 'y':
+                print('%s side ends at %.3f (binding at %.3f).' % (side, edge, target))
+                ended = True
+                break
+            edge = target
+            if plan is None:
+                measure(edge, side)
+            else:
+                req = plan_targets(plan, side, edge)
+                if req:
+                    print('Measure point: requested %s -> sweep grid %.3f.' % (
+                        ', '.join('%.3f' % v for v in req), edge))
+                    measure(edge, side, 'measure_at %s' % ' '.join('%.3f' % v for v in req))
+        if plan is not None:
+            if ended and abs(edge - centre) > 1e-6 and not measured_at(rows, side, edge):
+                inner = round(edge + (1 if side == 'left' else -1) * min(step, abs(edge - centre)), 3)
+                print('%s side: end of travel, last free point %.3f (approached outward from %.3f).'
+                      % (side, edge, inner))
+                node.go(inner)
+                node.go(edge)
+                measure(edge, side, 'last_free')
+        elif edge != start_edge:
+            # Approach the centre from this side (only if the side moved now, so a resume does not
+            # ask again for a side finished earlier).
+            node.go(centre)
+            measure(centre, 'centre', 'centre_from_%s' % side)
+    return relaunch
+
+
+def backlash_check(node, rules, centre, rows, measure, dwell=BACKLASH_DWELL_S):
+    """--backlash-check (after both sides): centre from below in steps, measure; then from above."""
+    step = float(rules['inside_step'])
+    edges = edges_from_rows(rows, centre)
+    for side in ('left', 'right'):
+        note = BACKLASH_NOTES[side][0]
+        if any(r['kind'] == 'measure' and r['note'] == note for r in rows):
+            continue                               # done in an earlier session of this run
+        path = backlash_path(centre, side, edges[side][0], step)
+        if not path:
+            print('Backlash check from the %s skipped: no free point %.2f out on that side.' % (side, step))
+            continue
+        print('Backlash check, approach from the %s: %.3f -> %.3f in %.3f steps.' % (
+            side, path[0], centre, step))
+        for v in path:
+            node.go(v)
+            time.sleep(dwell)
+        measure(centre, 'centre', note)
+
+
 # ---------------------------------------------------------------- ROS
 
-def run(args):
+def resolve_options(args, p, rules):
+    """(centre, measure_at plan or None, backlash_check, stored run.json or None). A new sweep takes
+    them from the command line; --resume / --extend-right / --fit from the run's run.json."""
+    folder = args.resume or args.extend_right or args.fit
+    meta = None
+    if folder and (Path(folder).expanduser() / 'run.json').exists():
+        meta = json.loads((Path(folder).expanduser() / 'run.json').read_text())
+        given = [o for o, v in (('--centre', args.centre), ('--measure-at', args.measure_at),
+                                ('--backlash-check', args.backlash_check)) if v]
+        if given:
+            raise SystemExit('%s: this run stores its options in run.json (centre %.3f); drop %s.'
+                             % (folder, meta['centre'], ' '.join(given)))
+        return float(meta['centre']), meta.get('measure_at'), bool(meta.get('backlash_check')), meta
+    if args.centre is not None:
+        centre = check_centre(args.centre, rules)
+    else:
+        centre = float(vp.get(p, 'steering.servo_offset'))
+    plan = measure_plan(parse_list(args.measure_at), centre, rules) if args.measure_at else None
+    return centre, plan, bool(args.backlash_check), None
+
+
+def run(args, centre, plan, backlash):
     from run_test import RosSession, get_node_params
     from rclpy.node import Node
     from std_msgs.msg import Float64
 
     p = vp.load()
     rules = vp.get(p, 't2')
-    centre = float(vp.get(p, 'steering.servo_offset'))
     slew = float(rules['slew_per_s']) / RATE_HZ
 
     class Servo(Node):
@@ -459,6 +868,7 @@ def run(args):
             self.cmd = None          # nothing published until the checks pass
             self.target = centre
             self.seen = None
+            self.last_dir = None     # sign of the last real slew step (approach direction)
             self.running = True
             threading.Thread(target=self.loop, daemon=True).start()
 
@@ -470,6 +880,8 @@ def run(args):
                 with self.lock:
                     if self.cmd is not None:
                         step = max(-slew, min(slew, self.target - self.cmd))
+                        if abs(step) > 1e-6:
+                            self.last_dir = 1 if step > 0 else -1
                         self.cmd += step
                         self.pub.publish(Float64(data=self.cmd))
                 time.sleep(1.0 / RATE_HZ)
@@ -488,9 +900,13 @@ def run(args):
                 time.sleep(0.01)
             raise Abort('servo command did not reach %.3f' % value)
 
+        def approach(self):
+            with self.lock:
+                return approach_label(self.last_dir)
+
     with RosSession(Servo) as node:
         try:
-            sweep(args, node, p, rules, centre, get_node_params)
+            sweep(args, node, p, rules, centre, plan, backlash, get_node_params)
         finally:
             try:
                 node.go(centre)
@@ -501,7 +917,7 @@ def run(args):
             time.sleep(0.1)
 
 
-def sweep(args, node, p, rules, centre, get_node_params):
+def sweep(args, node, p, rules, centre, plan, backlash, get_node_params):
     time.sleep(1.0)  # discovery
     names = set(node.get_node_names())
     if 'vesc_driver' not in names:
@@ -513,40 +929,59 @@ def sweep(args, node, p, rules, centre, get_node_params):
     if nonzero:
         raise SystemExit('vesc_driver motor limits must all be 0 for T2: %s' % nonzero)
     clip_lo, clip_hi = float(lim['servo_min']), float(lim['servo_max'])
+    if not clip_lo < centre < clip_hi:
+        raise SystemExit('Centre %.3f is not inside the driver clip %.3f..%.3f.' % (centre, clip_lo, clip_hi))
     servo_pubs = len(node.get_publishers_info_by_topic('/commands/servo/position'))
     motor_pubs = {t: len(node.get_publishers_info_by_topic(t)) for t in (
         '/commands/motor/speed', '/commands/motor/current', '/commands/motor/brake',
         '/commands/motor/duty_cycle', '/commands/motor/position')}
     if servo_pubs != 1 or any(motor_pubs.values()):
         raise SystemExit('Other command sources: servo publishers %d, motor %s' % (servo_pubs, motor_pubs))
-    print('vesc_driver: motor limits 0, servo clip %.3f..%.3f. Approved range %.3f..%.3f.' % (
-        clip_lo, clip_hi, rules['approved_servo_min'], rules['approved_servo_max']))
+    print('vesc_driver: motor limits 0, servo clip %.3f..%.3f. Approved range %.3f..%.3f. Centre %.3f.' % (
+        clip_lo, clip_hi, rules['approved_servo_min'], rules['approved_servo_max'], centre))
+    if plan is not None:
+        print('Measured points (requested -> sweep grid); every 0.02 point still gets the binding prompt:')
+        for q in plan:
+            moved = '  (nearest grid point)' if abs(q['requested'] - q['grid']) > 1e-6 else ''
+            print('  %.3f -> %.3f %s%s' % (q['requested'], q['grid'], q['side'], moved))
+        print('  + the last free point of each side (end of travel).')
+    if backlash:
+        print('Backlash check after both sides: from %.3f up to %.3f, then from %.3f down.' % (
+            centre - BACKLASH_SPAN, centre, centre + BACKLASH_SPAN))
     if ask('Motor phase wires disconnected? Type "disconnected":', 120) != 'disconnected':
         raise SystemExit('Not confirmed.')
 
     if args.resume or args.extend_right:
         out = Path(args.resume or args.extend_right).expanduser()
         with open(out / 'points.csv') as fp:
-            rows = list(csv.DictReader(fp))
+            reader = csv.DictReader(fp)
+            fields = reader.fieldnames
+            rows = list(reader)
     else:
         out = vp.evidence_root() / ('%s_t2_servo_sweep' % datetime.now().strftime('%Y%m%d_%H%M%S'))
         out.mkdir(parents=True)
-        rows = []
+        rows, fields = [], FIELDS
         with open(out / 'points.csv', 'w', newline='') as fp:
             csv.DictWriter(fp, FIELDS).writeheader()
+        (out / 'run.json').write_text(json.dumps(dict(
+            centre=centre, centre_source='--centre' if args.centre is not None else 'vehicle_params',
+            measure_at=plan, backlash_check=backlash, clip=[clip_lo, clip_hi],
+            started=datetime.now().isoformat(timespec='seconds')), indent=2))
     print('Results: %s' % out)
 
     def record(**kw):
         row = dict(wall=time.time(), servo_seen=node.seen, **kw)
         row = {k: row.get(k, '') for k in FIELDS}
         rows.append(row)
-        with open(out / 'points.csv', 'a', newline='') as fp:
-            csv.DictWriter(fp, FIELDS).writerow(row)
+        with open(out / 'points.csv', 'a', newline='') as fp:   # older runs keep their own header
+            csv.DictWriter(fp, fields, extrasaction='ignore').writerow(row)
 
     def measure(servo, side, note=''):
         while True:
             node.go(servo)
-            ans = ask('servo %.3f: left_deg right_deg [binding? b] (+ = left; s = skip):' % servo,
+            appr = node.approach()
+            print(SIGN_HELP)
+            ans = ask('servo %.3f (approach %s): left_deg right_deg [b = binding]:' % (servo, appr),
                       float(rules['max_hold_s']))
             if ans is None:
                 node.go(centre)
@@ -558,10 +993,10 @@ def sweep(args, node, p, rules, centre, get_node_params):
             try:
                 left, right = float(parts[0]), float(parts[1])
             except (IndexError, ValueError):
-                print('Type two numbers, e.g. "12.5 10.0", or s / q.')
+                print('Type two numbers, e.g. "12.5 9.8", or s / q.')
                 continue
             record(kind='measure', side=side, servo=servo, left_deg=left, right_deg=right,
-                   binding='yes' if 'b' in parts[2:] else '', note=note)
+                   binding='yes' if 'b' in parts[2:] else '', note=note, approach=appr)
             return
 
     if args.extend_right:
@@ -570,7 +1005,7 @@ def sweep(args, node, p, rules, centre, get_node_params):
         (out / 'extend_right.json').write_text(json.dumps(summary, indent=2))
         if (out / 'fit.json').exists() and not (out / 'fit_before_extend_right.json').exists():
             (out / 'fit_before_extend_right.json').write_text((out / 'fit.json').read_text())
-        fit = fit_rows(rows, centre)
+        fit = fit_rows(rows, centre, plan)
         (out / 'fit.json').write_text(json.dumps(fit, indent=2))
         with open(out / 'README.md', 'a') as fp:
             fp.write('\n## Right-side extension (%s)\n\n```\n%s\n```\n' % (
@@ -587,57 +1022,19 @@ def sweep(args, node, p, rules, centre, get_node_params):
         return
 
     node.go(centre)
-    if not args.resume:
+    if not args.resume and (plan is None or plan_targets(plan, 'centre', centre)):
         measure(centre, 'centre', 'centre_start')
-    edges = edges_from_rows(rows, centre)
-    relaunch = None
-    for side in ('left', 'right'):
-        edge, done = edges[side]
-        start_edge = edge
-        while not done:
-            target = next_point(side, edge, rules)
-            need = clip_needed(target, clip_lo, clip_hi, float(rules['clip_margin']))
-            if need:
-                ans = (ask('%s side: next point %.3f is outside the driver clip %.3f..%.3f. '
-                           'Enter = pause for a wider clip, e = end this side here:' % (
-                               side, target, clip_lo, clip_hi), 300) or '').lower()
-                if ans == 'e':
-                    record(kind='end', side=side, servo=edge, binding='end',
-                           note='ended by operator at the clip, next %.3f' % target)
-                    print('%s side ends at %.3f (operator).' % (side, edge))
-                else:
-                    relaunch = merge_clip(relaunch, need)
-                break
-            # First visit: at most pulse_s at the new point, then back to the confirmed edge.
-            node.go(target)
-            time.sleep(float(rules['pulse_s']))
-            node.go(edge)
-            ans = None
-            while ans not in ('y', 'n', 'e'):
-                ans = (ask('Binding, end stop or noise at %.3f? [y/n, e = no binding, end side here]:'
-                           % target, 300) or '').lower()
-            if ans == 'e':
-                record(kind='pulse', side=side, servo=target, binding='end',
-                       note='no binding; side ended by operator at %.3f' % edge)
-                print('%s side ends at %.3f (operator).' % (side, edge))
-                break
-            record(kind='pulse', side=side, servo=target, binding='yes' if ans == 'y' else 'no')
-            if ans == 'y':
-                done = True
-                print('%s side ends at %.3f (binding at %.3f).' % (side, edge, target))
-                break
-            edge = target
-            measure(edge, side)
-        # Approach the centre from this side for the backlash pair (only if the side moved now,
-        # so a resume does not ask again for a side finished earlier).
-        if edge != start_edge:
-            node.go(centre)
-            measure(centre, 'centre', 'centre_from_%s' % side)
+    relaunch = sweep_sides(node, rules, centre, rows, record, measure, clip_lo, clip_hi, plan)
+    if backlash:
+        if relaunch:
+            print('Backlash check after the relaunch (--resume), when both sides are done.')
+        else:
+            backlash_check(node, rules, centre, rows, measure)
 
-    fit = fit_rows(rows, centre)
+    fit = fit_rows(rows, centre, plan)
     (out / 'fit.json').write_text(json.dumps(fit, indent=2))
-    lines = ['# T2 servo sweep', '', 'Driver clip %.3f..%.3f; approved %.3f..%.3f.' % (
-        clip_lo, clip_hi, rules['approved_servo_min'], rules['approved_servo_max']), '',
+    lines = ['# T2 servo sweep', '', 'Driver clip %.3f..%.3f; approved %.3f..%.3f; centre %.3f.' % (
+        clip_lo, clip_hi, rules['approved_servo_min'], rules['approved_servo_max'], centre), '',
         '```', json.dumps(fit, indent=2), '```']
     if relaunch:
         lines += ['', 'Paused for a wider clip: %.3f..%.3f' % relaunch]
@@ -656,6 +1053,14 @@ def main():
     ap.add_argument('--fit', help='fit an existing results folder (offline)')
     ap.add_argument('--extend-right', metavar='DIR',
                     help='right-side limit extension, appended to an earlier sweep folder')
+    ap.add_argument('--centre', type=float, metavar='VALUE',
+                    help='sweep from this servo value (inside the approved t2 range) instead of '
+                         'vehicle_params steering.servo_offset')
+    ap.add_argument('--measure-at', metavar='LIST',
+                    help='comma-separated servo values: measure only at the nearest sweep grid points '
+                         '(+ each side\'s last free point)')
+    ap.add_argument('--backlash-check', action='store_true',
+                    help='after both sides: centre approached from centre-0.08 and from centre+0.08')
     ap.add_argument('--self-test', action='store_true')
     args = ap.parse_args()
     if sum(bool(x) for x in (args.resume, args.fit, args.extend_right)) > 1:
@@ -663,18 +1068,20 @@ def main():
     if args.self_test:
         self_test()
         return
+    p = vp.load()
+    centre, plan, backlash, _ = resolve_options(args, p, vp.get(p, 't2'))
     if args.fit:
         folder = Path(args.fit).expanduser()
         with open(folder / 'points.csv') as fp:
             rows = list(csv.DictReader(fp))
-        fit = fit_rows(rows, float(vp.get(vp.load(), 'steering.servo_offset')))
+        fit = fit_rows(rows, centre, plan)
         (folder / 'fit.json').write_text(json.dumps(fit, indent=2))
         print(json.dumps(fit, indent=2))
         return
     if not sys.stdin.isatty():
         raise SystemExit('T2 needs an interactive terminal.')
     try:
-        run(args)
+        run(args, centre, plan, backlash)
     except Abort as exc:
         print('Stopped: %s' % exc)
 

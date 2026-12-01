@@ -336,7 +336,7 @@ move, and a binding servo draws its stall current from the UBEC (up to ~6 A), wh
 limit: answer "binding" at the first buzz. `t2_servo_only.launch.py servo_min:=.. servo_max:=..` starts only
 `vesc_driver` with every motor limit 0 (`vesc_t2_servo_only.yaml`) and the servo clip just outside
 the approved range. `t2_servo_sweep.py` (or `run_test.py --test t2_servo_sweep`) checks that, then
-sweeps from 0.320: 0.02 steps inside the approved range (`vehicle_params.yaml` `t2`, 0.10-0.60 since
+sweeps from the centre (`steering.servo_offset`, or `--centre`): 0.02 steps inside the approved range (`vehicle_params.yaml` `t2`, 0.10-0.60 since
 19 Nov, so one launch with `servo_min:=0.10 servo_max:=0.60` covers it), 0.01 beyond, left side (servo down) first, then
 right. Each new outward point is visited for <= 0.8 s, then you answer `y` (binding / end stop /
 noise: the side ends at the previous point), `n` (confirmed, held for measuring) or `e` (no binding,
@@ -345,6 +345,33 @@ clip, `e` = end this side there. Both sides run first; then one relaunch command
 printed (the relaunch is your approval), then `--resume <folder>`. Results: `points.csv`, `fit.json`
 (gain, offset, residual, per-side fits, max angles, backlash, binding points, sides ended by the
 operator).
+
+Short sweep with chosen points (1 Dec; new linkage, servo on 7.4 V, straight ahead ~0.36):
+
+```
+ros2 launch ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py servo_min:=0.10 servo_max:=0.60
+python3 ~/f1tenth_uj/tools/real_car_tests/t2_servo_sweep.py --centre 0.36 \
+    --measure-at 0.30,0.22,0.12,0.36,0.42,0.50,0.60 --backlash-check
+```
+
+- `--centre V`: sweep from V instead of `steering.servo_offset` (must be inside the approved `t2`
+  range and the driver clip; `vehicle_params.yaml` is not changed).
+- `--measure-at LIST`: every 0.02 point is still visited with the y / n / e prompt; wheel angles are
+  asked only at the grid point nearest each value (the mapping is printed at the start), plus each
+  side's last free point (end of travel, approached outward from one step inside). In this mode the
+  centre is not re-measured after each side; use `--backlash-check`.
+- `--backlash-check`: after both sides (not while a relaunch is pending): centre-0.08, 0.02 steps up
+  to the centre, measure (approach from the left); centre+0.08, steps down, measure (approach from the
+  right). Never further out than that side's last free point.
+- Every measure prompt prints the sign (+ = wheel LEFT) and an example (`12.5 9.8` both left,
+  `-9.8 -12.5` both right). `points.csv` column `approach`: `from_left` = servo moving up into the
+  point, `from_right` = moving down, `unknown` = start point. The options are stored in `run.json`
+  (`--resume` / `--fit` reuse them).
+- `fit.json` adds `per_side` (one backlash branch each: left = points approached `from_right`,
+  right = `from_left`; offset, gain servo/rad and deg/servo), `centre_by_approach` (servo where the
+  mean of the two wheel angles is 0 for each approach, `midpoint_servo`, `backlash_deg`,
+  `backlash_servo`) and `measure_at` (requested -> grid, measured or not). The top-level
+  `backlash_deg` / `backlash_servo` keep their old meaning (centre_from_<side> pair, equivalent angle).
 
 Right-side limit extension (19 Nov): `t2_servo_sweep.py --extend-right <T2 folder>` continues the
 right side of that run from its last free point in 0.02 steps (same 0.8 s visit and y / n / e prompt;
