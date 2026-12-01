@@ -74,7 +74,8 @@ python3 ~/f1tenth_uj/tools/real_car_tests/analyze.py <results folder printed by 
   name is declared but unset, so gain mode (no steering table) read as `{}`. The runner now asks per name after a
   short answer (unset tables = None = gain mode) and names any missing required parameter.
 - **`teleop`** (hall-loop mapping drive): `run_test.py --test teleop --speed 0.3|0.5 --fast`, stack with the
-  steering TABLE (`converter_params_file:=.../t1b_converter_t3_table.yaml`), `max_steer_rad:=0.28` and
+  steering TABLE (`converter_params_file:=.../t1b_converter_t3_table.yaml`), `max_steer_rad:=0.28` (0.25 with the
+  1 Dec table) and
   `vesc_t3_erpm<N>.yaml` (servo clip 0.10-0.68; the runner checks all three). Keys: HOLD `w` or SPACE = straight,
   `a` = left, `d` = right; change key by pressing the new one BEFORE releasing the old one (the terminal repeats
   only the last key; a key change restarts the 0.7 s first-press window); release all = zero -> mux STOP ->
@@ -144,6 +145,11 @@ python3 ~/f1tenth_uj/tools/real_car_tests/analyze.py <results folder printed by 
   ground-checked (linkage play ~2 deg, fix 29 Nov; T3 not redone): `servo_offset` override 0.36 (straight), left
   (0, 0.36) -> (0.28, 0.10), right (0, 0.36) -> (-0.28, 0.68) = the full driving clip; `vesc_teleop_erpm12620.yaml`
   clips at 0.10-0.68, so both ends pass. Teleop / mapping at <= 0.5 m/s only; replaced by a new T3 table after the fix.
+- **1 Dec T2 steering table:** `config/real_car/t1b_converter_teleop_t2_1dec.yaml` (new linkage, servo 7.4 V; T2
+  `20261201_162036_t2_servo_sweep`): `servo_offset` 0.34, left (0, 0.34) -> (0.25, 0.10), right (0, 0.34) ->
+  (-0.28, 0.56); linear, not ground-checked, replaced by T3. Launch with **`max_steer_rad:=0.25`**. Steer cap rule
+  (1 Dec, every converter table): the runner refuses a mux `max_steer_rad` above the table's smaller end (here the
+  left end 0.25; the T3 table 0.28), and teleop / teleop_ps4 steer +/- min(0.28, that end) with the cap equal to it.
 
 ### PS4 hidraw heartbeat (28 Nov, Bluetooth on the Jetson)
 

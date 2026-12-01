@@ -334,12 +334,24 @@ def no_motion(w, t0, dur):
     return w.moving_after(t0) is None
 
 
+def table_steer_cap(path):
+    """Mux max_steer_rad for the stub = min(0.28, the table's smaller end): run_test.py refuses a cap above the
+    converter table's end (1 Dec), and teleop steers to that end (1 Dec T2 table: 0.25)."""
+    import yaml
+    pr = yaml.safe_load(Path(path).read_text())['t1b_stop_converter']['ros__parameters']
+    left, right = pr.get('steer_table_left') or [], pr.get('steer_table_right') or []
+    if not (left and right):
+        return 0.28
+    return min(0.28, float(left[-2]), -float(right[-2]))
+
+
 def start_stack(work, env, mode, speed):
     mux = Proc(['/usr/bin/python3', '-u', str(MUX), '--ros-args', '-p', 'enable_real_actuation:=true',
                 '-p', 'enable_autonomous_actuation:=false', '-p', 'manual_allow_reduced_visibility:=false',
                 '-p', 'manual_min_front_valid:=0.75', '-p', 'safety_mode:=%s' % mode,
                 '-p', 'teleop_ps4_topic:=/ps4/joy', '-p', 'teleop_ps4_deadman_button:=5',
-                '-p', 'max_speed_mps:=%s' % speed, '-p', 'max_steer_rad:=0.28'], env, work / ('mux_%s.log' % mode))
+                '-p', 'max_speed_mps:=%s' % speed, '-p', 'max_steer_rad:=%.2f' % table_steer_cap(TABLE)], env,
+               work / ('mux_%s.log' % mode))
     conv = Proc(['/usr/bin/python3', '-u', str(CONV), '--ros-args', '-p', 'method:=brake', '-p',
                  'brake_current_a:=5.0', '-p', 'brake_hold_s:=2.0', '--params-file', str(TABLE)], env,
                 work / ('conv_%s.log' % mode))

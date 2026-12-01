@@ -30,7 +30,7 @@ ps4_teleop:
   arm_button: 9                     # options = arm (R1 released)
   placement_button: 2               # triangle = placement readout (idle)
   # --- sticks ---------------------------------------------------------------------------------------------------
-  steer_axis: 0                     # left stick X: steering +/- teleop steer max (0.28 rad, t1b table), + = left
+  steer_axis: 0                     # left stick X: steering +/- teleop steer max (0.28, or the table's smaller end: 0.25 with the 1 Dec table), + = left
   steer_sign: 1.0                   # multiplies the axis so that stick LEFT reads +
   throttle_axis: 4                  # right stick Y: speed. R2 is not used
   throttle_sign: 1.0                # multiplies the axis so that stick UP reads +

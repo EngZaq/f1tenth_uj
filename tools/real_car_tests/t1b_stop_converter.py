@@ -243,11 +243,30 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('provisional table accepted with offset %r' % bad_off)
+    # 1 Dec table from T2 1 Dec: config/real_car/t1b_converter_teleop_t2_1dec.yaml (linear, centre 0.34, left end 0.25)
+    pd = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_t2_1dec.yaml').read_text())['t1b_stop_converter'][
+        'ros__parameters']
+    do = float(pd['servo_offset'])
+    assert do == 0.34
+    validate_servo_offset(do, base)
+    dt = (parse_steer_table(pd['steer_table_left'], 'left', do), parse_steer_table(pd['steer_table_right'], 'right', do))
+    assert dt == ([(0.0, 0.34), (0.25, 0.10)], [(0.0, 0.34), (-0.28, 0.56)]), dt
+    assert servo_command(do, -0.5, -0.5, 0.0, dt) == 0.34
+    assert abs(servo_command(do, -0.5, -0.5, 0.25, dt) - 0.10) < 1e-12
+    assert abs(servo_command(do, -0.5, -0.5, -0.28, dt) - 0.56) < 1e-12
+    assert abs(servo_command(do, -0.5, -0.5, 0.28, dt) - 0.10) < 1e-12           # clamped at the 0.25 left end
+    assert abs(servo_command(do, -0.5, -0.5, -0.14, dt) - 0.45) < 1e-9           # linear halfway right
+    try:
+        parse_steer_table(pd['steer_table_left'], 'left', 0.335)
+        raise AssertionError('1 Dec table accepted without its 0.34 offset')
+    except ValueError:
+        pass
     print('PASS: method/limit validation, drive pass-through, brake hold then release,')
     print('      current0, speed0, stale and non-finite /drive stop, servo_offset override limits,')
     print('      per-side servo gains (limits, T3 values, baseline unchanged), output clamp 0.10-0.68;')
     print('      steering table (T3 yaml points, interpolation, clamp to +/-0.28, monotonic, 10 bad tables refused);')
-    print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset).')
+    print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset);')
+    print('      1 Dec T2 table (offset 0.34, left end 0.25 -> 0.10, right -0.28 -> 0.56, clamp, needs its offset).')
     print('      No ROS imported.')
 
 

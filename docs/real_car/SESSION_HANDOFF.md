@@ -55,6 +55,14 @@ For Moatasem and for the next Claude Code session. Read this, then
   (`vesc_teleop_erpm12620.yaml` clips 0.10-0.68). **PS4 teleop / mapping at <= 0.5 m/s only** (documented, not
   enforced in code); the T3 table stays for T3 / T4. Steps b-d use it. After the linkage fix: new T3, new table.
   Converter + runner self-tests cover it; stub harness `--converter-table` with it 41 / 41 PASS (servo 0.10 / 0.68).
+- **1 Dec T2 steering table (replaces the 28 Nov table after the linkage + 7.4 V servo change):**
+  `config/real_car/t1b_converter_teleop_t2_1dec.yaml`, from T2 1 Dec (`20261201_162036_t2_servo_sweep`): straight
+  0.34 (converter override; by eye 0.33 / 0.35 per approach; `vehicle_params.yaml` stays 0.335), left (0.25, 0.10)
+  (re-measured, 14.5 deg mean), right (-0.28, 0.56) (sweep gain, ~1.2 deg reference correction); backlash ~1.5-2 deg.
+  Linear, NOT ground-checked; replaced by T3. **Steer cap with it: `max_steer_rad:=0.25`** (the left end) for teleop
+  and T3: the runner sets the teleop steer to the smaller table end and refuses any mux cap above it (T3 too; the
+  old T3 table now needs `max_steer_rad:=0.28`, its end, instead of 0.33). T3 with this table: `--steer` within
+  +/-0.25, `--full-lock left` = 0.25 / servo 0.10; `--full-lock right` (table end -0.28) is refused at cap 0.25.
 
 **Next car session: PS4 teleop on the stand, then the floor.** Every Jetson terminal: ROS + `install/setup.bash`,
 domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
@@ -96,7 +104,7 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    ```bash
    # A
    ~/f1tenth_uj/tools/real_car_tests/preflight.sh clean
-   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_provisional.yaml
+   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.25 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t2_1dec.yaml
    # C: joy_node (step a)
    # B (tmux new -s run)
    ~/f1tenth_uj/tools/real_car_tests/preflight.sh stack t1b
@@ -125,8 +133,8 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    only warns: YOU are the obstacle stop). Car still 10 s at start (IMU). Per step: A as in b) with
    `max_speed_mps:=<v>`, B `run_test.py --test teleop_ps4 --speed <v> --fast`, a few minutes of driving with one L1
    stop and one R1 release, then `teleop_onset.py` on the run. Order **0.3 -> 0.5 -> 0.7** (estimates 0.13 / 0.26 /
-   0.45 m). Proportional later: `--throttle-mode proportional`. **With the provisional table: 0.3 and 0.5 only;** 0.7
-   and the 1.0 check wait for the new T3 table after the linkage fix.
+   0.45 m). Proportional later: `--throttle-mode proportional`. **With the provisional (1 Dec T2) table: 0.3 and 0.5
+   only;** 0.7 and the 1.0 check wait for the new T3 table.
    **Brake-distance check at 1.0 m/s before anything >= 1.0** (runner refuses `--speed` > 1.0 until it is analysed):
    launch **`safety_mode:=autonomy`** (default: the 0.80 m obstacle gate stays as the backstop) with
    `max_speed_mps:=1.0`; a straight, free run toward a wall, tape mark **2.5 m before the wall**, start >= 3 m before
@@ -134,7 +142,7 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    stopped. Measure mark -> bumper with a tape. 3 repeats. `teleop_onset.py <run>`: VESC / LiDAR stop distance vs the
    estimate (0.56 m braking at 0.9 m/s^2, no deadman latency with L1). Pass: <= 1.25 x estimate + 0.05 m (0.74 m at
    1.0 m/s); else put the measured decel (v^2 / 2d) into `ps4_teleop.yaml floor_decel_mps2` and stay <= 1.0.
-**d) PS4 mapping drive** (after b passed; fixed throttle, 0.3 m/s, provisional table; spotter; hall loop with a
+**d) PS4 mapping drive** (after b passed; fixed throttle, 0.3 m/s, 1 Dec T2 table, cap 0.25; spotter; hall loop with a
    tape start mark). The launch already runs rf2o (`/odom_rf2o`), slam_toolbox (loop closing OFF:
    `enable_slam_loop_closing` false), the IMU and its TF; the runner's bag records `/scan`, `/imu/data_raw`,
    `/sensors/core`, `/odom_rf2o`, `/tf`, `/tf_static` (+ status topics, never `/drive` or `/commands/*`).
