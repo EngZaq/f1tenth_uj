@@ -16,7 +16,7 @@ vesc_driver:
     duty_cycle_max: 0.0
     position_min: 0.0
     position_max: 0.0
-    # Clip set for offset 0.320 +/- 0.50 * 0.10 rad. Offset 0.335 since 21 Nov (provisional): inside;
-    # clip unchanged (approved per test), right steering limited to (0.37 - 0.335) / 0.50 = 0.07 rad here.
-    servo_min: 0.27
-    servo_max: 0.37
+    # NEW SERVO 2 Dec: centre 0.685, left stop 0.38, right stop 0.98; never below 0.40.
+    # Narrow clip = centre 0.685 +/- 0.05 (was 0.27-0.37 around the old 0.32).
+    servo_min: 0.635
+    servo_max: 0.735

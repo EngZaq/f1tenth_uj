@@ -6,11 +6,11 @@ No mux, no converter, no sensors: t2_servo_sweep.py is the only /commands/servo/
 The servo moves only when t2_servo_sweep.py runs.
 
 servo_min / servo_max = the hard clip, just outside the last range Moatasem approved
-(vehicle_params.yaml t2.clip_margin). Normal T2: servo_min:=0.10 servo_max:=0.60 (the approved
-range). Right-side extension (--extend-right): servo_max up to 1.0; min stays 0.10. vesc_driver reads them at start, so a wider range
-means a relaunch with new values: that relaunch is the approval.
+(vehicle_params.yaml t2.clip_margin). NEW servo 2 Dec: servo_min:=0.41 servo_max:=0.95 (the approved range,
+= the defaults); hard floor 0.40 / ceiling 0.98 (left / right stops 0.38 / 0.98). Old servo: 0.10-0.60, extension
+to 1.0. vesc_driver reads them at start, so a wider range means a relaunch with new values: that relaunch is the approval.
 
-  ros2 launch ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py servo_min:=0.215 servo_max:=0.46
+  ros2 launch ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py servo_min:=0.41 servo_max:=0.95
   python3 ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py --self-test   (clip check only)
 """
 import math
@@ -27,11 +27,10 @@ from launch_ros.actions import Node
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import params as vp  # noqa: E402
 
-# Hard ceiling for the clip. VESC firmware maps servo 0..1 to 1000..2000 us (conf_general.h
-# SERVO_OUT_PULSE_MIN_US / MAX_US). Min 0.10 = left last safe point (Moatasem, 19 Nov: 17 deg,
-# mechanical stop ~0.08). Max 1.0 = the VESC maximum, for the right-side extension
-# (t2_servo_sweep.py --extend-right); the sweep still visits every point briefly first.
-SANITY_MIN, SANITY_MAX = 0.10, 1.00
+# Hard limits for the clip. VESC firmware maps servo 0..1 to 1000..2000 us (conf_general.h
+# SERVO_OUT_PULSE_MIN_US / MAX_US). NEW servo 2 Dec (Moatasem): left stop 0.38, NEVER below 0.40 (0.34 stalls);
+# right stop 0.98. Old servo (until 1 Dec): 0.10 (stop ~0.08) .. 1.00.
+SANITY_MIN, SANITY_MAX = 0.40, 0.98
 
 
 def check_clip(lo, hi, centre):
@@ -45,10 +44,10 @@ def check_clip(lo, hi, centre):
 def self_test():
     p = vp.load()
     centre = float(vp.get(p, 'steering.servo_offset'))
-    for lo, hi in ((0.215, 0.46), (0.15, 0.55), (0.10, 0.60), (0.10, 0.80), (0.10, 1.00)):
+    for lo, hi in ((0.41, 0.95), (0.40, 0.98), (0.60, 0.75)):
         check_clip(lo, hi, centre)
-    for lo, hi in ((0.09, 0.46), (0.10, 1.01), (centre, 0.46), (0.215, centre), (float('nan'), 0.46),
-                   (0.10, float('inf'))):
+    for lo, hi in ((0.39, 0.95), (0.41, 0.99), (0.10, 0.60), (0.215, 0.46), (centre, 0.95), (0.41, centre),
+                   (float('nan'), 0.95), (0.41, float('inf'))):
         try:
             check_clip(lo, hi, centre)
         except RuntimeError:
@@ -57,7 +56,7 @@ def self_test():
     # The approved range in vehicle_params.yaml must itself be a valid clip (one launch runs it all)
     check_clip(float(vp.get(p, 't2.approved_servo_min')), float(vp.get(p, 't2.approved_servo_max')),
                float(vp.get(p, 'steering.servo_offset')))
-    print('PASS: clip ceiling 0.10..1.00 accepted at its edges, 0.09 / 1.01 / centre outside the')
+    print('PASS: clip limits 0.40..0.98 (new servo) accepted at its edges, 0.39 / 0.99 / old 0.10-0.60 / centre outside the')
     print('      clip / NaN rejected; vehicle_params t2 approved range is a valid clip.')
     print('      No ROS node started; nothing published.')
 
@@ -85,9 +84,9 @@ def driver(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('servo_min', default_value='0.215',
+        DeclareLaunchArgument('servo_min', default_value='0.41',
                               description='Hard servo clip, just below the last approved value.'),
-        DeclareLaunchArgument('servo_max', default_value='0.46',
+        DeclareLaunchArgument('servo_max', default_value='0.95',
                               description='Hard servo clip, just above the last approved value.'),
         OpaqueFunction(function=driver),
     ])

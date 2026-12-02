@@ -16,7 +16,7 @@ vesc_driver:
     duty_cycle_max: 0.0
     position_min: 0.0
     position_max: 0.0
-    # T3 ONLY: the T2 19 Nov driving clip (one step before the mechanical stops ~0.08 / ~0.70).
-    # With centre 0.335 and the T2 per-side gains: +0.26 rad -> 0.108, -0.31 rad -> 0.664; full lock = 0.10 / 0.68 (the clip).
-    servo_min: 0.10
-    servo_max: 0.68
+    # T3 ONLY: the 2 Dec driving clip (NEW SERVO 2 Dec: centre 0.685, left stop 0.38, right stop 0.98; never below 0.40;
+    # 0.41 / 0.95 = 90 % of the free range per side). Was 0.10-0.68 (old servo, T2 19 Nov).
+    servo_min: 0.41
+    servo_max: 0.95

@@ -1944,7 +1944,7 @@ def self_test_28nov(p, world):
         rp = yaml.safe_load((vp.CONFIG / name).read_text())['vesc_driver']['ros__parameters']
         assert vesc_yaml_match({k: rp[k] for k in VESC_MATCH_KEYS}, vp.CONFIG) == [name], name
     tele = yaml.safe_load((vp.CONFIG / 'vesc_teleop_erpm12620.yaml').read_text())['vesc_driver']['ros__parameters']
-    assert (tele['speed_max'], tele['servo_min'], tele['servo_max'], tele['brake_max']) == (12620.0, 0.10, 0.68, 10.0)
+    assert (tele['speed_max'], tele['servo_min'], tele['servo_max'], tele['brake_max']) == (12620.0, 0.41, 0.95, 10.0)   # live file: new servo clip (2 Dec)
     assert abs(1.5 * g - tele['speed_max']) <= SPEED_MAX_ROUNDING
     assert vesc_yaml_match(dict(speed_max=1.0), vp.CONFIG) == []
     # floor brake-distance gate above 1.0 m/s
@@ -2389,9 +2389,89 @@ def self_test_28nov_hidraw(cfg, tp):
     assert 'heartbeat=motion_sensors:/dev/input/event6 ttl=0.20s rate=250Hz' in ti['start_line'], ti['start_line']
 
 
+def self_test_2dec(p):
+    """2 Dec, NEW servo (live vehicle_params + yaml files): centre 0.685, driving clip 0.41-0.95; provisional table
+    (+/-0.30 rad -> 0.41 / 0.95) through the runner's teleop and T3 checks; old-servo tables refused; every VESC
+    yaml clip >= 0.40."""
+    import yaml
+    import t1b_stop_converter as conv
+    base = float(vp.get(p, 'steering.servo_offset'))
+    assert base == 0.685 and conv.SERVO_DRIVE_CLIP == (0.41, 0.95), (base, conv.SERVO_DRIVE_CLIP)
+    for f in sorted(vp.CONFIG.glob('vesc_*.yaml')):                 # never a clip below 0.40 (left stop 0.38)
+        rp = (yaml.safe_load(f.read_text()) or {}).get('vesc_driver', {}).get('ros__parameters', {})
+        if 'servo_min' in rp:
+            assert conv.SERVO_HARD_MIN <= float(rp['servo_min']) < base < float(rp['servo_max']) <= 0.98, (f.name, rp)
+    cp = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_provisional_2dec.yaml').read_text())[
+        't1b_stop_converter']['ros__parameters']
+    sm = converter_steering(cp, base)
+    assert sm['mode'] == 'table' and sm['offset'] == 0.685 and sm['limits'] == (-0.30, 0.30), sm
+    assert table_steer_cap(sm) == 0.30 and steer_cap_problem(sm, 0.30) is None
+    assert 'max_steer_rad:=0.30' in steer_cap_problem(sm, 0.31)
+    clip_t = yaml.safe_load((vp.CONFIG / 'vesc_teleop_erpm12620.yaml').read_text())['vesc_driver']['ros__parameters']
+    tp = resolve_profile('teleop_ps4', 0.3, None, p)
+    ti = teleop_precheck(tp, sm, 0.30, clip_t)
+    assert ti['steer_max_rad'] == min(0.28, 0.30), ti                # teleop profile 0.28, inside the table
+    assert abs(ti['servo_left'] - (0.685 - 0.275 * 0.28 / 0.30)) < 1e-9, ti
+    assert abs(ti['servo_right'] - (0.685 + 0.265 * 0.28 / 0.30)) < 1e-9, ti
+    for cap_, clip_, why in ((0.31, clip_t, 'above the converter steering table end 0.30'),
+                             (0.30, dict(servo_min=0.10, servo_max=0.68), 'clip')):     # old teleop clip refused
+        try:
+            teleop_precheck(tp, sm, cap_, clip_)
+            raise AssertionError(why)
+        except SystemExit as exc:
+            assert why in str(exc), (why, exc)
+    for name, off in (('t1b_converter_t3_table.yaml', 0.335), ('t1b_converter_teleop_provisional.yaml', 0.36),
+                      ('t1b_converter_teleop_t2_1dec.yaml', 0.34)):
+        op = yaml.safe_load((vp.CONFIG / name).read_text())['t1b_stop_converter']['ros__parameters']
+        try:
+            converter_steering(dict(op, servo_offset=off), base)
+            raise AssertionError('old-servo table %s accepted' % name)
+        except SystemExit as exc:
+            assert 'table invalid' in str(exc), (name, exc)
+    # T3 with the provisional table and the T3 yaml clip: full lock = table end, --steer inside, beyond refused
+    clip3 = yaml.safe_load((vp.CONFIG / 'vesc_t3_erpm2780.yaml').read_text())['vesc_driver']['ros__parameters']
+    for lk_, end, sv in (('left', 0.30, 0.41), ('right', -0.30, 0.95)):
+        ct = t3_precheck(resolve_profile('t3_circle', 0.3, None, p, lk_), p, 0.30, cp, base, clip3)
+        assert ct['steer_rad'] == end == ct['expect_steer_rad'] and abs(ct['servo_planned'] - sv) < 1e-12, ct
+    ct = t3_precheck(resolve_profile('t3_circle', 0.3, 0.20, p), p, 0.30, cp, base, clip3)
+    assert abs(ct['servo_planned'] - (0.685 - 0.275 * 0.20 / 0.30)) < 1e-9, ct
+    ct = t3_precheck(resolve_profile('t3_circle', 0.3, -0.25, p), p, 0.30, cp, base, clip3)
+    assert abs(ct['servo_planned'] - (0.685 + 0.265 * 0.25 / 0.30)) < 1e-9, ct
+    try:
+        t3_precheck(resolve_profile('t3_circle', 0.3, None, p, 'left'), p, 0.30, cp, base,
+                    dict(servo_min=0.635, servo_max=0.735))           # T1b / T4 narrow clip: refused
+        raise AssertionError('narrow clip accepted for T3')
+    except SystemExit as exc:
+        assert 'clip' in str(exc), exc
+    print('PASS: 2 Dec new servo: centre 0.685, converter clip 0.41-0.95, every VESC yaml clip >= 0.40; provisional')
+    print('      table +/-0.30 rad (teleop 0.28 -> servo 0.428 / 0.932, cap 0.31 and old clip refused; T3 full lock')
+    print('      0.41 / 0.95, --steer inside, narrow clip refused); old-servo tables refused by the runner.')
+
+
+def old_servo_params(p):
+    """Self-test fixture (2 Dec): vehicle_params as on the OLD servo (centre 0.335, T2 approved 0.10-0.60). The
+    self-test sections written before 2 Dec check the runner logic with those numbers and the old yaml tables."""
+    import copy
+    q = copy.deepcopy(p)
+    q['steering']['servo_offset'] = 0.335
+    q['t2']['approved_servo_min'], q['t2']['approved_servo_max'] = 0.10, 0.60
+    return q
+
+
 def self_test():
-    p = vp.load()
-    assert vp.config_mismatches(p) == [], vp.config_mismatches(p)
+    p_live = vp.load()
+    assert vp.config_mismatches(p_live) == [], vp.config_mismatches(p_live)
+    import t1b_stop_converter as conv
+    live_clip = conv.SERVO_DRIVE_CLIP
+    conv.SERVO_DRIVE_CLIP = conv.OLD_SERVO_CLIP     # old-servo fixture for the sections below (restored after)
+    try:
+        self_test_old_servo(old_servo_params(p_live))
+    finally:
+        conv.SERVO_DRIVE_CLIP = live_clip
+    self_test_2dec(p_live)
+
+
+def self_test_old_servo(p):
     d = Deadman(0.7, 0.25)
     d.press(0.0)
     assert d.held(0.69) and not d.held(0.71)
@@ -3819,12 +3899,12 @@ def teleop_precheck(prof, steering, steer_cap, clip):
     """Teleop refusals (SystemExit): the converter must steer with a TABLE (gain mode would give about half the angle,
     T2/T3); teleop steers +/-smax = the profile's 0.28 or, if the table ends earlier, its smaller end (1 Dec table:
     0.25, the left end); the mux steer cap must be >= smax and not above the table end; both servo ends must be inside
-    the vesc_driver clip (vesc_t3_erpm<N>.yaml: 0.10-0.68). -> info for run_info.json (steer_max_rad = smax: the
+    the vesc_driver clip (vesc_t3_erpm<N>.yaml: 0.41-0.95 since 2 Dec). -> info for run_info.json (steer_max_rad = smax: the
     caller sets the profile steer to it)."""
     import t1b_stop_converter as conv
     if not steering or steering['mode'] != 'table':
         raise SystemExit('teleop needs the converter steering TABLE (launch converter_params_file:=/home/ftenth/'
-                         'f1tenth_uj/config/real_car/t1b_converter_teleop_t2_1dec.yaml)')
+                         'f1tenth_uj/config/real_car/t1b_converter_teleop_provisional_2dec.yaml)')
     smax = min(abs(float(prof['steer'])), table_steer_cap(steering))
     bad = steer_cap_problem(steering, steer_cap)
     if bad:

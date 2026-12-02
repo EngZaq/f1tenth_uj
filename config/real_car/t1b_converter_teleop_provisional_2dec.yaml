@@ -1,0 +1,18 @@
+# PROVISIONAL steering table for tools/real_car_tests/t1b_stop_converter.py (Moatasem, 2 Dec), NEW SERVO + TPU links
+# (31.3 mm). Stand 2 Dec, no angle measurement (results doc row 2026-12-02):
+#   stops: left 0.38, right 0.98. NEVER below 0.40 (0.34 stalls against the left stop).
+#   straight by eye: 0.65 approached from the right, 0.72 from the left -> centre 0.685 (= vehicle_params
+#   steering.servo_offset, so no override); backlash ~0.07 servo (~5-6 deg), mechanical, accepted.
+#   ends = 90 % of the free range per side: left 0.685 - 0.9 x 0.305 = 0.41, right 0.685 + 0.9 x 0.295 = 0.95.
+#   left : (0, 0.685) -> (+0.30, 0.41)   0.30 rad = FIRST GUESS (servo tester ~22 deg max each way)
+#   right: (0, 0.685) -> (-0.30, 0.95)
+# LINEAR between the centre and each end, NOT GROUND-CHECKED. To be replaced by the T3 table (t1b_converter_teleop_t3_2dec.yaml).
+# Max steering: 0.30 rad both sides: launch max_steer_rad:=0.30 (run_test.py refuses a mux cap above the smaller end).
+# vesc_teleop_erpm12620.yaml / vesc_t3_erpm<N>.yaml clip the servo at 0.41-0.95, so both ends pass unchanged.
+# Flat [delta_rad, servo, delta_rad, servo, ...]; floats only (written with a decimal point).
+# Use: real_car_test.launch.py converter:=t1b ... max_steer_rad:=0.30 converter_params_file:=<this file>
+t1b_stop_converter:
+  ros__parameters:
+    servo_offset: 0.685
+    steer_table_left: [0.0, 0.685, 0.30, 0.41]
+    steer_table_right: [0.0, 0.685, -0.30, 0.95]

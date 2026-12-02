@@ -60,20 +60,21 @@ drivetrain:
 
 steering:
   # Linear converter used by config/real_car/ackermann_to_vesc_real.yaml and vesc_to_odom_real.yaml.
-  servo_gain: -0.50             # CONFIRMED 14 Nov after steering-play fix (baseline C-3)
-  servo_offset: 0.335           # PROVISIONAL 21 Nov, tile T4 20261121_210557 (spot B -0.94 deg/m; results doc row
-                                # "Steering centre 0.335"); session-to-session variation not yet tested; re-measure
-                                # after the play fix. Was 0.330 (20 Nov), 0.320 (14 Nov), 0.361 before
-  max_left_rad: 0.2994          # T2 19 Nov, servo 0.10 (left driving clip; stop ~0.08); R 0.84 m. Record; also the
-  max_right_rad: -0.3208        # T2 19 Nov, servo 0.68 (right driving clip; stop ~0.70); R 0.78 m.  T3 full-lock
-                                # expected angle (space check). T3 full lock measures the real ground values.
+  # NEW SERVO 2 Dec (Moatasem, stand; results doc row 2026-12-02): left stop 0.38, right stop 0.98, NEVER below 0.40
+  # (0.34 stalls against the left stop). Driving clip 0.41-0.95 (= 90 % of the free range per side) = t2 approved range.
+  servo_gain: -0.50             # 14 Nov, OLD servo (baseline C-3); not re-measured for the new servo (T3 will)
+  servo_offset: 0.685           # PROVISIONAL 2 Dec, NEW servo: straight by eye 0.65 approached from the right, 0.72
+                                # from the left -> midpoint 0.685. Old servo: 0.335 (21 Nov), 0.330, 0.320, 0.361
+  max_left_rad: 0.2994          # OLD servo (T2 19 Nov, servo 0.10); R 0.84 m. Record only; new-servo values from T3.
+  max_right_rad: -0.3208        # OLD servo (T2 19 Nov, servo 0.68); R 0.78 m. Record only; new-servo values from T3.
   # ASYMMETRY (decided 21 Nov, Moatasem): it is in SERVO units, not at the wheels. Wheels at the clips are nearly
   # symmetric (17.2 / 18.4 deg), but the servo travel to reach them is 0.235 left vs 0.345 right (horn off-centre +
   # linkage) -> per-side gains -0.874 left / -1.062 right (T2 fit; to be confirmed by T3 on the ground) with radian
   # limits 0.27 left / 0.325 right (= first angle that reaches each clip: 0.235/0.874 = 0.269, 0.345/1.062 = 0.325).
   # Permanent converter proposal: docs/real_car/PERMANENT_STOP_CONVERTER_PROPOSAL.md section 8. Test-only values:
   # t3 block. Re-mounting the horn: optional, only together with the play fix (then one T2 redo).
-  backlash_servo: null          # T2 (play fixed 14 Nov; T2 confirms)
+  backlash_servo: 0.07          # NEW servo, stand 2 Dec: 0.72 - 0.65 (~5-6 deg), mechanical, accepted. Record; the
+                                # converter's backlash compensation gets its gap from a ground measurement
   # RECORD ONLY, not used: asymmetric trial adapter
   # (~/f1tenth_hw_evidence/steering_trial/steering_accel_adapter.py), measured BEFORE the 14 Nov play fix.
   # T2 decides whether a piecewise converter (our own node) is still needed.
@@ -113,8 +114,8 @@ runner:                             # tools/real_car_tests/run_test.py
 # protection, joy_node parameters); read with params.load_ps4().
 
 t2:                                 # servo sweep rules (Moatasem, 14 Nov; two servos already burned)
-  approved_servo_min: 0.10          # 19 Nov (was 0.22-0.455): Oct teleop clip 0.1-0.6 no binding +
-  approved_servo_max: 0.60          # 18 Nov wheels free at 0.15/0.55 (REAL_CAR_TEST_RESULTS.md); = launch ceiling
+  approved_servo_min: 0.41          # NEW servo 2 Dec: 90 % of the free range (stops 0.38 / 0.98, centre 0.685);
+  approved_servo_max: 0.95          # = converter driving clip. Old servo: 0.10-0.60 (19 Nov). Launch floor 0.40
   inside_step: 0.02                 # steps inside the approved range
   outside_step: 0.01                # beyond it: one step per confirmation, clip relaunch each time
   extend_step: 0.02                 # t2_servo_sweep.py --extend-right (19 Nov): right side past its last free point

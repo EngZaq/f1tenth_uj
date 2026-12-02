@@ -18,14 +18,13 @@ config/real_car/t1b_converter_t4_offset0358.yaml); validated against the baselin
 Parameters servo_gain_left / servo_gain_right (default = vehicle_params steering.servo_gain) are TEST-ONLY
 per-side steering gains (T3 21 Nov: config/real_car/t1b_converter_t3_t2gain.yaml, T2 per-side fit):
 servo = offset + (left gain if steer > 0 else right gain) x steer. Validated in SERVO_GAIN_RANGE. The servo
-output is clamped to the T2 driving clip 0.10-0.68 (the per-test VESC yaml clips again, usually tighter).
+output is clamped to the driving clip SERVO_DRIVE_CLIP (2 Dec, new servo: 0.41-0.95; the per-test VESC yaml clips
+again).
 Optional parameters steer_table_left / steer_table_right (T3 ground, 22 Nov: config/real_car/t1b_converter_t3_table.yaml)
 are TEST-ONLY per-side piecewise-linear steering tables, flat [delta_rad, servo, delta_rad, servo, ...] starting
 with (0, servo_offset); left angles >= 0 rising, right angles <= 0 falling, servo monotonic outward and inside
 the driving clip. When given (both or neither), they replace the per-side gains; the command is clamped to
 the table's end angles. Empty (default) = per-side gains, as before.
-
-  t1b_stop_converter.py --self-test
 """
 import argparse
 import json
@@ -41,7 +40,10 @@ METHODS = ('speed0', 'brake', 'current0')
 BRAKE_MAX_A = 10.0      # never above the T1b yaml brake_max
 HOLD_MAX_S = 5.0
 SERVO_OFFSET_MAX_DELTA = 0.05     # test override at most this far from the baseline offset
-SERVO_DRIVE_CLIP = (0.10, 0.68)   # T2 19 Nov driving clip (REAL_CAR_TEST_RESULTS.md)
+SERVO_HARD_MIN = 0.40             # never below (Moatasem 2 Dec: 0.34 stalls against the left stop)
+SERVO_DRIVE_CLIP = (0.41, 0.95)   # NEW servo 2 Dec: stops 0.38 / 0.98, 90 % of the free range; = vehicle_params t2
+OLD_SERVO_CLIP = (0.10, 0.68)     # old servo (T2 19 Nov): self-test of the table logic on the old yaml tables only
+
 SERVO_GAIN_RANGE = (-1.2, -0.4)  # test gain override limits (baseline -0.50, T2 fit -0.87 / -1.06)
 STEER_TABLE_MAX_RAD = 0.40       # table angles never beyond the mux steer ceiling
 STALE_S = 0.2           # same order as the mux COMMAND_TTL (0.22 s)
@@ -57,11 +59,12 @@ def validate(method, brake_a, hold_s):
         raise ValueError('brake_hold_s must be in (0, %.1f] s' % HOLD_MAX_S)
 
 
-def validate_servo_offset(offset, baseline):
+def validate_servo_offset(offset, baseline, clip=None):
+    clip = SERVO_DRIVE_CLIP if clip is None else clip
     if not (math.isfinite(offset) and abs(offset - baseline) <= SERVO_OFFSET_MAX_DELTA + 1e-9
-            and SERVO_DRIVE_CLIP[0] <= offset <= SERVO_DRIVE_CLIP[1]):
+            and clip[0] <= offset <= clip[1]):
         raise ValueError('servo_offset %r must be within %.2f of the baseline %.3f and inside %.2f..%.2f'
-                         % (offset, SERVO_OFFSET_MAX_DELTA, baseline, SERVO_DRIVE_CLIP[0], SERVO_DRIVE_CLIP[1]))
+                         % (offset, SERVO_OFFSET_MAX_DELTA, baseline, clip[0], clip[1]))
 
 
 def validate_servo_gain(g):
@@ -69,9 +72,10 @@ def validate_servo_gain(g):
         raise ValueError('servo gain %r must be in %.2f..%.2f' % (g, SERVO_GAIN_RANGE[0], SERVO_GAIN_RANGE[1]))
 
 
-def parse_steer_table(flat, side, offset):
+def parse_steer_table(flat, side, offset, clip=None):
     """Flat [delta, servo, ...] -> [(delta, servo)] for side 'left' (delta >= 0, rising; servo falling) or
     'right' (delta <= 0, falling; servo rising). First pair must be (0, offset). Raises ValueError."""
+    clip = SERVO_DRIVE_CLIP if clip is None else clip
     vals = [float(v) for v in flat]
     if len(vals) < 4 or len(vals) % 2 or not all(math.isfinite(v) for v in vals):
         raise ValueError('steer_table_%s needs >= 2 finite [delta_rad, servo] pairs, got %r' % (side, flat))
@@ -85,9 +89,9 @@ def parse_steer_table(flat, side, offset):
         if not -sgn * s1 > -sgn * s0:          # left: servo falls; right: servo rises
             raise ValueError('steer_table_%s servo must move outward: %r -> %r' % (side, s0, s1))
     for d, sv in pts:
-        if abs(d) > STEER_TABLE_MAX_RAD + 1e-9 or not SERVO_DRIVE_CLIP[0] <= sv <= SERVO_DRIVE_CLIP[1]:
+        if abs(d) > STEER_TABLE_MAX_RAD + 1e-9 or not clip[0] <= sv <= clip[1]:
             raise ValueError('steer_table_%s point (%r, %r) outside |delta| <= %.2f / servo %s'
-                             % (side, d, sv, STEER_TABLE_MAX_RAD, SERVO_DRIVE_CLIP))
+                             % (side, d, sv, STEER_TABLE_MAX_RAD, clip))
     return pts
 
 
@@ -101,14 +105,15 @@ def table_servo(table, steer):
     return table[-1][1]
 
 
-def servo_command(offset, gain_left, gain_right, steer, tables=None):
+def servo_command(offset, gain_left, gain_right, steer, tables=None, clip=None):
     """Servo position for a steering angle (+ = left): per-side table (tables = (left, right)) or per-side
-    linear gain, always clamped to the T2 driving clip."""
+    linear gain, always clamped to the driving clip (None = SERVO_DRIVE_CLIP, read at call time)."""
+    clip = SERVO_DRIVE_CLIP if clip is None else clip
     if tables:
         servo = table_servo(tables[0], steer) if steer > 0 else table_servo(tables[1], steer)
     else:
         servo = offset + (gain_left if steer > 0 else gain_right) * steer
-    return min(SERVO_DRIVE_CLIP[1], max(SERVO_DRIVE_CLIP[0], servo))
+    return min(clip[1], max(clip[0], servo))
 
 
 class StopLogic:
@@ -161,17 +166,29 @@ def self_test():
     z.step(0.0, 0.5, 0.01)
     assert z.step(0.1, 0.0, 0.01) == ('speed', 0.0, 'STOP_SPEED0')
     assert z.step(0.2, 0.5, None) == ('speed', 0.0, 'STOP_SPEED0')       # never received = stop
-    base = float(vp.get(p, 'steering.servo_offset'))
+    # Table / offset / gain LOGIC on the old servo's yaml tables (centre 0.335, clip 0.10-0.68): same checks as
+    # before 2 Dec, with the old clip passed explicitly. The live clip refuses those tables (checked below).
+    O = OLD_SERVO_CLIP
+    base = 0.335
+
+    def vso(o, b_):
+        return validate_servo_offset(o, b_, O)
+
+    def pst(f, sd, o):
+        return parse_steer_table(f, sd, o, O)
+
+    def sc(*a_):
+        return servo_command(*a_, clip=O)
     for ok in (base, 0.358, base + 0.05, base - 0.05):
-        validate_servo_offset(ok, base)
+        vso(ok, base)
     for bad in (base + 0.051, base - 0.051, float('nan'), float('inf')):
         try:
-            validate_servo_offset(bad, base)
+            vso(bad, base)
         except ValueError:
             continue
         raise AssertionError('servo_offset %r accepted' % bad)
     try:
-        validate_servo_offset(0.69, 0.66)       # inside the delta but outside the T2 clip
+        vso(0.69, 0.66)       # inside the delta but outside the T2 clip
         raise AssertionError('servo_offset outside the T2 clip accepted')
     except ValueError:
         pass
@@ -183,29 +200,29 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('servo gain %r accepted' % bad)
-    sg = float(vp.get(p, 'steering.servo_gain'))
-    assert abs(servo_command(base, sg, sg, 0.1) - (base + sg * 0.1)) < 1e-12       # baseline: unchanged
-    assert servo_command(base, sg, sg, 0.0) == base
-    assert abs(servo_command(0.335, -0.874, -1.062, 0.26) - 0.10776) < 1e-9        # T3 left 0.26 rad
-    assert abs(servo_command(0.335, -0.874, -1.062, -0.26) - 0.61112) < 1e-9       # T3 right 0.26 rad
-    assert servo_command(0.335, -0.874, -1.062, 0.40) == SERVO_DRIVE_CLIP[0]        # clamped, never past
-    assert servo_command(0.335, -0.874, -1.062, -0.40) == SERVO_DRIVE_CLIP[1]
+    sg = -0.50                                                  # old baseline gain
+    assert abs(sc(base, sg, sg, 0.1) - (base + sg * 0.1)) < 1e-12       # baseline: unchanged
+    assert sc(base, sg, sg, 0.0) == base
+    assert abs(sc(0.335, -0.874, -1.062, 0.26) - 0.10776) < 1e-9        # T3 left 0.26 rad
+    assert abs(sc(0.335, -0.874, -1.062, -0.26) - 0.61112) < 1e-9       # T3 right 0.26 rad
+    assert sc(0.335, -0.874, -1.062, 0.40) == O[0]        # clamped, never past
+    assert sc(0.335, -0.874, -1.062, -0.40) == O[1]
     # T3 ground table (22 Nov): config/real_car/t1b_converter_t3_table.yaml
     import yaml
     tp = yaml.safe_load((vp.CONFIG / 't1b_converter_t3_table.yaml').read_text())['t1b_stop_converter']['ros__parameters']
-    tl = parse_steer_table(tp['steer_table_left'], 'left', 0.335)
-    tr = parse_steer_table(tp['steer_table_right'], 'right', 0.335)
+    tl = pst(tp['steer_table_left'], 'left', 0.335)
+    tr = pst(tp['steer_table_right'], 'right', 0.335)
     tab = (tl, tr)
-    assert servo_command(0.335, -0.5, -0.5, 0.0, tab) == 0.335
-    assert abs(servo_command(0.335, -0.5, -0.5, 0.2042, tab) - 0.178) < 1e-9          # left 11.7 deg point
-    assert abs(servo_command(0.335, -0.5, -0.5, -0.1414, tab) - 0.526) < 1e-9         # right 8.1 deg point
-    assert abs(servo_command(0.335, -0.5, -0.5, 0.1021, tab) - (0.335 + (0.178 - 0.335) * 0.5)) < 1e-9  # halfway
-    assert abs(servo_command(0.335, -0.5, -0.5, 0.40, tab) - 0.11) < 1e-9             # clamped: left clip 0.11
-    assert abs(servo_command(0.335, -0.5, -0.5, -0.40, tab) - tr[-1][1]) < 1e-9        # clamped at -0.28
+    assert sc(0.335, -0.5, -0.5, 0.0, tab) == 0.335
+    assert abs(sc(0.335, -0.5, -0.5, 0.2042, tab) - 0.178) < 1e-9          # left 11.7 deg point
+    assert abs(sc(0.335, -0.5, -0.5, -0.1414, tab) - 0.526) < 1e-9         # right 8.1 deg point
+    assert abs(sc(0.335, -0.5, -0.5, 0.1021, tab) - (0.335 + (0.178 - 0.335) * 0.5)) < 1e-9  # halfway
+    assert abs(sc(0.335, -0.5, -0.5, 0.40, tab) - 0.11) < 1e-9             # clamped: left clip 0.11
+    assert abs(sc(0.335, -0.5, -0.5, -0.40, tab) - tr[-1][1]) < 1e-9        # clamped at -0.28
     assert tl[-1][0] == 0.28 and tr[-1][0] == -0.28
     prev = 1.0
     for k in range(1, 300):                                      # monotonic, continuous across the centre
-        sv = servo_command(0.335, -0.5, -0.5, 0.30 - k * 0.002, tab)
+        sv = sc(0.335, -0.5, -0.5, 0.30 - k * 0.002, tab)
         assert sv >= prev - 1e-12 or prev == 1.0, (k, sv, prev)
         prev = sv
     for bad, side in (([0.0, 0.335], 'left'),                                 # one pair only
@@ -218,28 +235,28 @@ def self_test():
                       ([0.0, 0.335, -0.45, 0.60], 'right'),                   # beyond the 0.40 ceiling
                       ([0.0, 0.335, 0.2], 'left'), ([0.0, 0.335, float('nan'), 0.2], 'left')):
         try:
-            parse_steer_table(bad, side, 0.335)
+            pst(bad, side, 0.335)
         except ValueError:
             continue
         raise AssertionError('steer table %r (%s) accepted' % (bad, side))
-    assert servo_command(0.335, -0.874, -1.062, 0.26, None) == servo_command(0.335, -0.874, -1.062, 0.26)  # no table
+    assert sc(0.335, -0.874, -1.062, 0.26, None) == sc(0.335, -0.874, -1.062, 0.26)  # no table
     # 28 Nov PROVISIONAL teleop table: config/real_car/t1b_converter_teleop_provisional.yaml (linear, centre 0.36)
     pp = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_provisional.yaml').read_text())['t1b_stop_converter'][
         'ros__parameters']
     po = float(pp['servo_offset'])
     assert po == 0.36
-    validate_servo_offset(po, base)                         # within 0.05 of the vehicle_params baseline
-    pt = (parse_steer_table(pp['steer_table_left'], 'left', po), parse_steer_table(pp['steer_table_right'], 'right', po))
+    vso(po, base)                         # within 0.05 of the vehicle_params baseline
+    pt = (pst(pp['steer_table_left'], 'left', po), pst(pp['steer_table_right'], 'right', po))
     assert pt == ([(0.0, 0.36), (0.28, 0.10)], [(0.0, 0.36), (-0.28, 0.68)]), pt
-    assert servo_command(po, -0.5, -0.5, 0.0, pt) == 0.36
-    assert abs(servo_command(po, -0.5, -0.5, 0.28, pt) - 0.10) < 1e-12
-    assert abs(servo_command(po, -0.5, -0.5, -0.28, pt) - 0.68) < 1e-12
-    assert abs(servo_command(po, -0.5, -0.5, 0.07, pt) - 0.295) < 1e-9          # linear: 1/4 of the way left
-    assert abs(servo_command(po, -0.5, -0.5, 0.40, pt) - 0.10) < 1e-12          # clamped at the table end
-    assert abs(servo_command(po, -0.5, -0.5, -0.40, pt) - 0.68) < 1e-12
+    assert sc(po, -0.5, -0.5, 0.0, pt) == 0.36
+    assert abs(sc(po, -0.5, -0.5, 0.28, pt) - 0.10) < 1e-12
+    assert abs(sc(po, -0.5, -0.5, -0.28, pt) - 0.68) < 1e-12
+    assert abs(sc(po, -0.5, -0.5, 0.07, pt) - 0.295) < 1e-9          # linear: 1/4 of the way left
+    assert abs(sc(po, -0.5, -0.5, 0.40, pt) - 0.10) < 1e-12          # clamped at the table end
+    assert abs(sc(po, -0.5, -0.5, -0.40, pt) - 0.68) < 1e-12
     for bad_off in (0.335,):                                # the table needs its own offset override
         try:
-            parse_steer_table(pp['steer_table_left'], 'left', bad_off)
+            pst(pp['steer_table_left'], 'left', bad_off)
         except ValueError:
             continue
         raise AssertionError('provisional table accepted with offset %r' % bad_off)
@@ -248,25 +265,64 @@ def self_test():
         'ros__parameters']
     do = float(pd['servo_offset'])
     assert do == 0.34
-    validate_servo_offset(do, base)
-    dt = (parse_steer_table(pd['steer_table_left'], 'left', do), parse_steer_table(pd['steer_table_right'], 'right', do))
+    vso(do, base)
+    dt = (pst(pd['steer_table_left'], 'left', do), pst(pd['steer_table_right'], 'right', do))
     assert dt == ([(0.0, 0.34), (0.25, 0.10)], [(0.0, 0.34), (-0.28, 0.56)]), dt
-    assert servo_command(do, -0.5, -0.5, 0.0, dt) == 0.34
-    assert abs(servo_command(do, -0.5, -0.5, 0.25, dt) - 0.10) < 1e-12
-    assert abs(servo_command(do, -0.5, -0.5, -0.28, dt) - 0.56) < 1e-12
-    assert abs(servo_command(do, -0.5, -0.5, 0.28, dt) - 0.10) < 1e-12           # clamped at the 0.25 left end
-    assert abs(servo_command(do, -0.5, -0.5, -0.14, dt) - 0.45) < 1e-9           # linear halfway right
+    assert sc(do, -0.5, -0.5, 0.0, dt) == 0.34
+    assert abs(sc(do, -0.5, -0.5, 0.25, dt) - 0.10) < 1e-12
+    assert abs(sc(do, -0.5, -0.5, -0.28, dt) - 0.56) < 1e-12
+    assert abs(sc(do, -0.5, -0.5, 0.28, dt) - 0.10) < 1e-12           # clamped at the 0.25 left end
+    assert abs(sc(do, -0.5, -0.5, -0.14, dt) - 0.45) < 1e-9           # linear halfway right
     try:
-        parse_steer_table(pd['steer_table_left'], 'left', 0.335)
+        pst(pd['steer_table_left'], 'left', 0.335)
         raise AssertionError('1 Dec table accepted without its 0.34 offset')
     except ValueError:
         pass
+    # NEW servo 2 Dec (live values): clip = vehicle_params t2 approved range, never below 0.40, centre inside
+    t2 = p['t2']
+    assert SERVO_DRIVE_CLIP == (float(t2['approved_servo_min']), float(t2['approved_servo_max'])), (SERVO_DRIVE_CLIP, t2)
+    assert SERVO_DRIVE_CLIP[0] >= SERVO_HARD_MIN
+    live = float(vp.get(p, 'steering.servo_offset'))
+    assert live == 0.685 and SERVO_DRIVE_CLIP[0] < live < SERVO_DRIVE_CLIP[1], live
+    validate_servo_offset(live, live)
+    for bad in (0.335, 0.40, 0.96):
+        try:
+            validate_servo_offset(bad, bad)                 # outside the new driving clip
+        except ValueError:
+            continue
+        raise AssertionError('servo_offset %r accepted on the new servo' % bad)
+    assert servo_command(live, -1.0, -1.0, 0.40) == SERVO_DRIVE_CLIP[0]      # gain mode clamped at 0.41, never 0.40
+    assert servo_command(live, -1.0, -1.0, -0.40) == SERVO_DRIVE_CLIP[1]
+    for name, off in (('t1b_converter_t3_table.yaml', 0.335), ('t1b_converter_teleop_provisional.yaml', 0.36),
+                      ('t1b_converter_teleop_t2_1dec.yaml', 0.34)):   # old-servo tables: refused on the new servo
+        op = yaml.safe_load((vp.CONFIG / name).read_text())['t1b_stop_converter']['ros__parameters']
+        for args_ in ((op['steer_table_left'], 'left', off), (op['steer_table_right'], 'right', off)):
+            try:
+                parse_steer_table(*args_)
+            except ValueError:
+                continue
+            raise AssertionError('old-servo table %s %s accepted on the new servo' % (name, args_[1]))
+    # 2 Dec PROVISIONAL table: config/real_car/t1b_converter_teleop_provisional_2dec.yaml (centre 0.685, +/-0.30 rad)
+    pn = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_provisional_2dec.yaml').read_text())['t1b_stop_converter'][
+        'ros__parameters']
+    no = float(pn['servo_offset'])
+    assert no == live
+    validate_servo_offset(no, live)
+    nt = (parse_steer_table(pn['steer_table_left'], 'left', no), parse_steer_table(pn['steer_table_right'], 'right', no))
+    assert nt == ([(0.0, 0.685), (0.30, 0.41)], [(0.0, 0.685), (-0.30, 0.95)]), nt
+    assert servo_command(no, -0.5, -0.5, 0.0, nt) == 0.685
+    assert abs(servo_command(no, -0.5, -0.5, 0.30, nt) - 0.41) < 1e-12
+    assert abs(servo_command(no, -0.5, -0.5, -0.30, nt) - 0.95) < 1e-12
+    assert abs(servo_command(no, -0.5, -0.5, 0.40, nt) - 0.41) < 1e-12            # clamped at the table end
+    assert abs(servo_command(no, -0.5, -0.5, -0.15, nt) - 0.8175) < 1e-9          # linear halfway right
     print('PASS: method/limit validation, drive pass-through, brake hold then release,')
     print('      current0, speed0, stale and non-finite /drive stop, servo_offset override limits,')
-    print('      per-side servo gains (limits, T3 values, baseline unchanged), output clamp 0.10-0.68;')
+    print('      per-side servo gains (limits, T3 values), output clamp (old-servo logic on 0.10-0.68);')
     print('      steering table (T3 yaml points, interpolation, clamp to +/-0.28, monotonic, 10 bad tables refused);')
     print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset);')
     print('      1 Dec T2 table (offset 0.34, left end 0.25 -> 0.10, right -0.28 -> 0.56, clamp, needs its offset).')
+    print('      2 Dec NEW servo: clip 0.41-0.95 = vehicle_params t2, >= 0.40, centre 0.685; old-servo tables refused;')
+    print('      provisional table +/-0.30 rad -> 0.41 / 0.95.')
     print('      No ROS imported.')
 
 
