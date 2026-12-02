@@ -115,7 +115,10 @@ PROFILES['teleop_ps4'] = dict(
          'left stick = steer, L1 = brake (stays armed), circle = KILL; release R1 = brake 5 A. Until q (keyboard).')
 TELEOP_KEYS = {'space': 0, 'w': 0, 'a': 1, 'd': -1}   # drive key -> steering direction (+ = left)
 TELEOP_LOWVIS_MAX_SPEED = 0.3                          # m/s: teleop with a lowered mux visibility threshold
-TELEOP_STEER_RATE = 0.7                                # rad/s: 0 -> 0.28 in 0.4 s, and back on key change
+TELEOP_STEER_RATE = 0.7                                # rad/s, KEYBOARD teleop: 0 -> 0.28 in 0.4 s, and back on key change
+# 2 Dec: teleop_ps4 ramps at ps4_teleop.yaml steer_rate_rad_s (4.0: the stick is already proportional, so 0.7 made the
+# wheels lag the stick by ~0.35 s; 4.0 reaches 0.25 rad in ~60 ms = 3 runner ticks and still smooths a stick flick).
+PS4_STEER_RATE_RANGE = (0.2, 6.0)                      # rad/s accepted from the yaml (6.0: full 0.25 in 2 ticks)
 STEP_TOL = 1e-6
 SPEED_MAX_ROUNDING = 5.0  # ERPM: yaml values are rounded (4630 for 4627.7)
 
@@ -1097,6 +1100,7 @@ class Machine:
             self.v_cmd, self.allow, self.block_t, self.prev_t = 0.0, False, 0.0, 0.0
             self.brake_on = self.block_logged = False
         self.steer_now, self.steer_t = 0.0, None
+        self.steer_rate = float(prof.get('steer_rate', TELEOP_STEER_RATE))   # teleop_ps4: yaml; keyboard: 0.7
         self.hands_off_s = float(prof.get('hands_off_s', HANDS_OFF_S))
         # brake_at_range (T4): drive until the brake point; the time limit is set per repeat.
         self.brake_at_range = bool(prof.get('brake_at_range'))
@@ -1274,11 +1278,12 @@ class Machine:
         return None
 
     def teleop_steer(self, now, direction):
-        """Teleop steering: move toward direction x steer max (0 = centre) at TELEOP_STEER_RATE."""
+        """Teleop steering: move toward direction x steer max (0 = centre) at self.steer_rate (keyboard
+        TELEOP_STEER_RATE 0.7, teleop_ps4 ps4_teleop.yaml steer_rate_rad_s)."""
         target = float(direction or 0) * abs(float(self.prof['steer']))
         dt = 0.0 if self.steer_t is None else max(0.0, now - self.steer_t)
         self.steer_t = now
-        step = TELEOP_STEER_RATE * dt
+        step = self.steer_rate * dt
         self.steer_now += max(-step, min(step, target - self.steer_now))
         return self.steer_now
 
@@ -1481,7 +1486,7 @@ class Machine:
                     self.steer_now, self.steer_t = 0.0, now
                     self.hard_s = float(self.prof.get('teleop_max_s', 300.0))
                     detail += ' TELEOP steer max %.2f rad, rate %.2f rad/s, segment limit %.0f s' % (
-                        abs(float(self.prof['steer'])), TELEOP_STEER_RATE, self.hard_s)
+                        abs(float(self.prof['steer'])), self.steer_rate, self.hard_s)
                 if self.brake_at_range:
                     # Time limit = expected time to the brake point + slack. A slower car (gain
                     # off, wheel slip) or a lost front return stops early, never late.
@@ -1900,6 +1905,28 @@ def self_test_23nov_eve(p, world):
         t_ += 0.02
         out = tm.step(t_, None, True, tg('MANUAL_ACTIVE', frac=0.5, thr=1.0))
     assert abs(out[1] - 0.14) < 1e-9 and abs(out[0] - 0.3) < 1e-9, out   # half stick = 0.14 rad, fixed 0.3 m/s
+    # 2 Dec: teleop_ps4 steering ramp = ps4_teleop.yaml steer_rate_rad_s (4.0), keyboard teleop keeps 0.7
+    assert tp['steer_rate'] == float(live['steer_rate_rad_s']) == 4.0, tp['steer_rate']
+    assert 'steer_rate' not in resolve_profile('teleop', 0.3, None, p)
+    assert Machine(resolve_profile('teleop', 0.3, None, p), p, live=False, ground_ok=True).steer_rate == 0.7
+    assert 'rate 4.00 rad/s' in [e for e in tm.events if e['event'] == 'DRIVE_START'][-1]['detail']
+    rm = Machine(tp, p, live=False, ground_ok=True)
+    rm.step(0.0, 'n', False, tg())
+    rm.step(0.05, None, False, tg('MANUAL_READY'))
+    rm.step(0.1, None, True, tg('MANUAL_READY'))
+    assert rm.state == 'DRIVING'
+    ramp = [rm.step(0.1 + 0.02 * k, None, True, tg('MANUAL_ACTIVE', frac=1.0, thr=1.0))[1] for k in range(1, 6)]
+    assert all(abs(a - b) < 1e-9 for a, b in zip(ramp, (0.08, 0.16, 0.24, 0.28, 0.28))), ramp   # 4.0 x 0.02 s
+    back = [rm.step(0.2 + 0.02 * k, None, True, tg('MANUAL_ACTIVE', frac=0.0, thr=1.0))[1] for k in range(1, 5)]
+    assert all(abs(a - b) < 1e-9 for a, b in zip(back, (0.20, 0.12, 0.04, 0.0))), back          # and back
+    for bad in (None, 0.0, 0.1, 6.5, float('nan'), float('inf'), 'fast'):
+        c_ = dict(live) if bad is None else dict(live, steer_rate_rad_s=bad)
+        c_.pop('steer_rate_rad_s') if bad is None else None
+        try:
+            resolve_profile('teleop_ps4', 0.3, None, p, ps4_cfg=c_)
+            raise AssertionError('steer_rate_rad_s %r accepted' % (bad,))
+        except SystemExit as exc:
+            assert 'steer_rate_rad_s' in str(exc), exc
     out = tm.step(t_ + 0.02, None, True, tg('MANUAL_ACTIVE', prob='PS4_STALE(0.21 s)', thr=1.0))
     assert out[:3] == (0.0, 0.0, 0) and tm.events[-1]['detail'].startswith('PS4_STALE'), tm.events[-1]
     assert tm.events[-2]['event'] == 'CONTROLLER_LOST'
@@ -1923,7 +1950,9 @@ def self_test_23nov_eve(p, world):
     print('      buttons / axes, deadzone / sign / clip), controller check (configured steer / throttle axes + signs,')
     print('      R1 / L1 / circle verified; slow joy_node, button at rest, inverted or HIDAPI axis, wrong R1 / L1 index')
     print('      refused with the index seen), teleop_ps4 (stale pad refuses arm / zeroes, R1 held at arm refused, ARMED,')
-    print('      half stick = 0.14 rad, PS4 KILL), keyboard SPACE = KILL, low-visibility <= 0.3 m/s.')
+    print('      half stick = 0.14 rad, PS4 KILL), keyboard SPACE = KILL, low-visibility <= 0.3 m/s; 2 Dec: teleop_ps4')
+    print('      steer ramp = ps4_teleop.yaml steer_rate_rad_s 4.0 (0 -> 0.28 in 4 ticks and back; missing / outside')
+    print('      0.2..6.0 / non-finite refused), keyboard teleop keeps 0.7 rad/s.')
 
 
 def self_test_28nov(p, world):
@@ -3759,6 +3788,19 @@ def say(text):
 
 # ---------------------------------------------------------------- ROS
 
+def ps4_steer_rate(cfg):
+    """2 Dec: teleop_ps4 steering ramp (rad/s) = ps4_teleop.yaml steer_rate_rad_s, inside PS4_STEER_RATE_RANGE."""
+    lo, hi = PS4_STEER_RATE_RANGE
+    try:
+        rate = float(cfg['steer_rate_rad_s'])
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit('teleop_ps4: ps4_teleop.yaml needs steer_rate_rad_s (rad/s, %.1f..%.1f), got %r'
+                         % (lo, hi, cfg.get('steer_rate_rad_s')))
+    if not (math.isfinite(rate) and lo <= rate <= hi):
+        raise SystemExit('teleop_ps4: steer_rate_rad_s %r must be %.1f..%.1f rad/s' % (rate, lo, hi))
+    return rate
+
+
 def resolve_profile(test, speed, steer=None, p=None, full_lock=None, throttle_mode=None, ps4_cfg=None):
     """Profile with its speed fixed: stepped profiles need --speed equal to one step; circle profiles
     need --steer (+ = left, per-side limits t3.steer_max_left_rad / steer_max_right_rad) or --full-lock.
@@ -3773,7 +3815,7 @@ def resolve_profile(test, speed, steer=None, p=None, full_lock=None, throttle_mo
         if steer is not None or full_lock is not None:
             raise SystemExit('teleop_ps4 steers with the left stick; do not pass --steer / --full-lock')
         prof.update(speed=teleop_speed(speed, cfg), ps4_cfg=cfg, throttle_mode=mode,
-                    stop_method='brake%gA' % float(cfg['brake_current_a']))
+                    stop_method='brake%gA' % float(cfg['brake_current_a']), steer_rate=ps4_steer_rate(cfg))
         return prof
     if throttle_mode is not None:
         raise SystemExit('--throttle-mode is for teleop_ps4 only')
@@ -4174,7 +4216,7 @@ def teleop_precheck(prof, steering, steer_cap, clip):
             float(clip['servo_min']) - 1e-9 <= s_ <= float(clip['servo_max']) + 1e-9 for s_ in (sl, sr))):
         raise SystemExit('teleop: servo %.3f / %.3f outside the vesc_driver clip %s (launch vesc_yaml:=/home/ftenth/'
                          'f1tenth_uj/config/real_car/vesc_t3_erpm<N>.yaml)' % (sl, sr, clip))
-    return dict(steer_max_rad=smax, steer_rate_rad_s=TELEOP_STEER_RATE, servo_left=sl, servo_right=sr,
+    return dict(steer_max_rad=smax, steer_rate_rad_s=float(prof.get('steer_rate', TELEOP_STEER_RATE)), servo_left=sl, servo_right=sr,
                 vesc_servo_clip=clip, keys=TELEOP_KEYS)
 
 
@@ -4504,7 +4546,7 @@ def drive_session(args, p, prof, r, node):
                 'stays armed | after any stop: centre the right stick first | release R1 = brake + segment end '
                 '(options again) | circle = KILL (latched until options). Laptop keys: n = arm, m = placement, '
                 'q = finish (idle); while armed EVERY key (SPACE too) = KILL.'
-                % (prof['throttle_mode'], prof['speed'], abs(prof['steer']), TELEOP_STEER_RATE,
+                % (prof['throttle_mode'], prof['speed'], abs(prof['steer']), prof['steer_rate'],
                    float(prof['ps4_cfg']['brake_current_a'])))
         elif prof.get('pad_deadman'):
             say(pad_deadman_banner(args.test, prof))

@@ -33,7 +33,9 @@ ps4_teleop:
   arm_button: 9                     # options = arm (R1 released)
   placement_button: 3               # triangle = placement readout (idle)
   # --- sticks ---------------------------------------------------------------------------------------------------
-  steer_axis: 0                     # left stick X: steering +/- teleop steer max (0.28, or the table's smaller end: 0.25 with the 1 Dec table), + = left
+  steer_axis: 0                     # left stick X: steering +/- teleop steer max (0.28, or the table's smaller end: 0.25 with the 2 Dec T3 table), + = left
+  steer_rate_rad_s: 4.0             # steering ramp toward the stick (rad/s; runner accepts 0.2..6.0). 2 Dec: 4.0 reaches
+                                    # 0.25 rad in ~60 ms (3 runner ticks); the keyboard teleop keeps 0.7 (run_test.py)
   steer_sign: 1.0                   # multiplies the axis so that stick LEFT reads +
   throttle_axis: 5                  # right stick Y: speed. R2 is not used
   throttle_sign: 1.0                # multiplies the axis so that stick UP reads +
