@@ -116,6 +116,25 @@ def mux_safety_params(mode, p, ps4, vis, max_speed, converter, stop_method):
              '-p', 'teleop_ps4_deadman_button:=%d' % int(ps4['deadman_button'])], ms, log)
 
 
+def mux_steer_side_params(left, right):
+    """2 Dec: optional per-side mux steering caps (launch max_steer_left_rad / max_steer_right_rad; empty = not set =
+    max_steer_rad on that side). Each 0 < v <= 0.40 (mux ceiling); passed as floats (a ROS double parameter refuses an
+    integer). -> mux arguments."""
+    out = []
+    for name, text in (('max_steer_left_rad', left), ('max_steer_right_rad', right)):
+        text = str(text).strip()
+        if not text:
+            continue
+        try:
+            v = float(text)
+        except ValueError:
+            raise RuntimeError('%s must be a number, got %r' % (name, text))
+        if not (math.isfinite(v) and 0.0 < v <= 0.40):
+            raise RuntimeError('%s %r outside (0, 0.40]' % (name, text))
+        out += ['-p', '%s:=%.3f' % (name, v)]
+    return out
+
+
 def self_test():
     p0, ps4 = vp.load(), vp.load_ps4()
     std = ['-p', 'manual_allow_reduced_visibility:=false', '-p', 'manual_min_front_valid:=0.75']
@@ -170,7 +189,18 @@ def self_test():
             raise AssertionError('t3_low_visibility %r accepted' % bad)
         except RuntimeError:
             pass
+    assert mux_steer_side_params('', '') == []
+    assert mux_steer_side_params('0.349', ' 0.315 ') == ['-p', 'max_steer_left_rad:=0.349', '-p',
+                                                         'max_steer_right_rad:=0.315']
+    assert mux_steer_side_params('', '1e-1') == ['-p', 'max_steer_right_rad:=0.100']
+    for bad_l, bad_r in (('0', ''), ('0.41', ''), ('', 'nan'), ('x', ''), ('-0.3', '')):
+        try:
+            mux_steer_side_params(bad_l, bad_r)
+            raise AssertionError('side caps %r / %r accepted' % (bad_l, bad_r))
+        except RuntimeError:
+            pass
     print('PASS: t1b converter command line, with and without the test params file; missing file refused.')
+    print('      Per-side mux steering caps: empty = not passed, 0.349 / 0.315 -> floats, 0 / 0.41 / nan / x refused.')
     print('      Mux visibility: standard 0.75, t3_low_visibility:=true -> reduced 0.35 (vehicle_params), bad flag refused;')
     print('      manual_min_front_valid:=0.10 -> reduced 0.10, outside 0.10..0.75 / with t3_low_visibility refused.')
     print('      safety_mode: autonomy default (caps 0.35 default, every gate); teleop -> mux PS4 parameters, max speed')
@@ -273,7 +303,9 @@ def generate_launch_description():
                  '-p', 'enable_real_actuation:=%s' % enable_real.perform(context),
                  '-p', 'enable_autonomous_actuation:=false'] + vis + safety + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
-                 '-p', 'max_steer_rad:=%s' % max_steer.perform(context)],
+                 '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
+                     LaunchConfiguration('max_steer_left_rad').perform(context),
+                     LaunchConfiguration('max_steer_right_rad').perform(context)),
             output='screen')]
         if safety_log:
             acts.insert(0, LogInfo(msg=safety_log))
@@ -298,6 +330,11 @@ def generate_launch_description():
                                           'stop_method:=brake).'),
         DeclareLaunchArgument('max_steer_rad', default_value=str(vp.get(p, 'caps.mux_default_max_steer_rad')),
                               description='Mux steering cap for this test (ceiling 0.40).'),
+        DeclareLaunchArgument('max_steer_left_rad', default_value='',
+                              description='2 Dec: mux LEFT steering cap (rad, ceiling 0.40). Empty = max_steer_rad.'),
+        DeclareLaunchArgument('max_steer_right_rad', default_value='',
+                              description='2 Dec: mux RIGHT steering cap (rad, magnitude, ceiling 0.40). Empty = '
+                                          'max_steer_rad.'),
         DeclareLaunchArgument('vesc_yaml', default_value=os.path.join(cfg, 'vesc_test_erpm3500.yaml'),
                               description='vesc_driver yaml; speed_max per speed step.'),
         DeclareLaunchArgument('converter', default_value='ackermann_to_vesc',

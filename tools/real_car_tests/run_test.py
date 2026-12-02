@@ -1761,7 +1761,7 @@ def self_test_23nov(p, world):
     assert tid['steer_max_rad'] == 0.25 and abs(tid['servo_left'] - 0.10) < 1e-12, tid
     assert abs(tid['servo_right'] - (0.34 + 0.22 * 0.25 / 0.28)) < 1e-9, tid      # linear, short of the 0.56 end
     assert teleop_precheck(tp, smp, 0.28, dict(servo_min=0.10, servo_max=0.68))['steer_max_rad'] == 0.28  # 28 Nov
-    for cap_, why in ((0.28, 'above the converter steering table end 0.25'), (0.26, 'max_steer_rad:=0.25'),
+    for cap_, why in ((0.28, 'above the converter steering table end (left +0.250'), (0.26, 'max_steer_left_rad:=0.250'),
                       (0.24, 'max_steer_rad')):
         try:
             teleop_precheck(tp, smd, cap_, dict(servo_min=0.10, servo_max=0.68))
@@ -2472,14 +2472,14 @@ def self_test_2dec(p):
     sm = converter_steering(cp, base)
     assert sm['mode'] == 'table' and sm['offset'] == 0.685 and sm['limits'] == (-0.30, 0.30), sm
     assert table_steer_cap(sm) == 0.30 and steer_cap_problem(sm, 0.30) is None
-    assert 'max_steer_rad:=0.300' in steer_cap_problem(sm, 0.31)
+    assert 'max_steer_left_rad:=0.300 max_steer_right_rad:=0.300' in steer_cap_problem(sm, 0.31)
     clip_t = yaml.safe_load((vp.CONFIG / 'vesc_teleop_erpm12620.yaml').read_text())['vesc_driver']['ros__parameters']
     tp = resolve_profile('teleop_ps4', 0.3, None, p)
     ti = teleop_precheck(tp, sm, 0.30, clip_t)
     assert ti['steer_max_rad'] == min(0.28, 0.30), ti                # teleop profile 0.28, inside the table
     assert abs(ti['servo_left'] - (0.685 - 0.275 * 0.28 / 0.30)) < 1e-9, ti
     assert abs(ti['servo_right'] - (0.685 + 0.265 * 0.28 / 0.30)) < 1e-9, ti
-    for cap_, clip_, why in ((0.31, clip_t, 'above the converter steering table end 0.300'),
+    for cap_, clip_, why in ((0.31, clip_t, 'above the converter steering table end (left +0.300'),
                              (0.30, dict(servo_min=0.10, servo_max=0.68), 'clip')):     # old teleop clip refused
         try:
             teleop_precheck(tp, sm, cap_, clip_)
@@ -2514,53 +2514,56 @@ def self_test_2dec(p):
         't1b_stop_converter']['ros__parameters']
     s3 = converter_steering(c3, base)
     assert s3['mode'] == 'table' and s3['offset'] == 0.685 and s3['limits'] == (-0.315, 0.349), s3
-    assert table_steer_cap(s3) == 0.315 and steer_cap_problem(s3, 0.315) is None
-    assert 'max_steer_rad:=0.315' in steer_cap_problem(s3, 0.32)
-    ti3 = teleop_precheck(tp, s3, 0.28, clip_t)                      # teleop: profile 0.28 (inside both ends)
+    # PER-SIDE caps (2 Dec, Moatasem): each side's cap <= that side's table end; no 'smaller end for both'
+    assert steer_caps(0.28) == (0.28, 0.28) and steer_caps((0.349, 0.315)) == (0.349, 0.315)
+    assert steer_cap_problem(s3, (0.349, 0.315)) is None and steer_cap_problem(s3, 0.315) is None
+    assert steer_cap_problem(s3, (0.349, 0.28)) is None and steer_cap_problem(s3, 0.28) is None
+    for caps_, want in (((0.35, 0.315), 'max_steer_left_rad:=0.349 max_steer_right_rad:=0.315'),     # left above
+                        ((0.349, 0.32), 'max_steer_left_rad:=0.349 max_steer_right_rad:=0.315'),     # right above
+                        (0.349, 'max_steer_left_rad:=0.349 max_steer_right_rad:=0.315')):           # symmetric 0.349
+        assert want in (steer_cap_problem(s3, caps_) or ''), (caps_, steer_cap_problem(s3, caps_))
+    # mux status -> caps: per-side fields (new mux), else max_steer_rad on both sides (older mux / not set)
+    assert mux_steer_caps(dict(max_steer_rad=0.28), 0.10) == (0.28, 0.28)
+    assert mux_steer_caps(dict(max_steer_rad=0.28, max_steer_left_rad=0.349, max_steer_right_rad=0.315), 0.10) == (
+        0.349, 0.315)
+    assert mux_steer_caps({}, 0.10) == (0.10, 0.10)
+    # teleop: SYMMETRIC +/-0.28 for now (Moatasem 2 Dec): both caps >= 0.28 and each <= its table end
+    ti3 = teleop_precheck(tp, s3, 0.28, clip_t)
     assert ti3['steer_max_rad'] == 0.28, ti3
     assert abs(ti3['servo_left'] - (0.502 - 0.046 * 0.06 / 0.068)) < 1e-9, ti3
     assert abs(ti3['servo_right'] - (0.950 + 0.03 * 0.004 / 0.039)) < 1e-9, ti3
-    try:
-        teleop_precheck(tp, s3, 0.25, clip_t)                         # the old teleop cap 0.25 is now too small
-        raise AssertionError('teleop cap 0.25 accepted')
-    except SystemExit as exc:
-        assert 'max_steer_rad:=0.28' in str(exc), exc
-    assert float(vp.get(p, 't3.mux_cap_max_rad')) == 0.39
-    # T3 --full-lock: the cap may equal THAT side's end (2 Dec exception); servo = the clip exactly
-    for lk_, cap_, end, sv in (('left', 0.349, 0.349, 0.40), ('right', 0.315, -0.315, 0.98)):
-        ct = t3_precheck(resolve_profile('t3_circle', 0.3, None, p, lk_), p, cap_, c3, base, clip3)
-        assert ct['steer_rad'] == end == ct['expect_steer_rad'] and abs(ct['servo_planned'] - sv) < 1e-12, ct
-    for lk_, cap_, why in (('left', 0.315, 'max_steer_rad:=0.349'),             # cap below the side's end
-                           ('right', 0.30, 'max_steer_rad:=0.315'),
-                           ('left', 0.39, 'above the converter steering table end'),   # above the side's end
-                           ('right', 0.349, 'above the converter steering table end'),  # left end, right run
-                           ('left', 0.40, 't3.mux_cap_max_rad')):
+    assert teleop_precheck(tp, s3, (0.349, 0.315), clip_t)['steer_max_rad'] == 0.28
+    for caps_, why in ((0.25, 'launch max_steer_rad:=0.28'), ((0.349, 0.25), 'launch max_steer_rad:=0.28'),
+                       ((0.36, 0.315), 'above the converter steering table end')):
         try:
-            t3_precheck(resolve_profile('t3_circle', 0.3, None, p, lk_), p, cap_, c3, base, clip3)
-            raise AssertionError('T3 full lock %s with cap %.3f accepted' % (lk_, cap_))
+            teleop_precheck(tp, s3, caps_, clip_t)
+            raise AssertionError('teleop caps %r accepted' % (caps_,))
         except SystemExit as exc:
-            assert why in str(exc), (lk_, cap_, why, exc)
-    # the session-level rule (drive_session calls steer_cap_refusal before t3_precheck; 2 Dec run refused there)
-    pl, pr = resolve_profile('t3_circle', 0.3, None, p, 'left'), resolve_profile('t3_circle', 0.3, None, p, 'right')
-    assert steer_cap_refusal(pl, s3, 0.349) is None and steer_cap_refusal(pr, s3, 0.315) is None
-    assert full_lock_table_end(pl, s3) == 0.349 and full_lock_table_end(pr, s3) == 0.315
-    assert 'max_steer_rad:=0.315' in steer_cap_refusal(pl, s3, 0.39)           # above the left end
-    assert 'max_steer_rad:=0.315' in steer_cap_refusal(pr, s3, 0.349)          # left end on a right run
-    assert 'max_steer_rad:=0.315' in steer_cap_refusal(resolve_profile('t3_circle', 0.3, 0.26, p), s3, 0.349)
-    assert 'max_steer_rad:=0.315' in steer_cap_refusal(tp, s3, 0.349)          # teleop: no exception
-    assert full_lock_table_end(pl, sm) == 0.30 and full_lock_table_end(pl, None) is None
-    try:                                                             # --steer keeps the smaller-end rule
-        t3_precheck(resolve_profile('t3_circle', 0.3, 0.26, p), p, 0.349, c3, base, clip3)
-        raise AssertionError('T3 --steer with cap 0.349 accepted')
-    except SystemExit as exc:
-        assert 'above the converter steering table end' in str(exc), exc
-    ct = t3_precheck(resolve_profile('t3_circle', 0.3, 0.26, p), p, 0.315, c3, base, clip3)
+            assert why in str(exc), (caps_, why, exc)
+    assert float(vp.get(p, 't3.mux_cap_max_rad')) == 0.39
+    # T3 with the per-side caps 0.349 / 0.315 (ONE launch for both sides): full lock = that side's end
+    both = (0.349, 0.315)
+    for lk_, end, sv in (('left', 0.349, 0.40), ('right', -0.315, 0.98)):
+        ct = t3_precheck(resolve_profile('t3_circle', 0.3, None, p, lk_), p, both, c3, base, clip3)
+        assert ct['steer_rad'] == end == ct['expect_steer_rad'] and abs(ct['servo_planned'] - sv) < 1e-12, ct
+    for lk_, caps_, why in (('left', (0.315, 0.315), 'max_steer_left_rad:=0.349'),      # left cap below its end
+                            ('right', (0.349, 0.30), 'max_steer_right_rad:=0.315'),     # right cap below its end
+                            ('left', (0.39, 0.315), 'above the converter steering table end'),
+                            ('right', (0.349, 0.349), 'above the converter steering table end'),
+                            ('left', (0.40, 0.315), 't3.mux_cap_max_rad')):
+        try:
+            t3_precheck(resolve_profile('t3_circle', 0.3, None, p, lk_), p, caps_, c3, base, clip3)
+            raise AssertionError('T3 full lock %s with caps %r accepted' % (lk_, caps_))
+        except SystemExit as exc:
+            assert why in str(exc), (lk_, caps_, why, exc)
+    ct = t3_precheck(resolve_profile('t3_circle', 0.3, 0.26, p), p, both, c3, base, clip3)   # --steer, per-side caps
     assert abs(ct['servo_planned'] - (0.502 - 0.046 * 0.04 / 0.068)) < 1e-9, ct
-    print('PASS: 2 Dec T3 table: measured points + ends +0.349 -> 0.40 / -0.315 -> 0.98, symmetric cap 0.315')
-    print('      (0.32 refused), teleop +/-0.28 -> servo %.4f / %.4f (cap 0.25 refused); T3 full lock = that side\'s'
+    print('PASS: 2 Dec T3 table: measured points + ends +0.349 -> 0.40 (interpolated) / -0.315 -> 0.98; PER-SIDE')
+    print('      caps (each <= its own end, 0.35 / 0.32 / symmetric 0.349 refused; mux status per-side fields or')
+    print('      max_steer_rad); teleop symmetric +/-0.28 -> servo %.4f / %.4f (caps 0.25 / right 0.25 refused);'
           % (ti3['servo_left'], ti3['servo_right']))
-    print('      end with cap = that end (left 0.349 / servo 0.40, right 0.315 / 0.98; lower or higher cap refused,')
-    print('      0.40 above t3.mux_cap_max_rad 0.39); --steer keeps the smaller-end cap.')
+    print('      T3 caps 0.349 / 0.315: full lock left 0.349 / servo 0.40, right -0.315 / 0.98, --steer 0.26; lower')
+    print('      side cap, cap above its end, 0.40 above t3.mux_cap_max_rad refused.')
     print('PASS: 2 Dec new servo: centre 0.685, converter clip 0.40-0.98 (teleop / T3 / T2 VESC yamls),')
     print('      every VESC yaml clip >= 0.40; provisional table +/-0.30 rad (teleop 0.28 -> servo 0.428 / 0.932, cap')
     print('      0.31 and old clip refused; T3 full lock 0.41 / 0.95, --steer inside, narrow clip refused); old-servo')
@@ -2608,10 +2611,13 @@ def self_test_drive_session_pad(p):
     class FakeNode:
         def __init__(self, test, conv, vesc, steer_cap, speed_cap):
             self.test, self.conv_params, self.vesc = test, conv, vesc
-            self.status = dict(mode='STOP', safety_mode='autonomy', max_speed_mps=speed_cap, max_steer_rad=steer_cap,
+            sym = float(vp.get(p, 'caps.mux_default_max_steer_rad')) if isinstance(steer_cap, tuple) else steer_cap
+            self.status = dict(mode='STOP', safety_mode='autonomy', max_speed_mps=speed_cap, max_steer_rad=sym,
                                real_actuation_enabled=False, drive_publisher_count=1, drive_subscriber_count=1,
                                motor_publisher_count=1, motor_subscriber_count=1, last_mode_request=None,
                                manual_min_front_valid_fraction=0.75)
+            if isinstance(steer_cap, tuple):                   # 2 Dec mux: per-side caps in the status
+                self.status.update(max_steer_left_rad=steer_cap[0], max_steer_right_rad=steer_cap[1])
             self.status_log, self.emitted, self.requests = [], [], []
             self.pad, self.t3_geom, self.t0 = Ps4Pad(cfg), None, None
 
@@ -2670,12 +2676,12 @@ def self_test_drive_session_pad(p):
     clip_t3 = dict(speed_max=2780.0, servo_min=0.40, servo_max=0.98)
     cases = (('t3_circle', dict(speed=0.3, full_lock='left'), dict(gain_conv, **table),
               dict(speed_max=2780.0, servo_min=0.41, servo_max=0.95), 0.30),
-             # 2 Dec: the exact runs refused in drive_session (cap check before t3_precheck): T3 table, full lock
-             # left with cap 0.349 (servo 0.40) and full lock right with cap 0.315 (servo 0.98)
+             # 2 Dec: T3 table with PER-SIDE mux caps 0.349 / 0.315 (one launch): full lock left -> +0.349 / servo
+             # 0.40, full lock right -> -0.315 / servo 0.98 (the session-level check refused these on 2 Dec)
              ('t3_circle', dict(speed=0.3, full_lock='left', end=0.349, servo=0.40), dict(gain_conv, **t3t),
-              clip_t3, 0.349),
+              clip_t3, (0.349, 0.315)),
              ('t3_circle', dict(speed=0.3, full_lock='right', end=-0.315, servo=0.98), dict(gain_conv, **t3t),
-              clip_t3, 0.315),
+              clip_t3, (0.349, 0.315)),
              ('t4_straight', dict(speed=0.5), gain_conv,
               dict(speed_max=4630.0, servo_min=0.635, servo_max=0.735),
               float(vp.get(p, 'caps.mux_default_max_steer_rad'))))
@@ -2712,7 +2718,9 @@ def self_test_drive_session_pad(p):
                 assert node.emitted[-1] == (0.0, 0.0, 0)
                 assert (run / 'ps4_events.csv').exists()
                 if 'end' in kw:                                  # T3 table full lock: steer = that side's end
-                    assert prof['steer'] == kw['end'] and info['mux_max_steer_rad'] == cap_, (prof['steer'], info)
+                    assert prof['steer'] == kw['end'] and (info['mux_max_steer_left_rad'],
+                                                           info['mux_max_steer_right_rad']) == cap_, (prof['steer'], info)
+                    assert 'steering left %.3f / right %.3f rad' % cap_ in (run / 'README.md').read_text()
                     assert 'FULL LOCK %+.3f rad -> servo %.3f' % (kw['end'], kw['servo']) in text, text[-2000:]
                     assert all(abs(st_ - kw['end']) < 1e-12 for _, st_, _ in drove), drove[:3]
     finally:
@@ -2720,8 +2728,8 @@ def self_test_drive_session_pad(p):
         for sg, h in sigs.items():
             signal.signal(sg, h)
     print('PASS: drive_session with --deadman ps4 (stubbed node / keyboard / bag; mux disarmed): t3_circle full lock')
-    print('      (provisional table cap 0.30; T3 table: left cap 0.349 -> +0.349 / servo 0.40, right cap 0.315 ->')
-    print('      -0.315 / servo 0.98, the 2 Dec session-level cap refusal fixed)')
+    print('      (provisional table cap 0.30; T3 table with PER-SIDE mux caps 0.349 / 0.315, one launch: full lock')
+    print('      left -> +0.349 / servo 0.40, right -> -0.315 / servo 0.98; caps in run_info / README)')
     print('      and t4_straight start with the PS4 DEADMAN banner (no teleop keys), deadman=ps4 in run_info / README /')
     print('      START; options -> plain MANUAL, R1 held -> DRIVE_START with the profile steer, release -> DEADMAN_RELEASED.')
 
@@ -3252,7 +3260,8 @@ def self_test_old_servo(p):
         t3_precheck(resolve_profile('t3_circle', 0.3, 0.18, p), p, 0.33, t3t, 0.335, wide)
         raise AssertionError('T3 table with cap 0.33 accepted')
     except SystemExit as e:
-        assert 'above the converter steering table end 0.28' in str(e) and 'max_steer_rad:=0.28' in str(e), str(e)
+        assert ('above the converter steering table end (left +0.280' in str(e)
+                and 'max_steer_left_rad:=0.280 max_steer_right_rad:=0.280' in str(e)), str(e)
     # 1 Dec table (T2 1 Dec, centre 0.34, left end 0.25 / right end -0.28): T3 cap 0.25
     t1d = _yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_t2_1dec.yaml').read_text())[
         't1b_stop_converter']['ros__parameters']
@@ -3261,14 +3270,14 @@ def self_test_old_servo(p):
     assert smd['offset'] == 0.34 and smd['limits'] == (-0.28, 0.25) and table_steer_cap(smd) == 0.25, smd
     assert table_steer_cap(smt) == 0.28 and table_steer_cap(converter_steering(t3c, 0.335)) is None
     assert steer_cap_problem(smd, 0.25) is None and steer_cap_problem(converter_steering(t3c, 0.335), 0.33) is None
-    assert 'max_steer_rad:=0.25' in steer_cap_problem(smd, 0.26)
+    assert 'max_steer_left_rad:=0.250 max_steer_right_rad:=0.260' in steer_cap_problem(smd, 0.26)
     ct = t3_precheck(resolve_profile('t3_circle', 0.3, None, p, 'left'), p, 0.25, t3d, 0.335, wide)
     assert ct['steer_rad'] == 0.25 == ct['expect_steer_rad'] and abs(ct['servo_planned'] - 0.10) < 1e-12, ct
     ct = t3_precheck(resolve_profile('t3_circle', 0.3, -0.25, p), p, 0.25, t3d, 0.335, wide)
     assert abs(ct['servo_planned'] - (0.34 + 0.22 * 0.25 / 0.28)) < 1e-9, ct['servo_planned']
-    for (st_, lk_), cap_, why_ in (((None, 'left'), 0.28, 'above the converter steering table end 0.25'),
-                                   ((None, 'right'), 0.25, 'exceeds the mux cap 0.25'),  # right lock -0.28 > cap
-                                   ((0.20, None), 0.30, 'max_steer_rad:=0.25')):
+    for (st_, lk_), cap_, why_ in (((None, 'left'), 0.28, 'above the converter steering table end (left +0.250'),
+                                   ((None, 'right'), 0.25, 'exceeds the mux right cap 0.250'),  # lock -0.28 > cap
+                                   ((0.20, None), 0.30, 'max_steer_left_rad:=0.250')):
         try:
             t3_precheck(resolve_profile('t3_circle', 0.3, st_, p, lk_), p, cap_, t3d, 0.335, wide)
             raise AssertionError('accepted %s' % why_)
@@ -4223,50 +4232,56 @@ def steer_mode_text(w):
         ' STALE %.1f s' % age if age > 1.0 else '')
 
 
+def steer_caps(c):
+    """2 Dec: mux steering caps as (left, right) magnitudes; a single number = the same cap on both sides."""
+    if isinstance(c, (tuple, list)):
+        return float(c[0]), float(c[1])
+    return float(c), float(c)
+
+
+def mux_steer_caps(st, default):
+    """(left, right) mux steering caps from /control/status: max_steer_left_rad / max_steer_right_rad (2 Dec mux),
+    else max_steer_rad on both sides (older mux / not set)."""
+    sym = float(st.get('max_steer_rad', default))
+    left, right = st.get('max_steer_left_rad'), st.get('max_steer_right_rad')
+    return (sym if left is None else float(left)), (sym if right is None else float(right))
+
+
+def caps_text(caps):
+    left, right = steer_caps(caps)
+    return 'left %.3f / right %.3f' % (left, right)
+
+
 def table_steer_cap(steering):
-    """1 Dec: largest mux steer cap a converter steering TABLE supports = its smaller end (|right| vs left; the mux
-    cap is symmetric and the converter clamps beyond its table end, so a larger cap would saturate silently).
-    None in gain mode / no t1b converter."""
+    """Smaller end of a converter steering TABLE (|right| vs left): only the SYMMETRIC teleop steering uses it
+    (teleop_ps4 steers +/- one value, Moatasem 2 Dec: +/-0.28 for now). The mux caps are per side since 2 Dec
+    (steer_cap_problem). None in gain mode / no t1b converter."""
     if not steering or steering['mode'] != 'table':
         return None
     right_end, left_end = steering['limits']
     return min(left_end, -right_end)
 
 
-def steer_cap_problem(steering, steer_cap):
-    """Refusal text if the mux steer cap is above the converter table's smaller end, else None."""
-    tc = table_steer_cap(steering)
-    if tc is not None and steer_cap > tc + 1e-9:
-        right_end, left_end = steering['limits']
-        return ('mux max_steer_rad %.3f is above the converter steering table end %.3f rad (left %+.3f / right '
-                '%+.3f): launch max_steer_rad:=%.3f' % (steer_cap, tc, left_end, right_end, tc))
+def steer_cap_problem(steering, caps):
+    """2 Dec (Moatasem): PER-SIDE rule. Refusal text if the mux LEFT cap is above the table's left end or the RIGHT
+    cap above |right end| (the converter clamps at its table end, so a larger cap would saturate silently), else
+    None. caps = (left, right) or one number for both sides. Replaces the 1 Dec 'smaller end for both' rule and
+    the T3 full-lock exception (a side's cap may now equal that side's end on every run)."""
+    if not steering or steering['mode'] != 'table':
+        return None
+    left, right = steer_caps(caps)
+    right_end, left_end = steering['limits']
+    if left > left_end + 1e-9 or right > -right_end + 1e-9:
+        return ('mux steering cap %s is above the converter steering table end (left %+.3f / right %+.3f): '
+                'launch max_steer_left_rad:=%.3f max_steer_right_rad:=%.3f'
+                % (caps_text(caps), left_end, right_end, min(left, left_end), min(right, -right_end)))
     return None
-
-
-def full_lock_table_end(prof, steering):
-    """2 Dec: |table end| on the side of a T3 --full-lock run (table mode), else None."""
-    lock = prof.get('full_lock') if prof.get('circle') else None
-    if not lock or not steering or steering['mode'] != 'table':
-        return None
-    return steering['limits'][1] if lock == 'left' else -steering['limits'][0]
-
-
-def steer_cap_refusal(prof, steering, steer_cap):
-    """THE mux-cap rule for a converter steering table (drive_session and t3_precheck both use it): cap <= the
-    table's smaller end (steer_cap_problem). 2 Dec exception (Moatasem): a T3 --full-lock run may use a cap up to THAT
-    side's end (it commands one constant steer on that side, so the other side's end never saturates).
-    -> refusal text or None."""
-    bad = steer_cap_problem(steering, steer_cap)
-    end = full_lock_table_end(prof, steering)
-    if bad and end is not None and steer_cap <= end + 1e-9:
-        return None
-    return bad
 
 
 def teleop_precheck(prof, steering, steer_cap, clip):
     """Teleop refusals (SystemExit): the converter must steer with a TABLE (gain mode would give about half the angle,
-    T2/T3); teleop steers +/-smax = the profile's 0.28 or, if the table ends earlier, its smaller end (1 Dec table:
-    0.25, the left end); the mux steer cap must be >= smax and not above the table end; both servo ends must be inside
+    T2/T3); teleop steers +/-smax (SYMMETRIC, Moatasem 2 Dec: for now) = the profile's 0.28 or, if a table end is
+    smaller, that end; each mux side cap must be >= smax and not above its table end; both servo ends must be inside
     the vesc_driver clip (vesc_t3_erpm<N>.yaml: 0.41-0.95 since 2 Dec). -> info for run_info.json (steer_max_rad = smax: the
     caller sets the profile steer to it)."""
     import t1b_stop_converter as conv
@@ -4277,8 +4292,9 @@ def teleop_precheck(prof, steering, steer_cap, clip):
     bad = steer_cap_problem(steering, steer_cap)
     if bad:
         raise SystemExit('teleop: ' + bad)
-    if steer_cap < smax - 1e-9:
-        raise SystemExit('teleop: mux max_steer_rad %.2f < %.2f (launch max_steer_rad:=%.2f)' % (steer_cap, smax, smax))
+    if min(steer_caps(steer_cap)) < smax - 1e-9:
+        raise SystemExit('teleop: mux steering cap %s < %.2f (launch max_steer_rad:=%.2f)'
+                         % (caps_text(steer_cap), smax, smax))
     sl = conv.servo_command(steering['offset'], -0.5, -0.5, smax, steering['tables'])
     sr = conv.servo_command(steering['offset'], -0.5, -0.5, -smax, steering['tables'])
     if (len(clip) < 2 or None in clip.values() or not all(
@@ -4300,11 +4316,13 @@ def t3_precheck(prof, p, steer_cap, converter_params, base_off, clip):
     t3, veh = vp.get(p, 't3'), vp.get(p, 'vehicle')
     steer, lock = float(prof['steer']), prof.get('full_lock')
     expect = float(prof.get('expect_steer', steer))
-    if steer_cap > float(t3['mux_cap_max_rad']) + 1e-9:
-        raise SystemExit('t3_circle: mux max_steer_rad %.2f > t3.mux_cap_max_rad %.2f (launch max_steer_rad:=%.2f)'
-                         % (steer_cap, float(t3['mux_cap_max_rad']), float(t3['mux_cap_max_rad'])))
+    caps = steer_caps(steer_cap)
+    if max(caps) > float(t3['mux_cap_max_rad']) + 1e-9:
+        raise SystemExit('t3_circle: mux steering cap %s > t3.mux_cap_max_rad %.2f per side (launch max_steer_rad / '
+                         'max_steer_left_rad / max_steer_right_rad <= %.2f)'
+                         % (caps_text(caps), float(t3['mux_cap_max_rad']), float(t3['mux_cap_max_rad'])))
     sm = converter_steering(converter_params, base_off)
-    bad = steer_cap_refusal(prof, sm, steer_cap)       # smaller-end rule; T3 full lock: that side's end (2 Dec)
+    bad = steer_cap_problem(sm, caps)                  # 2 Dec: per side, each cap <= that side's table end
     if bad:
         raise SystemExit('t3_circle: ' + bad)
     off = sm['offset']
@@ -4313,10 +4331,11 @@ def t3_precheck(prof, p, steer_cap, converter_params, base_off, clip):
         end = sm['limits'][1] if steer > 0 else sm['limits'][0]
         if lock:
             steer = expect = end                      # the table's own lock: its end point
-            if abs(steer) > steer_cap + 1e-9:
-                raise SystemExit('t3_circle: full lock %+.3f rad (table end) exceeds the mux cap %.3f rad: launch '
-                                 'max_steer_rad:=%.3f (T3 full lock: the cap may equal this side\'s end)'
-                                 % (steer, steer_cap, abs(steer)))
+            side_cap, side = (caps[0], 'left') if steer > 0 else (caps[1], 'right')
+            if abs(steer) > side_cap + 1e-9:
+                raise SystemExit('t3_circle: full lock %+.3f rad (table end) exceeds the mux %s cap %.3f rad: launch '
+                                 'max_steer_%s_rad:=%.3f (each side\'s cap may equal its table end)'
+                                 % (steer, side, side_cap, side, abs(steer)))
         elif abs(steer) > abs(end) + 1e-9:
             raise SystemExit('t3_circle: steer %+.3f rad is beyond the converter table end %+.2f rad: choose a '
                              'smaller --steer, or --full-lock for the table end' % (steer, end))
@@ -4430,7 +4449,7 @@ def drive_session(args, p, prof, r, node):
     if why_live:
         say(why_live)
     cap = float(st.get('max_speed_mps', vp.get(p, 'caps.mux_default_max_speed_mps')))
-    steer_cap = float(st.get('max_steer_rad', vp.get(p, 'caps.mux_default_max_steer_rad')))
+    steer_cap = mux_steer_caps(st, vp.get(p, 'caps.mux_default_max_steer_rad'))   # (left, right), 2 Dec
     if prof['speed'] > cap + 1e-9:
         raise SystemExit('Profile %.2f m/s exceeds mux cap %.2f m/s.' % (prof['speed'], cap))
     # The steer is checked against the cap below, after the teleop / T3 pre-checks fixed it from the converter table.
@@ -4473,7 +4492,7 @@ def drive_session(args, p, prof, r, node):
     steering = converter_steering(converter_params, base_off) if prof['converter'] == 't1b_stop_converter' else None
     if steering:
         say('Converter steering: %s%s' % (steering['mode'], ' %s / %s' % steering['tables'] if steering['tables'] else ''))
-    bad = steer_cap_refusal(prof, steering, steer_cap)  # 2 Dec: the same rule as t3_precheck (full-lock exception)
+    bad = steer_cap_problem(steering, steer_cap)  # 2 Dec: per side, the same rule as t3_precheck / teleop_precheck
     if bad:
         raise SystemExit('%s: %s' % (args.test, bad))
     teleop_info = None
@@ -4486,9 +4505,10 @@ def drive_session(args, p, prof, r, node):
                teleop_info['vesc_servo_clip']))
     ps4_info = None
     if prof.get('ps4'):
-        if abs(steer_cap - abs(float(prof['steer']))) > 1e-9:
-            raise SystemExit('teleop_ps4 keeps the steering cap at %.2f rad: launch max_steer_rad:=%.2f (mux has %.2f)'
-                             % (abs(prof['steer']), abs(prof['steer']), steer_cap))
+        if any(abs(c_ - abs(float(prof['steer']))) > 1e-9 for c_ in steer_cap):   # symmetric teleop (2 Dec)
+            raise SystemExit('teleop_ps4 keeps the steering cap at %.2f rad on both sides: launch max_steer_rad:=%.2f '
+                             'without max_steer_left_rad / max_steer_right_rad (mux has %s)'
+                             % (abs(prof['steer']), abs(prof['steer']), caps_text(steer_cap)))
         ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
     elif prof.get('pad_deadman'):                     # --deadman ps4 (T3 / T4): same joy_node + heartbeat checks
         ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
@@ -4496,9 +4516,10 @@ def drive_session(args, p, prof, r, node):
         raise SystemExit('%s needs stop method %s, the converter runs %s (launch converter:=t1b '
                          'stop_method:=brake brake_current_a:=5.0)' % (args.test, prof['stop_method'], method))
     default_steer = float(vp.get(p, 'caps.mux_default_max_steer_rad'))
-    if prof.get('default_steer_cap') and abs(steer_cap - default_steer) > 1e-9:
-        raise SystemExit('%s keeps the mux steer cap at its default %.2f rad (mux has %.2f): '
-                         'do not pass max_steer_rad' % (args.test, default_steer, steer_cap))
+    if prof.get('default_steer_cap') and any(abs(c_ - default_steer) > 1e-9 for c_ in steer_cap):
+        raise SystemExit('%s keeps the mux steer cap at its default %.2f rad (mux has %s): do not pass '
+                         'max_steer_rad / max_steer_left_rad / max_steer_right_rad'
+                         % (args.test, default_steer, caps_text(steer_cap)))
     circle_info = None
     if prof.get('circle'):
         circle_info = t3_precheck(prof, p, steer_cap, converter_params, base_off,
@@ -4520,9 +4541,11 @@ def drive_session(args, p, prof, r, node):
             if not ok:
                 raise SystemExit('T3 fallback gate: ' + why)
             say('T3 fallback gate: ' + why)
-    if abs(float(prof['steer'])) > steer_cap + 1e-9:       # after the teleop / T3 pre-checks fixed the steer
-        raise SystemExit('Profile steer %+.3f rad exceeds the mux cap %.2f rad (launch max_steer_rad).'
-                         % (float(prof['steer']), steer_cap))
+    side_cap = steer_cap[0] if float(prof['steer']) > 0 else steer_cap[1]   # 2 Dec: the cap of the steer's side
+    if abs(float(prof['steer'])) > side_cap + 1e-9:       # after the teleop / T3 pre-checks fixed the steer
+        raise SystemExit('Profile steer %+.3f rad exceeds the mux %s cap %.3f rad (launch max_steer_%s_rad).'
+                         % (float(prof['steer']), 'left' if float(prof['steer']) > 0 else 'right', side_cap,
+                            'left' if float(prof['steer']) > 0 else 'right'))
     gate = 'not a stepped profile'
     if 'steps' in prof:
         bad = step_mismatch(prof['speed'], cap, speed_max, gain, float(vp.get(p, 'caps.vesc_speed_max_margin')))
@@ -4554,17 +4577,18 @@ def drive_session(args, p, prof, r, node):
                 deadman='ps4' if prof.get('pad_deadman') or prof.get('ps4') else 'space',
                 stop_method=method, converter=prof['converter'], converter_params=converter_params,
                 step_gate=gate, teleop=teleop_info, ps4=ps4_info,
-                mux_status_at_start=st, mux_max_speed_mps=cap, mux_max_steer_rad=steer_cap,
+                mux_status_at_start=st, mux_max_speed_mps=cap, mux_max_steer_rad=float(st.get('max_steer_rad', vp.get(p, 'caps.mux_default_max_steer_rad'))),
+                mux_max_steer_left_rad=steer_cap[0], mux_max_steer_right_rad=steer_cap[1],
                 vesc_speed_max_erpm=speed_max, publish_hz=r['publish_hz'], circle=circle_info,
                 ramp_accel_mps2=r['ramp_accel_mps2'], vehicle_params=p, bag_topics=BAG_TOPICS)
     (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
     (out / 'README.md').write_text(
         '# %s (%s)\n\n%s\n\n- Place: %s; target %.2f m/s, steer %.2f rad, steady %.1f s, %d repeats\n'
-        '- Mux real actuation: %s; mux caps %.2f m/s / %.2f rad; vesc_driver speed_max: %s ERPM\n'
+        '- Mux real actuation: %s; mux caps %.2f m/s / steering %s rad; vesc_driver speed_max: %s ERPM\n'
         '- Converter %s, stop method %s; step gate: %s\n'
         '- Runner: %.0f Hz, ramp %.2f m/s^2; git %s\n- Deadman: %s\n\n## Operator notes\n\n(fill in)\n' % (
             args.test, stamp, prof['note'], prof['place'], prof['speed'], prof['steer'],
-            prof['steady_s'], prof['repeats'], real, cap, steer_cap, speed_max,
+            prof['steady_s'], prof['repeats'], real, cap, caps_text(steer_cap), speed_max,
             prof['converter'], method, gate,
             float(r['publish_hz']), float(r['ramp_accel_mps2']), commit, PAD_DEADMAN_TEXT if prof.get('pad_deadman')
             else 'PS4 R1 (teleop_ps4)' if prof.get('ps4') else 'keyboard SPACE (auto-repeat)'))

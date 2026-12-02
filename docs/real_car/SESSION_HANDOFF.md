@@ -13,12 +13,15 @@ For Moatasem and for the next Claude Code session. Read this, then
   `vehicle_params.yaml` are OLD-servo values. Team files `src/f1tenth_bringup/config/vesc.yaml` (0.1-0.67) and
   `ackermann_to_vesc.yaml` (0.361) NOT updated: **plain `teleop.launch.py` drives the new servo into its left stop.**
 - **Steering table = `config/real_car/t1b_converter_teleop_t3_2dec.yaml`** (from T3 ground circles, 0.3 m/s): left
-  0.502 / 0.456 / full lock 0.410 -> +12.6 / +16.5 / +19.9 deg; right 0.862 / 0.906 / full lock 0.950 -> -10.9 /
-  -13.3 / -15.8 deg. Ends at the clip, **MEASURED** (163505 / 163927): **left 0.38 -> +20.3 deg = +0.354 rad (R min
-  0.70 m), right 0.98 -> -18.1 deg = -0.315 rad (R min 0.80 m)**.
-  Teleop steers +/-0.28: **`max_steer_rad:=0.28`**. T3 `--full-lock`: cap = that side's end (left 0.354, right 0.315;
-  `t3.mux_cap_max_rad` 0.39); other T3 runs: cap <= 0.315. Not measured: below ~11 deg, the centre itself (T4
-  straight next), a turn-in from the other side (backlash). Replaces `t1b_converter_teleop_provisional_2dec.yaml`.
+  0.502 / 0.456 / 0.410 -> +12.6 / +16.5 / +19.9 deg; right 0.862 / 0.906 / 0.950 / 0.980 -> -10.9 / -13.3 / -15.8 /
+  -18.1 deg. Clip 0.40-0.98 (Moatasem 2 Dec). Ends: **left 0.40 -> +0.349 rad (20.0 deg, INTERPOLATED between 0.410 and
+  the measured 0.380 = +20.3 deg), right 0.98 -> -0.315 rad (18.1 deg, measured)**. R min ~0.71 m left, 0.80 m right.
+- **Steering limits PER SIDE (2 Dec):** mux `max_steer_left_rad` / `max_steer_right_rad` (launch arguments of the same
+  name; empty = `max_steer_rad`), runner refuses a side's cap above that side's table end. T3: one launch with
+  `max_steer_left_rad:=0.349 max_steer_right_rad:=0.315` covers every `--steer` / `--full-lock` on both sides.
+  **Teleop stays symmetric +/-0.28** (Moatasem: for now): `max_steer_rad:=0.28`, no per-side arguments. Mux change =
+  own commit for Zaid's review; **`colcon build --packages-select f1tenth_bringup` before the next launch** (the launch
+  runs the installed mux).
 - **`--deadman ps4` for `t3_circle` / `t4_straight`** (SPACE stays the default): R1 held = drive, release = brake;
   same joy_node + hidraw heartbeat + stale-input brake as teleop_ps4; arm with `n` or options; keyboard KILL keys
   and circle KILL active. Used for all T3 runs of 2 Dec (SPACE run 150643 stopped on a keyboard stream gap).
