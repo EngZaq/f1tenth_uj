@@ -23,6 +23,9 @@ from physical_stop_evidence import make_snapshot, save_snapshot
 MAX_SPEED = 0.35
 MAX_STEER = 0.10
 # Per-test caps (parameters max_speed_mps / max_steer_rad) can never exceed these.
+# 2 Dec (Moatasem, real-car tests; for Zaid's review): optional PER-SIDE steering caps max_steer_left_rad /
+# max_steer_right_rad (magnitudes, same ceiling). Default -1 = not set = max_steer_rad on that side, so every launch
+# without them behaves exactly as before. The steering clamp is [-right, +left] (+ = left).
 MAX_SPEED_CEILING = 1.5
 MAX_STEER_CEILING = 0.40
 COMMAND_TTL = 0.22
@@ -48,8 +51,10 @@ TELEOP_JOY_TTL = 0.25
 
 def evaluate_request(mode, allow_real, allow_auto, deadman, deadman_fresh,
                      cmd, cmd_fresh, scan_ok, odom_fresh, map_fresh,
-                     max_speed=MAX_SPEED, max_steer=MAX_STEER):
-    """Pure deterministic gate; returns speed, angle, explanation."""
+                     max_speed=MAX_SPEED, max_steer=MAX_STEER,
+                     max_steer_left=None, max_steer_right=None):
+    """Pure deterministic gate; returns speed, angle, explanation. Steering clamp [-right, +left]; a side
+    not given uses max_steer."""
     if not allow_real:
         return 0.0, 0.0, 'REAL_ACTUATION_DISABLED'
     if mode not in ('MANUAL_ACTIVE', 'AUTO_ACTIVE'):
@@ -71,8 +76,10 @@ def evaluate_request(mode, allow_real, allow_auto, deadman, deadman_fresh,
         return 0.0, 0.0, 'AUTO_LOCALIZATION_OR_MAP_STALE'
     if speed <= 1e-5:
         return 0.0, 0.0, 'ZERO_REQUEST'
-    # Clamp all requests to the commissioning speed and steering range.
-    return min(speed, max_speed), max(-max_steer, min(max_steer, steer)), 'PASS'
+    # Clamp all requests to the commissioning speed and steering range (per side, + = left).
+    left = max_steer if max_steer_left is None else max_steer_left
+    right = max_steer if max_steer_right is None else max_steer_right
+    return min(speed, max_speed), max(-right, min(left, steer)), 'PASS'
 
 
 def validate_caps(max_speed, max_steer):
@@ -82,6 +89,20 @@ def validate_caps(max_speed, max_steer):
     if not (math.isfinite(max_steer) and 0. < max_steer <= MAX_STEER_CEILING):
         raise ValueError('max_steer_rad must be in (0, %.2f]' % MAX_STEER_CEILING)
     return max_speed, max_steer
+
+
+def validate_side_caps(max_steer, left, right):
+    """Per-side steering caps: < 0 (default -1) = not set = max_steer; else finite, > 0, <= the ceiling.
+    -> (left, right)."""
+    out = []
+    for name, value in (('max_steer_left_rad', left), ('max_steer_right_rad', right)):
+        if math.isfinite(value) and value < 0.:
+            out.append(max_steer)
+        elif math.isfinite(value) and 0. < value <= MAX_STEER_CEILING:
+            out.append(value)
+        else:
+            raise ValueError('%s must be in (0, %.2f], or -1 for max_steer_rad' % (name, MAX_STEER_CEILING))
+    return tuple(out)
 
 
 def front_evidence(scan, min_fraction=0.75, stop_m=0.80):
@@ -276,6 +297,22 @@ def self_test():
                             True, True, (1.0, 0), True, True, True, True,
                             max_speed=1.5, max_steer=.40)[0] == 0
     assert validate_caps(MAX_SPEED, MAX_STEER) == (MAX_SPEED, MAX_STEER)
+    # Per-side caps (2 Dec): left .349 / right .315 clamp each side; not given = symmetric max_steer
+    for cmd_, want in (((1.0, .5), .349), ((1.0, -.5), -.315), ((1.0, .30), .30), ((1.0, -.30), -.30)):
+        assert evaluate_request('MANUAL_ACTIVE', True, False, True, True, cmd_, True, True, True, True,
+                                max_speed=1.0, max_steer=.28, max_steer_left=.349,
+                                max_steer_right=.315) == (1.0, want, 'PASS'), (cmd_, want)
+    assert evaluate_request('MANUAL_ACTIVE', True, False, True, True, (1.0, -.5), True, True, True, True,
+                            max_speed=1.0, max_steer=.28, max_steer_left=.349)[1] == -.28    # right not given
+    assert validate_side_caps(.28, -1., -1.) == (.28, .28)
+    assert validate_side_caps(.28, .349, .315) == (.349, .315)
+    assert validate_side_caps(.28, -1., .315) == (.28, .315)
+    for bad in ((0., -1.), (-1., .41), (float('nan'), -1.), (-1., float('inf')), (-1., 0.)):
+        try:
+            validate_side_caps(.28, *bad)
+        except ValueError:
+            continue
+        raise AssertionError('side cap accepted: %r' % (bad,))
     for bad in ((1.6, .1), (.35, .41), (0., .1), (.35, 0.), (float('nan'), .1)):
         try:
             validate_caps(*bad)
@@ -328,6 +365,8 @@ def run_ros():
             # Per-test caps, set only by the real-car test launch; defaults unchanged.
             self.declare_parameter('max_speed_mps', MAX_SPEED)
             self.declare_parameter('max_steer_rad', MAX_STEER)
+            self.declare_parameter('max_steer_left_rad', -1.0)     # per side (2 Dec); -1 = max_steer_rad
+            self.declare_parameter('max_steer_right_rad', -1.0)
             # Start-up only (no parameter callback): which safety set is active. See SAFETY_MODES.
             self.declare_parameter('safety_mode', DEFAULT_SAFETY_MODE)
             self.declare_parameter('teleop_ps4_topic', '/ps4/joy')
@@ -346,9 +385,15 @@ def run_ros():
             self.max_speed, self.max_steer = validate_caps(
                 float(self.get_parameter('max_speed_mps').value),
                 float(self.get_parameter('max_steer_rad').value))
-            if (self.max_speed, self.max_steer) != (MAX_SPEED, MAX_STEER):
-                self.get_logger().warn('TEST CAPS: max_speed_mps=%.2f max_steer_rad=%.2f (defaults %.2f / %.2f)' % (
-                    self.max_speed, self.max_steer, MAX_SPEED, MAX_STEER))
+            self.max_steer_left, self.max_steer_right = validate_side_caps(
+                self.max_steer, float(self.get_parameter('max_steer_left_rad').value),
+                float(self.get_parameter('max_steer_right_rad').value))
+            if (self.max_speed, self.max_steer, self.max_steer_left, self.max_steer_right) != (
+                    MAX_SPEED, MAX_STEER, MAX_STEER, MAX_STEER):
+                self.get_logger().warn('TEST CAPS: max_speed_mps=%.2f max_steer_rad=%.2f, steering left %.3f / right '
+                                       '%.3f (defaults %.2f / %.2f)' % (
+                                           self.max_speed, self.max_steer, self.max_steer_left,
+                                           self.max_steer_right, MAX_SPEED, MAX_STEER))
             # Reduced-visibility floor 0.10 (was 0.35; approved by Moatasem 23 Nov for corridor teleop at <= 0.3 m/s,
             # where the far end is out of range: front finite fraction 0.175). Only with
             # manual_allow_reduced_visibility:=true; the parameter defaults (0.75, reduced mode off), the standard
@@ -633,7 +678,8 @@ def run_ros():
                               else auto_hold_fresh), cmd,
                 self.fresh(received, COMMAND_TTL, now),
                 request_scan_ok, odom_fresh, map_fresh,
-                max_speed=self.max_speed, max_steer=self.max_steer)
+                max_speed=self.max_speed, max_steer=self.max_steer,
+                max_steer_left=self.max_steer_left, max_steer_right=self.max_steer_right)
 
             if self.first_lap_completed:
                 self.mode = 'STOP'
@@ -721,6 +767,8 @@ def run_ros():
                 'autonomous_actuation_enabled': self.allow_auto,
                 'max_speed_mps': self.max_speed,
                 'max_steer_rad': self.max_steer,
+                'max_steer_left_rad': self.max_steer_left,
+                'max_steer_right_rad': self.max_steer_right,
                 'manual_min_front_valid_fraction': self.manual_fraction,
                 'manual_low_visibility_enabled': self.manual_low_visibility,
                 'deadman_button_5_held': joy_held,
