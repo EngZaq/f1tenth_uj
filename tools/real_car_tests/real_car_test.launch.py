@@ -19,6 +19,9 @@ Contents (each actuator topic has exactly one publisher and one subscriber):
     /ekf/odom) own it. SLAM (map -> odom) follows whichever odom TF exists. Exactly one owner in each mode.
   enable_autonomous_actuation (2 Dec): false (default) | true = the mux accepts AUTO (safety_mode autonomy only;
     reactive_driver.py on /exploration/drive + auto_supervisor.py holding /control/auto_hold from PS4 R1)
+  auto_low_visibility_test (3 Dec): false (default) | true = the mux's AUTO swept-path check does not stop on
+    no-return rays (SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE / SWEEP_INSUFFICIENT_MEASURED_COVERAGE); a measured obstacle in the
+    swept path and every other gate still stop. Needs safety_mode:=autonomy and max_speed_mps <= 0.3 (given).
 No explorer, lap watcher, joystick or trial adapter. Exactly one converter: an unknown
 `converter` value starts none, and the mux then refuses (ownership check fails closed).
 
@@ -144,6 +147,26 @@ def autonomy_flag(flag, safety_mode):
     return f
 
 
+def auto_low_visibility_flag(flag, safety_mode, max_speed_txt):
+    """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
+    max_speed_mps <= 0.3 (the mux refuses the same; refused here first with a clear message; the autonomy default cap
+    0.35 is refused)."""
+    f = str(flag).strip().lower()
+    if f not in ('true', 'false'):
+        raise RuntimeError('auto_low_visibility_test must be true or false, got %r' % flag)
+    if f == 'false':
+        return f
+    if str(safety_mode).strip().lower() != 'autonomy':
+        raise RuntimeError('auto_low_visibility_test:=true needs safety_mode:=autonomy')
+    try:
+        v = float(max_speed_txt)
+    except ValueError:
+        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= 0.3, got %r' % max_speed_txt)
+    if not (math.isfinite(v) and 0.0 < v <= 0.3):
+        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= 0.3, got %r' % max_speed_txt)
+    return f
+
+
 def mux_steer_side_params(left, right):
     """2 Dec: optional per-side mux steering caps (launch max_steer_left_rad / max_steer_right_rad; empty = not set =
     max_steer_rad on that side). Each 0 < v <= 0.40 (mux ceiling); passed as floats (a ROS double parameter refuses an
@@ -227,6 +250,19 @@ def self_test():
             raise AssertionError('side caps %r / %r accepted' % (bad_l, bad_r))
         except RuntimeError:
             pass
+    assert auto_low_visibility_flag('false', 'teleop', '') == 'false'
+    assert auto_low_visibility_flag(' True ', 'autonomy', '0.3') == 'true'
+    assert auto_low_visibility_flag('true', 'autonomy', '0.15') == 'true'
+    for args_ in (('yes', 'autonomy', '0.3'), ('true', 'teleop', '0.3'), ('true', 'autonomy', '0.35'),
+                  ('true', 'autonomy', ''), ('true', 'autonomy', 'nan'), ('true', 'autonomy', '0.31')):
+        try:
+            auto_low_visibility_flag(*args_)
+            raise AssertionError('auto_low_visibility_test accepted: %r' % (args_,))
+        except RuntimeError:
+            pass
+    assert mux_safety_params('autonomy', p0, ps4, std, '', 'ackermann_to_vesc', 'speed0')[1] == '0.35'  # -> refused
+    print('PASS: auto_low_visibility_test default false; true only with safety_mode autonomy and max_speed_mps <= 0.3')
+    print('      (0.35 default / 0.31 / empty / teleop / bad value refused).')
     assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
     assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
     assert autonomy_flag('false', 'teleop') == 'false' and autonomy_flag('True', 'autonomy') == 'true'
@@ -353,6 +389,8 @@ def generate_launch_description():
         safety, speed_txt, safety_log = mux_safety_params(
             LaunchConfiguration('safety_mode').perform(context), p, vp.load_ps4(), vis, max_speed.perform(context),
             converter.perform(context), LaunchConfiguration('stop_method').perform(context))
+        lowvis = auto_low_visibility_flag(LaunchConfiguration('auto_low_visibility_test').perform(context),
+                                          LaunchConfiguration('safety_mode').perform(context), speed_txt)
         acts = [ExecuteProcess(
             cmd=['python3', '-u', os.path.join(bringup, 'python_nodes', 'physical_drive_mux.py'),
                  '--ros-args',
@@ -360,6 +398,7 @@ def generate_launch_description():
                  '-p', 'enable_autonomous_actuation:=%s' % autonomy_flag(
                      LaunchConfiguration('enable_autonomous_actuation').perform(context),
                      LaunchConfiguration('safety_mode').perform(context))] + vis + safety + [
+                 '-p', 'auto_low_visibility_test:=%s' % lowvis,
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
                      LaunchConfiguration('max_steer_left_rad').perform(context),
@@ -367,6 +406,11 @@ def generate_launch_description():
             output='screen')]
         if safety_log:
             acts.insert(0, LogInfo(msg=safety_log))
+        if lowvis == 'true':
+            acts.insert(0, LogInfo(msg='AUTO LOW-VISIBILITY TEST: mux AUTO swept-path check does not stop on no-return '
+                                       'rays (unknown corridor / coverage); a MEASURED obstacle in the swept path, '
+                                       'the R1 hold, freshness, caps and KILL still stop. max_speed_mps %s. Spotter, '
+                                       'hand on the disconnect.' % speed_txt))
         if 'manual_allow_reduced_visibility:=true' in vis:
             acts.insert(0, LogInfo(msg='LOW-VISIBILITY MODE: mux MANUAL front threshold %s (AUTO and the 0.80 m '
                                        'obstacle gate unchanged). Runner: T3 (t3_low_visibility) or teleop <= 0.3 m/s '
@@ -380,6 +424,11 @@ def generate_launch_description():
         DeclareLaunchArgument('enable_autonomous_actuation', default_value='false',
                               description='2 Dec: true = the mux accepts AUTO (safety_mode autonomy only; '
                                           'reactive_driver.py + auto_supervisor.py). Default false.'),
+        DeclareLaunchArgument('auto_low_visibility_test', default_value='false',
+                              description='3 Dec: true = mux AUTO swept-path check does not stop on no-return rays '
+                                          '(unknown corridor / coverage); measured obstacle and every other gate '
+                                          'unchanged. Needs safety_mode:=autonomy and max_speed_mps <= 0.3. '
+                                          'Default false.'),
         DeclareLaunchArgument('odom_source', default_value='rf2o',
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
