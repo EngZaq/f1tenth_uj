@@ -553,6 +553,14 @@ def deadman_profile(prof, test, deadman, ps4_cfg=None):
     return dict(prof, pad_deadman=True, ps4_cfg=ps4_cfg or vp.load_ps4())
 
 
+def pad_deadman_banner(test, prof):
+    """Start banner for --deadman ps4 (T3 / T4): only the profile's own keys (no teleop throttle / stick fields)."""
+    return ('PS4 DEADMAN (%s): options or n = arm (R1 released) | HOLD R1 = drive (profile %.2f m/s, steer %+.2f rad; '
+            'the sticks do nothing) | release R1 = brake + repeat end | controller stale / link lost = brake | circle / '
+            'cross / square = KILL (latched until options or n). Laptop keys: n = arm, m = placement, s = skip, q = '
+            'finish (idle); while armed EVERY key (SPACE too) = KILL.' % (test, float(prof['speed']), float(prof['steer'])))
+
+
 def safety_mode_gate(prof, status):
     """Mux safety_mode from /control/status (missing = 'autonomy': a mux built before 28 Nov). 'teleop' (perception
     gates relaxed) is for the PS4 runner only; the mux refuses the keyboard runner's plain MANUAL request too.
@@ -2473,6 +2481,150 @@ def self_test_2dec(p):
     print('      0.41 / 0.95, --steer inside, narrow clip refused); old-servo tables refused by the runner.')
 
 
+def self_test_drive_session_pad(p):
+    """2 Dec: the REAL drive_session + Machine for t3_circle and t4_straight with --deadman ps4 (20261202_151603 crashed
+    in the start banner: KeyError 'throttle_mode'). Stubbed: ROS node (mux status, converter / vesc_driver params,
+    sensor world; mux DISARMED, nothing published), keyboard (no TTY), ros2 bag (sleep), ps4_precheck. The pad is a
+    real Ps4Pad (live ps4_teleop.yaml) fed with the measured hid-generic rest values. Script: options = arm, R1 held
+    ~1 s, release -> DEADMAN_RELEASED, keyboard q."""
+    import argparse as _ap
+    import tempfile
+    import yaml
+    g = globals()
+    cfg = vp.load_ps4()
+    nb, rest = 14, [-0.0117, 0.0118, 0.0353, 1.0, 1.0, -0.0274, 0.0, 0.0]     # Jetson DS4 hands off (2 Dec)
+    table = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_provisional_2dec.yaml').read_text())[
+        't1b_stop_converter']['ros__parameters']
+
+    class FakeKeyboard:
+        def __init__(self, deadman, drive_keys=None):
+            assert drive_keys == {}, drive_keys        # with the pad, SPACE is no deadman (a KILL key)
+            self.t0, self.eof, self.log, self.sent = time.monotonic(), False, [], False
+
+        def get_key(self):
+            if not self.sent and time.monotonic() - self.t0 > 11.0:   # q once IDLE again (a key in STOPPING = KILL)
+                self.sent = True
+                return 'q'
+            return None
+
+        def held(self, now):
+            return False
+
+        def direction(self):
+            return None
+
+        def reset_deadman(self):
+            pass
+
+        def restore(self):
+            pass
+
+    class FakeNode:
+        def __init__(self, test, conv, vesc, steer_cap, speed_cap):
+            self.test, self.conv_params, self.vesc = test, conv, vesc
+            self.status = dict(mode='STOP', safety_mode='autonomy', max_speed_mps=speed_cap, max_steer_rad=steer_cap,
+                               real_actuation_enabled=False, drive_publisher_count=1, drive_subscriber_count=1,
+                               motor_publisher_count=1, motor_subscriber_count=1, last_mode_request=None,
+                               manual_min_front_valid_fraction=0.75)
+            self.status_log, self.emitted, self.requests = [], [], []
+            self.pad, self.t3_geom, self.t0 = Ps4Pad(cfg), None, None
+
+        def vesc_speed_max(self):
+            return self.vesc['speed_max']
+
+        def get_node_names(self):
+            return ['physical_drive_mux', 't1b_stop_converter', 'vesc_driver', 'real_car_test_runner']
+
+        def get_params(self, name, names):
+            src = self.conv_params if name == 't1b_stop_converter' else self.vesc
+            return {n: src.get(n) for n in names}
+
+        def graph_fault(self):
+            return None
+
+        def count_publishers(self, topic):
+            return 1
+
+        def emit(self, speed, steer, dead):
+            self.emitted.append((speed, steer, dead))
+
+        def request(self, req):
+            self.requests.append(req)
+            if req == 'MANUAL':
+                self.status.update(mode='MANUAL_READY', last_mode_request='MANUAL')
+            elif req == 'STOP':
+                self.status.update(mode='STOP')
+
+        def world(self, now, half_width, imu_publishers=None):
+            if self.t0 is None:
+                self.t0 = now
+            el = now - self.t0
+            pressed = [9] if 0.5 <= el < 0.7 else [5] if 2.0 <= el < 3.2 else []      # options, then R1 held
+            self.pad.update(now, [1 if i in pressed else 0 for i in range(nb)], list(rest), lag=0.003)
+            w = dict(status=dict(self.status), status_age=0.01, telemetry_age=0.01, vesc_fault=None, scan_age=0.05,
+                     front_m=2.5, sector_min_m=2.5, left_m=1.0, right_m=1.0, erpm=0.0, conv=None, conv_age=1e9,
+                     imu_problem=None)
+            if self.test == 't3_circle':
+                w.update(gz=0.003, gz_mean_1s=0.003, gz_std_1s=0.0005, rf2o_pose=(0.0, 0.0, 0.0), rf2o_age=0.05,
+                         t3_clear=dict(min_m=2.0, bearing_deg=45.0, n=1440),
+                         t3_vis=dict(min_fraction=1.0, heading_deg=10.0))
+            return w
+
+    saved = {k: g[k] for k in ('Keyboard', 'ps4_precheck', 'bag_command', 'vesc_driver_pid', 'say')}
+    sigs = {sg: signal.getsignal(sg) for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    said = []
+    g.update(Keyboard=FakeKeyboard, bag_command=lambda out_dir, topics: ['sleep', '30'], vesc_driver_pid=lambda: None,
+             ps4_precheck=lambda node, cfg_, synthetic=False: dict(link=dict(link='synthetic (self-test)')),
+             say=lambda text: said.append(str(text)))
+    gain_conv = dict(method='brake', brake_current_a=5.0, brake_hold_s=2.0, servo_offset=0.685, servo_gain_left=-0.5,
+                     servo_gain_right=-0.5, steer_table_left=None, steer_table_right=None, backlash_gap_servo=0.0,
+                     backlash_k=1.0, backlash_reversal_threshold_servo=0.005)
+    cases = (('t3_circle', dict(speed=0.3, full_lock='left'), dict(gain_conv, **table),
+              dict(speed_max=2780.0, servo_min=0.41, servo_max=0.95), 0.30),
+             ('t4_straight', dict(speed=0.5), gain_conv,
+              dict(speed_max=4630.0, servo_min=0.635, servo_max=0.735),
+              float(vp.get(p, 'caps.mux_default_max_steer_rad'))))
+    try:
+        for test, kw, conv_p, vesc_p, cap_ in cases:
+            del said[:]
+            with tempfile.TemporaryDirectory() as td:
+                args = _ap.Namespace(test=test, live=False, fast=False, t1_passed_confirmed=True, out_root=td,
+                                     ps4_synthetic=False, deadman='ps4')
+                prof = resolve_profile(test, kw['speed'], None, p, kw.get('full_lock'))
+                prof = deadman_profile(prof, test, 'ps4')
+                prof.update(vesc_timeout=dict(verified=True, reason='self-test'), clear_extra_m=0.0, fast=False,
+                            hands_off_s=HANDS_OFF_S)
+                node = FakeNode(test, conv_p, vesc_p, cap_, kw['speed'])   # launch max_speed_mps:=<step>
+                drive_session(args, p, prof, dict(vp.get(p, 'runner')), node)
+                runs = list(Path(td).iterdir())
+                assert len(runs) == 1, runs
+                run = runs[0]
+                ev = list(csv.DictReader(open(run / 'runner_events.csv')))
+                names = [e['event'] for e in ev]
+                info = json.loads((run / 'run_info.json').read_text())
+                text = '\n'.join(said)
+                assert 'PS4 DEADMAN (%s)' % test in text and 'PS4 TELEOP' not in text, text[-2000:]
+                assert info['deadman'] == 'ps4' and 'Deadman: PS4 R1 HELD' in (run / 'README.md').read_text()
+                assert ev[0]['event'] == 'START' and ev[0]['detail'].startswith('deadman=ps4'), ev[0]
+                for want in ('ARM_REQUEST', 'MANUAL_READY', 'DRIVE_START', 'ZERO_COMMAND', 'REPEAT_END'):
+                    assert want in names, (test, want, names)
+                assert [e['detail'] for e in ev if e['event'] == 'ARM_REQUEST'] == ['MANUAL'], ev
+                assert [e['detail'] for e in ev if e['event'] == 'ZERO_COMMAND'][0] == 'DEADMAN_RELEASED', ev
+                assert 'CONTROLLER_LOST' not in names and 'KILL' not in names, names
+                assert 'MANUAL_PS4' not in node.requests and 'MANUAL' in node.requests, node.requests
+                drove = [e for e in node.emitted if e[2] == 1]
+                assert drove and all(abs(st_ - float(prof['steer'])) < 1e-12 for _, st_, _ in drove), drove[:3]
+                assert node.emitted[-1] == (0.0, 0.0, 0)
+                assert (run / 'ps4_events.csv').exists()
+    finally:
+        g.update(saved)
+        for sg, h in sigs.items():
+            signal.signal(sg, h)
+    print('PASS: drive_session with --deadman ps4 (stubbed node / keyboard / bag; mux disarmed): t3_circle full lock')
+    print('      and t4_straight start with the PS4 DEADMAN banner (no teleop keys), deadman=ps4 in run_info / README /')
+    print('      START; options -> plain MANUAL, R1 held -> DRIVE_START with the profile steer, release -> DEADMAN_RELEASED.')
+
+
 def old_servo_params(p):
     """Self-test fixture (2 Dec): vehicle_params as on the OLD servo (centre 0.335, T2 approved 0.10-0.60). The
     self-test sections written before 2 Dec check the runner logic with those numbers and the old yaml tables."""
@@ -2494,6 +2646,7 @@ def self_test():
     finally:
         conv.SERVO_DRIVE_CLIP = live_clip
     self_test_2dec(p_live)
+    self_test_drive_session_pad(p_live)
 
 
 def self_test_old_servo(p):
@@ -4322,7 +4475,7 @@ def drive_session(args, p, prof, r, node):
             say('Ground: arm only with %.2f..%.2f m free ahead (LiDAR); runner brakes at %.2f m '
                 '(mux gate %.2f m = backstop). m = placement readout.' % (
                     need, top, machine.brake_range(prof['speed']), machine.gate))
-        if pad:
+        if prof.get('ps4'):
             say('PS4 TELEOP: options = arm (R1 released) | HOLD R1 = deadman | right stick UP = speed (%s, max %.2f '
                 'm/s) | centre / down = brake | left stick = steer (+/-%.2f rad, %.1f rad/s) | L1 held = brake %g A, '
                 'stays armed | after any stop: centre the right stick first | release R1 = brake + segment end '
@@ -4330,6 +4483,8 @@ def drive_session(args, p, prof, r, node):
                 'q = finish (idle); while armed EVERY key (SPACE too) = KILL.'
                 % (prof['throttle_mode'], prof['speed'], abs(prof['steer']), TELEOP_STEER_RATE,
                    float(prof['ps4_cfg']['brake_current_a'])))
+        elif prof.get('pad_deadman'):
+            say(pad_deadman_banner(args.test, prof))
         elif machine.teleop:
             say('TELEOP keys: n = arm; HOLD w or SPACE = straight, a = left, d = right (%.2f m/s, steer +/-%.2f rad); '
                 'change key by pressing the new one BEFORE releasing the old; release all = brake 5 A; q = finish '
