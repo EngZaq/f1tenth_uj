@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""AUTO supervisor (Moatasem, 2 Dec): the PS4 controller is the AUTO deadman for physical_drive_mux.
+Publishes ONLY /control/auto_hold (Bool, 50 Hz) and /control/request_mode (String). Never /drive, /manual/drive,
+/exploration/drive or /commands/*. The driving commands come from reactive_driver.py; the mux gates everything.
+
+PS4 (joy_node on /ps4/joy + the hidraw heartbeat, the same checks and layout as run_test.py teleop_ps4):
+  options (R1 released)  = request AUTO (mux -> AUTO_READY)
+  R1 HELD                = auto_hold true -> mux AUTO_ACTIVE -> the driver's /exploration/drive passes the gates
+  R1 released           = auto_hold false -> the mux latches STOP -> /drive zero -> t1b converter brakes 5 A.
+                           Segment end: options again to re-arm.
+  controller lost / stale (/ps4/joy, header stamp, hidraw heartbeat) = auto_hold false + STOP request (brake)
+  circle (cross, square) = KILL: STOP request + hold false, latched until options
+  triangle               = readout (mux reason, swept path, driver steer)
+Laptop keys: q = finish (idle only); while armed ANY key = KILL. Ctrl-C = hold false + STOP, then the bag stops.
+If this program dies, /control/auto_hold goes stale -> the mux latches STOP after 0.2 s (AUTO_HOLD_TTL).
+
+Refuses to start unless: mux safety_mode autonomy with enable_autonomous_actuation true; converter t1b, stop method
+brake; exactly one /exploration/drive publisher (reactive_driver) with a fresh /reactive_driver/status; the driver's
+speed = the mux max_speed_mps and its per-side steering limits = the mux per-side caps, each within the converter
+table end; vesc_driver speed_max covers the speed; VESC timeout verified (vesc_timeout_check); one /ps4/joy publisher
+with the teleop joy_node parameters + the controller check. enable_real_actuation false = a DISARMED rehearsal (the
+mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>_erpmmax<N>_<armed|disarmed>/.
+
+  python3 auto_supervisor.py [--out-root DIR] [--note TEXT]
+  python3 auto_supervisor.py --self-test
+"""
+import argparse
+import csv
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import params as vp  # noqa: E402
+import run_test as rt  # noqa: E402
+
+HOLD_HZ = 50.0
+REQUEST_TIMEOUT_S = 2.0
+KILL_STOP_S = 0.5
+DRIVER_STATUS_TTL_S = 1.0
+EXTRA_BAG_TOPICS = ['/exploration/drive', '/control/auto_hold', '/reactive_driver/status', '/ekf/odom']
+
+
+class AutoHold:
+    """Pure state machine (time injected). step() -> (hold, request or None). States IDLE, REQUESTED, ARMED,
+    KILLED, DONE. mux = latest /control/status dict (or None)."""
+
+    def __init__(self):
+        self.state, self.message = 'IDLE', 'options = arm AUTO (R1 released)'
+        self.events, self.t_req, self.t_kill, self.was_held, self.active_seen = [], None, None, False, False
+
+    def log(self, now, event, detail=''):
+        self.events.append(dict(wall=time.time(), mono=now, state=self.state, event=event, detail=detail))
+
+    def _to(self, now, state, event, detail, msg):
+        self.log(now, event, detail)
+        self.state, self.message = state, msg
+
+    def kill(self, now, why):
+        self._to(now, 'KILLED', 'KILL', why, '*** KILL *** (%s): STOP latched. options = re-arm' % why)
+        self.t_kill, self.was_held, self.active_seen = now, False, False
+
+    def step(self, now, problem, r1, key, mux):
+        mode = (mux or {}).get('mode')
+        req = None
+        if key == 'q' and self.state == 'IDLE':
+            self._to(now, 'DONE', 'QUIT', '', 'finished')
+            return False, 'STOP'
+        if key in ('PS4_KILL',) or (key not in (None, 'n', 'm', 'q') and self.state != 'IDLE') or \
+                (key == 'q' and self.state not in ('IDLE', 'DONE')):
+            if self.state != 'KILLED':
+                self.kill(now, key)
+        if self.state == 'KILLED':
+            if key == 'n' and not r1 and not problem:
+                self._to(now, 'IDLE', 'KILL_CLEARED', '', 'KILL cleared')
+            else:
+                return False, ('STOP' if now - self.t_kill < KILL_STOP_S else None)
+        if self.state == 'IDLE':
+            if key == 'n':
+                if problem:
+                    self.message = 'not armed: controller %s' % problem
+                elif r1:
+                    self.message = 'not armed: release R1 first, then options'
+                else:
+                    self._to(now, 'REQUESTED', 'AUTO_REQUEST', '', 'AUTO requested, waiting for AUTO_READY')
+                    self.t_req = now
+                    return False, 'AUTO'
+            return False, None
+        if self.state == 'REQUESTED':
+            res = str((mux or {}).get('mode_request_result') or '')
+            if mode == 'AUTO_READY':
+                self._to(now, 'ARMED', 'AUTO_READY', '', 'ARMED: hold R1 = drive (release = brake)')
+                self.was_held = self.active_seen = False
+            elif res.startswith('REJECT'):
+                self._to(now, 'IDLE', 'AUTO_REJECTED', res, 'mux refused AUTO: %s' % res)
+            elif now - self.t_req > REQUEST_TIMEOUT_S:
+                self._to(now, 'IDLE', 'AUTO_TIMEOUT', str(mode), 'no AUTO_READY in %.0f s (mux %s)'
+                         % (REQUEST_TIMEOUT_S, mode))
+            return False, None
+        # ARMED
+        if problem:
+            self._to(now, 'IDLE', 'CONTROLLER_LOST', problem, 'CONTROLLER LOST (%s): hold off, STOP. options = '
+                     're-arm' % problem)
+            return False, 'STOP'
+        if mode == 'AUTO_ACTIVE':
+            self.active_seen = True
+        if self.was_held and not r1:
+            self._to(now, 'IDLE', 'DEADMAN_RELEASED', '', 'R1 released: brake. options = re-arm')
+            return False, None
+        if mode not in ('AUTO_READY', 'AUTO_ACTIVE'):          # mux left AUTO (latched STOP, status lost, ...)
+            why = (mux or {}).get('last_stop_reason')
+            self._to(now, 'IDLE', 'MUX_STOP', str(why), 'MUX STOP: %s. Release R1, options = re-arm' % why)
+            return False, None
+        if r1:
+            self.was_held = True
+        return bool(r1), req
+
+
+def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain):
+    """Refusals before anything can arm (list of texts; empty = OK). st = mux status, drv = driver status."""
+    out = []
+    if st is None:
+        return ['no /control/status: start the AUTO stack (real_car_test.launch.py) first']
+    if st.get('safety_mode') != 'autonomy':
+        out.append('mux safety_mode %s: AUTO needs safety_mode:=autonomy (every gate)' % st.get('safety_mode'))
+    if not st.get('autonomous_actuation_enabled'):
+        out.append('mux enable_autonomous_actuation false: launch enable_autonomous_actuation:=true')
+    if n_exploration != 1:
+        out.append('%d publishers on /exploration/drive (need exactly 1: reactive_driver.py)' % n_exploration)
+    if drv is None:
+        out.append('no fresh /reactive_driver/status: start reactive_driver.py')
+    else:
+        v, cap = float(drv.get('speed_param', -1)), float(st.get('max_speed_mps', -1))
+        if abs(v - cap) > 1e-6:
+            out.append('driver speed_mps %.2f != mux max_speed_mps %.2f (launch max_speed_mps:=%.2f)' % (v, cap, v))
+        lim = drv.get('limits') or [None, None]
+        caps = (float(st.get('max_steer_left_rad', -1)), float(st.get('max_steer_right_rad', -1)))
+        if lim[0] is None or abs(lim[0] - caps[0]) > 1e-6 or abs(-lim[1] - caps[1]) > 1e-6:
+            out.append('driver steering limits %s != mux caps left %.3f / right %.3f (launch max_steer_left_rad:=%s '
+                       'max_steer_right_rad:=%s)' % (lim, caps[0], caps[1], lim[0], None if lim[1] is None
+                                                     else -lim[1]))
+        if speed_max is not None and v * gain > speed_max + 1e-6:
+            out.append('speed %.2f m/s needs %.0f ERPM, vesc_driver speed_max %.0f' % (v, v * gain, speed_max))
+    if not conv or conv.get('method') != 'brake':
+        out.append('t1b converter with stop_method brake needed (converter:=t1b stop_method:=brake '
+                   'brake_current_a:=5.0); got %s' % (conv or {}).get('method'))
+    if steer_issue:
+        out.append(steer_issue)
+    if not timeout_ok:
+        out.append('VESC firmware timeout not verified (vesc_timeout_check)')
+    return out
+
+
+def self_test():
+    m = AutoHold()
+    mux = dict(mode='STOP')
+    assert m.step(0.0, None, False, None, mux) == (False, None) and m.state == 'IDLE'
+    assert m.step(0.1, None, True, 'n', mux) == (False, None) and 'release R1' in m.message
+    assert m.step(0.2, 'PS4_STALE(x)', False, 'n', mux) == (False, None) and 'controller' in m.message
+    assert m.step(0.3, None, False, 'n', mux) == (False, 'AUTO') and m.state == 'REQUESTED'
+    assert m.step(0.35, None, False, None, dict(mode='STOP')) == (False, None)
+    assert m.step(0.4, None, False, None, dict(mode='AUTO_READY')) == (False, None) and m.state == 'ARMED'
+    assert m.step(0.5, None, False, None, dict(mode='AUTO_READY')) == (False, None)        # not held yet
+    assert m.step(0.6, None, True, None, dict(mode='AUTO_READY')) == (True, None)          # R1 -> hold
+    assert m.step(0.7, None, True, None, dict(mode='AUTO_ACTIVE')) == (True, None)
+    assert m.step(0.8, None, False, None, dict(mode='AUTO_ACTIVE')) == (False, None)       # release
+    assert m.state == 'IDLE' and m.events[-1]['event'] == 'DEADMAN_RELEASED'
+    # re-arm, drive, controller lost
+    m.step(1.0, None, False, 'n', dict(mode='STOP'))
+    m.step(1.1, None, False, None, dict(mode='AUTO_READY'))
+    assert m.step(1.2, None, True, None, dict(mode='AUTO_ACTIVE')) == (True, None)
+    assert m.step(1.3, 'PS4_LINK_LOST(no report for 0.21 s)', True, None, dict(mode='AUTO_ACTIVE')) == (False, 'STOP')
+    assert m.state == 'IDLE' and m.events[-1]['event'] == 'CONTROLLER_LOST'
+    # mux latches STOP by itself (e.g. swept path) while R1 is still held: hold off, re-arm needed
+    m.step(2.0, None, False, 'n', dict(mode='STOP'))
+    m.step(2.1, None, False, None, dict(mode='AUTO_READY'))
+    m.step(2.2, None, True, None, dict(mode='AUTO_ACTIVE'))
+    o = m.step(2.3, None, True, None, dict(mode='STOP', last_stop_reason='LATCH_STOP_FRONT_SCAN_NOT_CLEAR'))
+    assert o == (False, None) and m.events[-1]['event'] == 'MUX_STOP' and 'FRONT_SCAN' in m.events[-1]['detail']
+    assert m.step(2.4, None, True, None, dict(mode='STOP')) == (False, None)                # still held: no re-arm
+    m.step(2.5, None, False, 'n', dict(mode='STOP'))
+    m.step(2.6, None, False, None, dict(mode='AUTO_READY'))
+    assert m.step(2.7, None, False, None, None) == (False, None) and m.events[-1]['event'] == 'MUX_STOP'  # no status
+    # KILL by circle and by a laptop key while armed; latched until options
+    m.step(3.0, None, False, 'n', dict(mode='STOP'))
+    m.step(3.1, None, False, None, dict(mode='AUTO_READY'))
+    m.step(3.2, None, True, None, dict(mode='AUTO_ACTIVE'))
+    assert m.step(3.3, None, True, 'PS4_KILL', dict(mode='AUTO_ACTIVE')) == (False, 'STOP') and m.state == 'KILLED'
+    assert m.step(3.5, None, True, None, dict(mode='STOP')) == (False, 'STOP')             # STOP for 0.5 s
+    assert m.step(3.9, None, True, None, dict(mode='STOP')) == (False, None)
+    assert m.step(4.0, None, True, 'n', dict(mode='STOP')) == (False, None) and m.state == 'KILLED'  # R1 still down
+    assert m.step(4.1, None, False, 'n', dict(mode='STOP')) == (False, 'AUTO') and m.state == 'REQUESTED'  # = re-arm
+    assert [e['event'] for e in m.events[-2:]] == ['KILL_CLEARED', 'AUTO_REQUEST']
+    m.step(4.3, None, False, None, dict(mode='AUTO_READY'))
+    assert m.step(4.4, None, True, 'KEY_n', dict(mode='AUTO_ACTIVE')) == (False, 'STOP') and m.state == 'KILLED'
+    m.step(5.0, None, False, 'n', dict(mode='STOP'))
+    # rejected / timed out request
+    m2 = AutoHold()
+    m2.step(0.0, None, False, 'n', dict(mode='STOP'))
+    m2.step(0.1, None, False, None, dict(mode='STOP', mode_request_result='REJECT_AUTO_DISABLED_AT_LAUNCH'))
+    assert m2.state == 'IDLE' and 'REJECT_AUTO_DISABLED' in m2.message
+    m2.step(1.0, None, False, 'n', dict(mode='STOP'))
+    m2.step(3.5, None, False, None, dict(mode='STOP'))
+    assert m2.state == 'IDLE' and m2.events[-1]['event'] == 'AUTO_TIMEOUT'
+    assert m2.step(4.0, None, False, 'q', dict(mode='STOP')) == (False, 'STOP') and m2.state == 'DONE'
+    # pre-checks
+    st = dict(safety_mode='autonomy', autonomous_actuation_enabled=True, max_speed_mps=0.3,
+              max_steer_left_rad=0.349, max_steer_right_rad=0.315)
+    drv = dict(speed_param=0.3, limits=[0.349, -0.315])
+    ok = dict(method='brake')
+    assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0) == []
+    assert 'start the AUTO stack' in auto_problems(None, drv, 1, ok, None, True, None, 8414.0)[0]
+    bad = auto_problems(dict(st, safety_mode='teleop', autonomous_actuation_enabled=False, max_speed_mps=0.5,
+                             max_steer_left_rad=0.28), None, 2, dict(method='speed0'), 'cap issue', False, 2000.0,
+                        8414.0)
+    for k in ('safety_mode teleop', 'enable_autonomous_actuation', '2 publishers', 'reactive_driver/status',
+              'stop_method brake', 'cap issue', 'timeout not verified'):
+        assert any(k in b for b in bad), (k, bad)
+    b2 = auto_problems(dict(st, max_speed_mps=0.5, max_steer_left_rad=0.28), drv, 1, ok, None, True, 2000.0, 8414.0)
+    assert any('max_speed_mps:=0.30' in b for b in b2) and any('max_steer_left_rad:=0.349' in b for b in b2) and \
+        any('speed_max 2000' in b for b in b2), b2
+    print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
+    print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
+    print('      re-arm needed; circle / laptop key -> KILL (STOP 0.5 s, latched until options with R1 released);')
+    print('      rejected / timed-out AUTO request; q only when idle. Pre-checks: safety_mode, autonomy flag, one')
+    print('      /exploration/drive publisher, driver status, speed = mux cap, per-side limits = mux caps, ERPM,')
+    print('      t1b brake, steering table, VESC timeout. No ROS node started.')
+
+
+def main_run(args):
+    p = vp.load()
+    cfg = vp.load_ps4()
+    from std_msgs.msg import Bool, String
+
+    def factory():
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import Joy
+
+        class Sup(Node):
+            def __init__(self):
+                super().__init__('auto_supervisor')
+                self.lock = threading.Lock()
+                self.status = self.status_at = self.drv = self.drv_at = None
+                self.status_log = []
+                self.pad = rt.Ps4Pad(cfg)
+                self.hold_pub = self.create_publisher(Bool, '/control/auto_hold', 10)
+                self.req_pub = self.create_publisher(String, '/control/request_mode', 10)
+                self.create_subscription(String, '/control/status', self.on_status, 10)
+                self.create_subscription(String, '/reactive_driver/status', self.on_drv, 10)
+                self.create_subscription(Joy, cfg['topic'], self.on_ps4, qos_profile_sensor_data)
+
+            def on_status(self, msg):
+                try:
+                    d = json.loads(msg.data)
+                except ValueError:
+                    return
+                with self.lock:
+                    self.status, self.status_at = d, time.monotonic()
+                    self.status_log.append((time.time(), msg.data))
+
+            def on_drv(self, msg):
+                try:
+                    d = json.loads(msg.data)
+                except ValueError:
+                    return
+                with self.lock:
+                    self.drv, self.drv_at = d, time.monotonic()
+
+            def on_ps4(self, msg):
+                ns = int(msg.header.stamp.sec) * 1000000000 + int(msg.header.stamp.nanosec)
+                lag = (self.get_clock().now().nanoseconds - ns) / 1e9 if ns > 0 else None
+                self.pad.update(time.monotonic(), msg.buttons, msg.axes, lag, time.time())
+
+            def get_params(self, name, keys):
+                return rt.get_node_params(self, name, keys)
+
+        return Sup()
+
+    with rt.RosSession(factory) as node:
+        t_end = time.monotonic() + 3.0
+        while time.monotonic() < t_end and (node.status is None or node.drv is None):
+            time.sleep(0.05)
+        st = dict(node.status) if node.status else None
+        drv = dict(node.drv) if node.drv and time.monotonic() - node.drv_at < DRIVER_STATUS_TTL_S else None
+        n_exp = len(node.get_publishers_info_by_topic('/exploration/drive'))
+        conv = node.get_params('t1b_stop_converter', rt.T1B_PARAMS_REQUIRED + rt.T1B_PARAMS_OPTIONAL)
+        base_off = float(vp.get(p, 'steering.servo_offset'))
+        steer_issue = None
+        try:
+            steering = rt.converter_steering(conv, base_off) if conv else None
+            if st:
+                steer_issue = rt.steer_cap_problem(steering, rt.mux_steer_caps(st, vp.get(
+                    p, 'caps.mux_default_max_steer_rad')))
+        except SystemExit as exc:
+            steer_issue = str(exc)
+        root = Path(args.out_root).expanduser() if args.out_root else vp.evidence_root()
+        timeout_ok, timeout_why = rt.timeout_verified(root)
+        vparams = node.get_params('vesc_driver', ['speed_max'])
+        speed_max = vparams.get('speed_max')
+        gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
+        bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain)
+        if bad:
+            raise SystemExit('auto_supervisor REFUSED:\n  ' + '\n  '.join(bad))
+        hold_pubs = node.get_publishers_info_by_topic('/control/auto_hold')
+        if [i.node_name for i in hold_pubs] != ['auto_supervisor']:
+            raise SystemExit('/control/auto_hold publishers %s: only this supervisor may hold AUTO'
+                             % [i.node_name for i in hold_pubs])
+        jp = node.get_publishers_info_by_topic(cfg['topic'])
+        if len(jp) != 1:
+            raise SystemExit('%d publishers on %s (need exactly 1 joy_node): see SESSION_HANDOFF PS4' %
+                             (len(jp), cfg['topic']))
+        link = rt.ps4_link_setup(node.pad, cfg, False)
+        rt.say('PS4 link: %s (controller %s, bus %s)' % (link['link'], link['gamepad'], link['bus']))
+        check = rt.ps4_controller_check(node.pad, cfg, time.monotonic, time.sleep, rt.say)
+        real = bool(st.get('real_actuation_enabled'))
+        method = 'brake%gA' % float(conv['brake_current_a'])
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        out = root / ('%s_auto_reactive_v%.2f_%s_erpmmax%s_%s' % (stamp, float(drv['speed_param']), method,
+                                                                  int(speed_max) if speed_max else 'NA',
+                                                                  'armed' if real else 'disarmed'))
+        out.mkdir(parents=True, exist_ok=False)
+        commit = subprocess.run(['git', '-C', str(vp.REPO), 'rev-parse', '--short', 'HEAD'], capture_output=True,
+                                text=True).stdout.strip()
+        drv_params = node.get_params('reactive_driver', list(__import__('reactive_driver').DEFAULTS))
+        info = dict(test='auto_reactive', started=stamp, git_commit=commit, note=args.note, real=real,
+                    mux_status_at_start=st, driver_status_at_start=drv, driver_params=drv_params,
+                    converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, ps4=dict(check, link=link),
+                    bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS)
+        (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
+        (out / 'README.md').write_text('# auto_reactive (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
+                                       '%.3f rad, %s, git %s\n- Note: %s\n\n## Operator notes\n\n(fill in)\n' % (
+                                           stamp, 'ARMED' if real else 'DISARMED rehearsal', drv.get('mode'),
+                                           float(drv['speed_param']), float(st['max_steer_left_rad']),
+                                           float(st['max_steer_right_rad']), method, commit, args.note or '-'))
+        bag_log = open(out / 'bag.log', 'w')
+        bag = subprocess.Popen(rt.bag_command(out / 'bag', rt.BAG_TOPICS + EXTRA_BAG_TOPICS), stdin=subprocess.DEVNULL,
+                               stdout=bag_log, stderr=subprocess.STDOUT, start_new_session=True)
+        kb = rt.Keyboard(rt.Deadman(1.0, 1.0), {})
+        m = AutoHold()
+
+        def on_signal(signum, _frame):
+            raise SystemExit('signal %d' % signum)
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGHUP, on_signal)
+        period = 1.0 / HOLD_HZ
+        try:
+            t_bag = time.monotonic() + 2.0
+            while time.monotonic() < t_bag:
+                node.hold_pub.publish(Bool(data=False))
+                time.sleep(period)
+            if bag.poll() is not None:
+                raise SystemExit('ros2 bag record exited; see %s' % (out / 'bag.log'))
+            rt.say('\nAUTO %s -> %s\n%s\nPS4: options = arm (R1 released) | HOLD R1 = drive | release R1 = brake | '
+                   'circle = KILL | triangle = readout. Laptop: q = finish (idle); while armed ANY key = KILL.'
+                   % ('ARMED (real actuation)' if real else 'DISARMED rehearsal', out, m.message))
+            last = None
+            next_t = time.monotonic()
+            while m.state != 'DONE':
+                next_t += period
+                delay = next_t - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_t = time.monotonic()
+                now = time.monotonic()
+                with node.lock:
+                    mux = dict(node.status) if node.status and now - node.status_at < 0.5 else None
+                    dst = dict(node.drv) if node.drv else {}
+                kkey = kb.get_key()
+                key = ('KEY_%s' % kkey) if kkey and kkey != 'q' and m.state != 'IDLE' else kkey or node.pad.get_key()
+                if kb.eof and m.state != 'IDLE':
+                    key = 'KEYBOARD_LOST'
+                if key == 'm':
+                    rt.say('readout: mux %s / %s, swept %s, driver steer %s sel %s stop %s' % (
+                        (mux or {}).get('mode'), (mux or {}).get('reason'),
+                        ((mux or {}).get('swept_path') or {}).get('reason'), dst.get('steer'), dst.get('selection'),
+                        dst.get('stop')))
+                hold, req = m.step(now, node.pad.problem(now), node.pad.held(now), key, mux)
+                node.hold_pub.publish(Bool(data=bool(hold)))
+                if req:
+                    node.req_pub.publish(String(data=req))
+                if m.message != last:
+                    last = m.message
+                    rt.say('[%s] %s | mux %s %s | driver %s' % (m.state, m.message, (mux or {}).get('mode'),
+                                                                 (mux or {}).get('reason'), dst.get('stop') or
+                                                                 dst.get('selection')))
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            t_zero = time.monotonic() + 1.0
+            while time.monotonic() < t_zero:
+                try:
+                    node.hold_pub.publish(Bool(data=False))
+                    node.req_pub.publish(String(data='STOP'))
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(period)
+            try:
+                kb.restore()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(1.0)
+            rc = rt.stop_process_group(bag)
+            bag_log.close()
+            with open(out / 'supervisor_events.csv', 'w', newline='') as fp:
+                w = csv.DictWriter(fp, ['wall', 'mono', 'state', 'event', 'detail'])
+                w.writeheader()
+                w.writerows(m.events)
+            with open(out / 'status.jsonl', 'w') as fp:
+                for wall, data in node.status_log:
+                    fp.write('{"wall": %.6f, "status": %s}\n' % (wall, data))
+            (out / 'supervisor_summary.json').write_text(json.dumps(dict(
+                events=len(m.events), bag_returncode=rc, ps4_link=node.pad.link.stats() if node.pad.link else None),
+                indent=1, default=str))
+            rt.say('Results: %s\nNext: python3 %s --replay %s' % (out, Path(__file__).with_name('reactive_driver.py'),
+                                                                   out))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--out-root')
+    ap.add_argument('--note', default='')
+    ap.add_argument('--self-test', action='store_true')
+    a = ap.parse_args()
+    if a.self_test:
+        self_test()
+        return 0
+    main_run(a)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
