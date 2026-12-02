@@ -1,10 +1,24 @@
-# Real-car tests: session handoff (updated 2026-12-02, car session: new servo, h2, T3)
+# Real-car tests: session handoff (updated 2026-12-03: AUTO low-visibility test mode, offline)
 
 For Moatasem and for the next Claude Code session. Read this, then
 [REAL_CAR_BASELINE_2026-11-14.md](REAL_CAR_BASELINE_2026-11-14.md) (standard values) and
 [REAL_CAR_TEST_RESULTS.md](REAL_CAR_TEST_RESULTS.md) (every measured result). Code:
 `tools/real_car_tests/` (README there, sections "23 Nov", "23 Nov eve" and "28 Nov"). Numbers:
 `config/real_car/vehicle_params.yaml`; PS4 layout: `config/real_car/ps4_teleop.yaml`.
+
+**Status 3 Dec (laptop, no car; nothing actuated; no ROS graph):**
+- **Mux `auto_low_visibility_test`** (`physical_drive_mux.py`, Zaid's file, own commit for his review; Moatasem's option b):
+  default false = unchanged. True: in AUTO the swept-path verdicts SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE and
+  SWEEP_INSUFFICIENT_MEASURED_COVERAGE (no-return rays only) do not stop; WARN once per change, `/control/status`
+  `auto_low_visibility_test` / `auto_low_visibility_waived` / `auto_path_gate`. Still stop: MEASURED_OBSTACLE_IN_SWEPT_PATH,
+  NO_MEASURED_FORWARD_RANGES, bad / stale scan, compute deadline, auto_hold (R1) deadman, command / odom / map freshness,
+  caps, ownership, STOP / KILL. Start-up refused unless safety_mode autonomy and max_speed_mps <= 0.30 (the 0.35 default
+  cap too). Launch argument `auto_low_visibility_test:=true` (default false, same refusals). **Jetson: `colcon build
+  --packages-select f1tenth_bringup`** (the launch runs the installed mux). Offline: results row "Mux
+  `auto_low_visibility_test`, offline". Driver lane 1.6 / wall 1.3 not approved (report only); default stays lane 1.1.
+- AUTO launch = f) below plus `auto_low_visibility_test:=true`. Check the mux start line `auto_low_visibility_test=True`
+  and the `AUTO_LOW_VISIBILITY_TEST:` WARN; at the start spot `ros2 topic echo /control/status --field data` shows
+  `"auto_path_gate":"AUTO_LOW_VISIBILITY_WAIVED_..."` (or a PASS) before arming.
 
 **Status 2 Dec (car; details: results doc rows 2026-12-01 / 2026-12-02):**
 - **New steering servo + TPU links (31.3 mm):** centre **0.685 PROVISIONAL** (by eye 0.65 / 0.72 per approach), stops
