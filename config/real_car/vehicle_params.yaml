@@ -60,8 +60,8 @@ drivetrain:
 
 steering:
   # Linear converter used by config/real_car/ackermann_to_vesc_real.yaml and vesc_to_odom_real.yaml.
-  # NEW SERVO 2 Dec (Moatasem, stand; results doc row 2026-12-02): left stop 0.38, right stop 0.98, NEVER below 0.40
-  # (0.34 stalls against the left stop). Driving clip 0.41-0.95 (= 90 % of the free range per side) = t2 approved range.
+  # NEW SERVO 2 Dec (Moatasem, stand; results doc row 2026-12-02): left stop 0.38, right stop 0.98, NEVER below 0.38
+  # (0.34 stalls against the left stop). Driving clip 0.38-0.98 (= the stops, Moatasem 2 Dec; was 0.41-0.95) = t2 approved range.
   servo_gain: -0.50             # 14 Nov, OLD servo (baseline C-3); not re-measured for the new servo (T3 will)
   servo_offset: 0.685           # PROVISIONAL 2 Dec, NEW servo: straight by eye 0.65 approached from the right, 0.72
                                 # from the left -> midpoint 0.685. Old servo: 0.335 (21 Nov), 0.330, 0.320, 0.361
@@ -114,8 +114,8 @@ runner:                             # tools/real_car_tests/run_test.py
 # protection, joy_node parameters); read with params.load_ps4().
 
 t2:                                 # servo sweep rules (Moatasem, 14 Nov; two servos already burned)
-  approved_servo_min: 0.41          # NEW servo 2 Dec: 90 % of the free range (stops 0.38 / 0.98, centre 0.685);
-  approved_servo_max: 0.95          # = converter driving clip. Old servo: 0.10-0.60 (19 Nov). Launch floor 0.40
+  approved_servo_min: 0.38          # NEW servo 2 Dec: = the stand stops 0.38 / 0.98 (Moatasem; was 0.41-0.95, 90 %);
+  approved_servo_max: 0.98          # = converter driving clip. Old servo: 0.10-0.60 (19 Nov). Launch floor 0.38
   inside_step: 0.02                 # steps inside the approved range
   outside_step: 0.01                # beyond it: one step per confirmation, clip relaunch each time
   extend_step: 0.02                 # t2_servo_sweep.py --extend-right (19 Nov): right side past its last free point
@@ -144,7 +144,8 @@ t3:                                 # T3 constant-steering circles on the ground
   steer_max_left_rad: 0.27          # per-side radian limits (21 Nov, asymmetry note in steering): the first angle that
   steer_max_right_rad: 0.325        #   reaches the servo clip 0.10 / 0.68. --full-lock commands exactly these (the
                                     #   converter clamp then sends the clip); a --steer run must stay below the clamp
-  mux_cap_max_rad: 0.33             # launch max_steer_rad:=0.33 covers both limits (mux ceiling 0.40); arm refused above
+  mux_cap_max_rad: 0.39             # 2 Dec (Moatasem, was 0.33): T3 full lock left of the t3_2dec table needs 0.384
+                                    # (mux ceiling 0.40); arm refused above
   fallback_extra_m: 1.0             # VESC timeout NOT verified (no passed vesc_timeout_check): clear disk radius + this,
                                     #   and 0.5 m/s only after a counted 0.3 m/s run of the same command (+ spotter)
   low_visibility_manual_min_front_valid: 0.35  # launch t3_low_visibility:=true (Moatasem 22 Nov, T3 ONLY): mux

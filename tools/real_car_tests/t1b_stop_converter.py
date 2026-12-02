@@ -18,7 +18,7 @@ config/real_car/t1b_converter_t4_offset0358.yaml); validated against the baselin
 Parameters servo_gain_left / servo_gain_right (default = vehicle_params steering.servo_gain) are TEST-ONLY
 per-side steering gains (T3 21 Nov: config/real_car/t1b_converter_t3_t2gain.yaml, T2 per-side fit):
 servo = offset + (left gain if steer > 0 else right gain) x steer. Validated in SERVO_GAIN_RANGE. The servo
-output is clamped to the driving clip SERVO_DRIVE_CLIP (2 Dec, new servo: 0.41-0.95; the per-test VESC yaml clips
+output is clamped to the driving clip SERVO_DRIVE_CLIP (2 Dec, new servo: 0.38-0.98 = the stand stops; the per-test VESC yaml clips
 again).
 Optional parameters steer_table_left / steer_table_right (T3 ground, 22 Nov: config/real_car/t1b_converter_t3_table.yaml)
 are TEST-ONLY per-side piecewise-linear steering tables, flat [delta_rad, servo, delta_rad, servo, ...] starting
@@ -47,9 +47,9 @@ METHODS = ('speed0', 'brake', 'current0')
 BRAKE_MAX_A = 10.0      # never above the T1b yaml brake_max
 HOLD_MAX_S = 5.0
 SERVO_OFFSET_MAX_DELTA = 0.05     # test override at most this far from the baseline offset
-SERVO_DRIVE_CLIP = (0.41, 0.95)   # NEW servo 2 Dec: stops 0.38 / 0.98, 90 % of the free range; = vehicle_params t2
+SERVO_DRIVE_CLIP = (0.38, 0.98)   # NEW servo 2 Dec: = the stand stops 0.38 / 0.98 (Moatasem, was 0.41-0.95); = vehicle_params t2
 OLD_SERVO_CLIP = (0.10, 0.68)     # old servo (T2 19 Nov): self-test of the table logic on the old yaml tables only
-SERVO_HARD_MIN = 0.40             # never below (Moatasem 2 Dec: 0.34 stalls against the left stop)
+SERVO_HARD_MIN = 0.38             # never below (Moatasem 2 Dec: left stop 0.38; 0.34 stalls; was 0.40)
 BACKLASH_GAP_MAX = 0.10           # servo units (stand 2 Dec: 0.07)
 BACKLASH_K_MAX = 1.0
 BACKLASH_THRESHOLD_RANGE = (0.001, 0.05)
@@ -323,20 +323,20 @@ def self_test():
         raise AssertionError('1 Dec table accepted without its 0.34 offset')
     except ValueError:
         pass
-    # NEW servo 2 Dec (live values): clip = vehicle_params t2 approved range, never below 0.40, centre inside
+    # NEW servo 2 Dec (live values): clip = vehicle_params t2 approved range = the stops 0.38-0.98, centre inside
     t2 = p['t2']
     assert SERVO_DRIVE_CLIP == (float(t2['approved_servo_min']), float(t2['approved_servo_max'])), (SERVO_DRIVE_CLIP, t2)
-    assert SERVO_DRIVE_CLIP[0] >= SERVO_HARD_MIN
+    assert SERVO_DRIVE_CLIP == (0.38, 0.98) and SERVO_DRIVE_CLIP[0] >= SERVO_HARD_MIN == 0.38
     live = float(vp.get(p, 'steering.servo_offset'))
     assert live == 0.685 and SERVO_DRIVE_CLIP[0] < live < SERVO_DRIVE_CLIP[1], live
     validate_servo_offset(live, live)
-    for bad in (0.335, 0.40, 0.96):
+    for bad in (0.335, 0.37, 0.99):
         try:
             validate_servo_offset(bad, bad)                 # outside the new driving clip
         except ValueError:
             continue
         raise AssertionError('servo_offset %r accepted on the new servo' % bad)
-    assert servo_command(live, -1.0, -1.0, 0.40) == SERVO_DRIVE_CLIP[0]      # gain mode clamped at 0.41, never 0.40
+    assert servo_command(live, -1.0, -1.0, 0.40) == SERVO_DRIVE_CLIP[0]      # gain mode clamped at 0.38, never below
     assert servo_command(live, -1.0, -1.0, -0.40) == SERVO_DRIVE_CLIP[1]
     for name, off in (('t1b_converter_t3_table.yaml', 0.335), ('t1b_converter_teleop_provisional.yaml', 0.36),
                       ('t1b_converter_teleop_t2_1dec.yaml', 0.34)):   # old-servo tables: refused on the new servo
@@ -368,15 +368,17 @@ def self_test():
     assert to == live
     validate_servo_offset(to, live)
     tt = (parse_steer_table(pt['steer_table_left'], 'left', to), parse_steer_table(pt['steer_table_right'], 'right', to))
-    assert tt[0][-1] == (0.31, 0.439) and tt[1][-1] == (-0.25, 0.924), tt
-    assert (0.220, 0.502) in tt[0] and (0.288, 0.456) in tt[0], tt                  # measured points kept exactly
-    assert (-0.190, 0.862) in tt[1] and (-0.232, 0.906) in tt[1], tt
+    assert tt[0][-1] == (0.384, 0.38) and tt[1][-1] == (-0.308, 0.98), tt          # ESTIMATED ends at the clip
+    assert tt[0][1:-1] == [(0.220, 0.502), (0.288, 0.456), (0.347, 0.410)], tt      # measured points kept exactly
+    assert tt[1][1:-1] == [(-0.190, 0.862), (-0.232, 0.906), (-0.276, 0.950)], tt
     assert servo_command(to, -0.5, -0.5, 0.0, tt) == 0.685
     assert abs(servo_command(to, -0.5, -0.5, 0.288, tt) - 0.456) < 1e-12
     assert abs(servo_command(to, -0.5, -0.5, -0.232, tt) - 0.906) < 1e-12
-    assert abs(servo_command(to, -0.5, -0.5, 0.40, tt) - 0.439) < 1e-12            # clamped at the table end
-    assert abs(servo_command(to, -0.5, -0.5, -0.40, tt) - 0.924) < 1e-12
-    assert abs(servo_command(to, -0.5, -0.5, 0.25, tt) - (0.502 - 0.046 * 0.03 / 0.068)) < 1e-9   # teleop +0.25
+    assert abs(servo_command(to, -0.5, -0.5, 0.347, tt) - 0.410) < 1e-12          # measured full lock 2 Dec
+    assert abs(servo_command(to, -0.5, -0.5, 0.40, tt) - 0.38) < 1e-12             # clamped at the table end
+    assert abs(servo_command(to, -0.5, -0.5, -0.40, tt) - 0.98) < 1e-12
+    assert abs(servo_command(to, -0.5, -0.5, 0.28, tt) - (0.502 - 0.046 * 0.06 / 0.068)) < 1e-9   # teleop +0.28
+    assert abs(servo_command(to, -0.5, -0.5, -0.28, tt) - (0.950 + 0.03 * 0.004 / 0.032)) < 1e-9  # teleop -0.28
     assert abs(servo_command(to, -0.5, -0.5, 0.11, tt) - (0.685 - 0.183 * 0.11 / 0.220)) < 1e-9   # centre..1st pt
     assert float(pt['backlash_gap_servo']) == 0.0
     # Backlash compensation (2 Dec)
@@ -399,9 +401,9 @@ def self_test():
     assert abs(bc.step(0.79) - 0.755) < 1e-12 and bc.dir == -1                     # back > threshold: reversal
     assert abs(bc.step(0.685) - 0.65) < 1e-12                                     # falling to the centre = 0.65 (stand)
     assert abs(bc.step(0.70) - 0.735) < 1e-12 and bc.dir == 1                      # rising again
-    assert abs(bc.step(0.95) - 0.95) < 1e-12                                      # clamped at the clip, never past
-    assert abs(bc.step(0.43) - 0.41) < 1e-12 and bc.dir == -1                      # falling, clamped at 0.41
-    assert min(bc.step(u) for u in (0.41, 0.42, 0.41)) >= SERVO_HARD_MIN           # never below 0.40
+    assert abs(bc.step(0.95) - 0.98) < 1e-12                                      # clamped at the clip, never past
+    assert abs(bc.step(0.40) - 0.38) < 1e-12 and bc.dir == -1                      # falling, clamped at 0.38
+    assert min(bc.step(u) for u in (0.39, 0.40, 0.39)) >= SERVO_HARD_MIN           # never below 0.38
     half = BacklashComp(0.07, 0.5, 0.005)
     half.step(0.685)
     assert abs(half.step(0.70) - 0.7175) < 1e-12                                  # k scales the offset
@@ -411,9 +413,9 @@ def self_test():
     print('      steering table (T3 yaml points, interpolation, clamp to +/-0.28, monotonic, 10 bad tables refused);')
     print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset);')
     print('      1 Dec T2 table (offset 0.34, left end 0.25 -> 0.10, right -0.28 -> 0.56, clamp, needs its offset).')
-    print('      2 Dec NEW servo: clip 0.41-0.95 = vehicle_params t2, >= 0.40, centre 0.685; old-servo tables refused;')
-    print('      provisional table +/-0.30 rad -> 0.41 / 0.95; T3 table (left +0.31 -> 0.439, right -0.25 -> 0.924,')
-    print('      measured points, clamp, teleop +0.25); backlash compensation (off by default, direction')
+    print('      2 Dec NEW servo: clip 0.38-0.98 = the stops = vehicle_params t2, floor 0.38, centre 0.685; old-servo')
+    print('      tables refused; provisional table +/-0.30 rad -> 0.41 / 0.95; T3 table (measured points, ESTIMATED ends')
+    print('      left +0.384 -> 0.38, right -0.308 -> 0.98, clamp, teleop +/-0.28); backlash compensation (off by default, direction')
     print('      with threshold, k x gap / 2, clamped to the clip, bad parameters refused).')
     print('      No ROS imported.')
 

@@ -4,28 +4,33 @@
 # RF2O circle fit (rms 5-11 mm); R = v / yaw rate agrees within 0.1 deg. Servo held constant, reached from the centre
 # (so the table already includes the backlash for a turn-in from straight).
 #   servo   run (2 Dec)           real angle         provisional table said
+#   0.380   ESTIMATED             +22.0 deg  +0.384  -           (not driven)
 #   0.410   152207 full lock L    +19.9 deg  +0.347  +17.2 deg
 #   0.456   152558 r1             +16.5 deg  +0.288  +14.3 deg   (r0: 16.6 deg, CONTROLLER_LOST mid-run, not counted)
 #   0.502   153028                +12.6 deg  +0.220  +11.5 deg
 #   0.862   154019                -10.9 deg  -0.190  -11.5 deg   (153146, controller switched off: -10.8 deg, not counted)
 #   0.906   152902                -13.3 deg  -0.232  -14.3 deg
 #   0.950   152349 full lock R    -15.8 deg  -0.276  -17.2 deg
+#   0.980   ESTIMATED             -17.7 deg  -0.308  -           (not driven)
 # Left steers MORE than the provisional table, right LESS (ground gain left ~-0.81, right ~-0.94 servo/rad).
-# Ends = ~90 % of the measured full lock per side: left 0.9 x 0.347 = 0.312 -> +0.31 rad (servo 0.439, interpolated
-# 0.288..0.347); right 0.9 x 0.276 = 0.249 -> -0.25 rad (servo 0.924, interpolated 0.232..0.276).
+# Ends = the clip 0.38 / 0.98 (= the stand stops, Moatasem 2 Dec; was ~90 % of full lock: +0.31 / -0.25).
+# The two END points are ESTIMATED, not measured: last measured point + 0.03 servo / the measured gain of that side:
+#   left  0.347 + 0.03 / 0.806 = 0.384 rad (servo 0.38);  right 0.276 + 0.03 / 0.940 = 0.308 rad (servo 0.98).
+#   To be replaced by the T3 full-lock runs at 0.38 / 0.98.
 # NOT measured: below ~11 deg (centre to the first point is linear, assumed), the centre 0.685 itself (stand by eye),
 # a turn-in from the other side (backlash ~0.07 servo). T4 straight checks the centre.
-# Max steering: the mux cap is symmetric -> the smaller end 0.25: launch max_steer_rad:=0.25 (run_test.py refuses more;
-# teleop_ps4 steers +/-0.25, a T3 --full-lock left (0.31) is refused with this cap).
-# vesc_teleop_erpm12620.yaml / vesc_t3_erpm<N>.yaml clip the servo at 0.41-0.95, so both ends pass unchanged.
+# Max steering: the mux cap is symmetric -> the smaller end 0.308; teleop_ps4 steers +/-0.28 (its profile maximum):
+# launch max_steer_rad:=0.28. T3: --steer within the side's end; --full-lock left / right = 0.384 / -0.308 with
+# max_steer_rad:=0.384 / 0.308 (T3 full lock only: the cap may equal that side's end; t3.mux_cap_max_rad 0.39).
+# vesc_teleop_erpm12620.yaml / vesc_t3_erpm<N>.yaml clip the servo at 0.38-0.98, so both ends pass unchanged.
 # Backlash compensation OFF (gap 0).
 # Flat [delta_rad, servo, delta_rad, servo, ...]; floats only (written with a decimal point).
-# Use: real_car_test.launch.py converter:=t1b ... max_steer_rad:=0.25 converter_params_file:=<this file>
+# Use: real_car_test.launch.py converter:=t1b ... max_steer_rad:=<above> converter_params_file:=<this file>
 t1b_stop_converter:
   ros__parameters:
     servo_offset: 0.685
-    steer_table_left: [0.0, 0.685, 0.220, 0.502, 0.288, 0.456, 0.31, 0.439]
-    steer_table_right: [0.0, 0.685, -0.190, 0.862, -0.232, 0.906, -0.25, 0.924]
+    steer_table_left: [0.0, 0.685, 0.220, 0.502, 0.288, 0.456, 0.347, 0.410, 0.384, 0.38]
+    steer_table_right: [0.0, 0.685, -0.190, 0.862, -0.232, 0.906, -0.276, 0.950, -0.308, 0.98]
     backlash_gap_servo: 0.0
     backlash_k: 1.0
     backlash_reversal_threshold_servo: 0.005

@@ -2,7 +2,7 @@
 # Motor phase wires PHYSICALLY DISCONNECTED; in addition every motor command clips to 0
 # (speed, current, brake, duty, position: min = max = 0). t2_servo_sweep.py reads these back.
 # Servo clip: just outside the last range Moatasem approved; launch args override these values.
-# Approved since 2 Dec (new servo): 0.41-0.95 (vehicle_params.yaml t2); launch floor 0.40 / ceiling 0.98 (the stops).
+# Approved since 2 Dec (new servo): 0.38-0.98 = the stops (vehicle_params.yaml t2; was 0.41-0.95); launch floor 0.38 / ceiling 0.98.
 # A wider clip only by relaunching with servo_min:= / servo_max:= (vesc_driver reads limits at start).
 vesc_driver:
   ros__parameters:
@@ -17,5 +17,5 @@ vesc_driver:
     duty_cycle_max: 0.0
     position_min: 0.0
     position_max: 0.0
-    servo_min: 0.41
-    servo_max: 0.95
+    servo_min: 0.38
+    servo_max: 0.98

@@ -8,16 +8,16 @@ For Moatasem and for the next Claude Code session. Read this, then
 
 **Status 2 Dec (car; details: results doc rows 2026-12-01 / 2026-12-02):**
 - **New steering servo + TPU links (31.3 mm):** centre **0.685 PROVISIONAL** (by eye 0.65 / 0.72 per approach), stops
-  0.38 / 0.98, driving clip **0.41-0.95**, **never below 0.40** (0.34 stalls). Backlash ~0.07 servo, accepted;
+  0.38 / 0.98, driving clip **0.38-0.98 = the stops** (Moatasem 2 Dec; was 0.41-0.95), **never below 0.38** (0.34 stalls). Backlash ~0.07 servo, accepted;
   compensation in the t1b converter, OFF (`backlash_gap_servo` 0). `servo_gain` -0.50 / `max_left/right_rad` in
   `vehicle_params.yaml` are OLD-servo values. Team files `src/f1tenth_bringup/config/vesc.yaml` (0.1-0.67) and
   `ackermann_to_vesc.yaml` (0.361) NOT updated: **plain `teleop.launch.py` drives the new servo into its left stop.**
 - **Steering table = `config/real_car/t1b_converter_teleop_t3_2dec.yaml`** (from T3 ground circles, 0.3 m/s): left
   0.502 / 0.456 / full lock 0.410 -> +12.6 / +16.5 / +19.9 deg; right 0.862 / 0.906 / full lock 0.950 -> -10.9 /
-  -13.3 / -15.8 deg. Ends ~90 % of full lock: **left +0.31 rad (0.439), right -0.25 rad (0.924)**. Mux cap = smaller
-  end: **`max_steer_rad:=0.25`** (teleop steers +/-0.25; T3 `--full-lock left` refused at that cap). Not measured:
-  below ~11 deg, the centre itself (T4 straight next), a turn-in from the other side (backlash). Replaces
-  `t1b_converter_teleop_provisional_2dec.yaml` (linear +/-0.30 first guess: left under-steered 2-3 deg, right over).
+  -13.3 / -15.8 deg. Ends at the clip, **ESTIMATED**: **left 0.38 -> +0.384 rad, right 0.98 -> -0.308 rad**.
+  Teleop steers +/-0.28: **`max_steer_rad:=0.28`**. T3 `--full-lock`: cap = that side's end (left 0.384, right 0.308;
+  `t3.mux_cap_max_rad` 0.39); other T3 runs: cap <= 0.308. Not measured: below ~11 deg, the centre itself (T4
+  straight next), a turn-in from the other side (backlash). Replaces `t1b_converter_teleop_provisional_2dec.yaml`.
 - **`--deadman ps4` for `t3_circle` / `t4_straight`** (SPACE stays the default): R1 held = drive, release = brake;
   same joy_node + hidraw heartbeat + stale-input brake as teleop_ps4; arm with `n` or options; keyboard KILL keys
   and circle KILL active. Used for all T3 runs of 2 Dec (SPACE run 150643 stopped on a keyboard stream gap).
@@ -32,13 +32,14 @@ For Moatasem and for the next Claude Code session. Read this, then
   ~1 m/s^2; it re-locks at +0.2 s on the remaining speed. Duty 0, braking current, no speed increase. The runner's
   live "STEP FAILS" is a false alarm on the floor; VESC speed says "stopped" ~0.3 s / 5-8 cm early. Brake unchanged.
 - **teleop_ps4 steering ramp:** `ps4_teleop.yaml steer_rate_rad_s` **4.0** (was the fixed 0.7; keyboard keeps 0.7).
-- **Next:** (1) T4 straight with the new centre 0.685 (`--deadman ps4`) -> heading drift = centre check;
-  (2) PS4 teleop on the floor with the T3 table, cap 0.25; (3) floor brake check at 1.0 m/s (LiDAR stop distance)
+- **Next:** (0) T3 full lock left 0.38 / right 0.98 (replace the ESTIMATED ends; then per-side limits);
+  (1) T4 straight with the new centre 0.685 (`--deadman ps4`) -> heading drift = centre check;
+  (2) PS4 teleop on the floor with the T3 table, cap 0.28; (3) floor brake check at 1.0 m/s (LiDAR stop distance)
   before anything faster; (4) T3 at 0.5 m/s if wanted (speed dependence of the table); (5) ground backlash value.
   Commands:
    ```bash
    # A: launch (teleop; T3 / T4 use their own vesc yaml, safety_mode default autonomy)
-   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.25 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml
+   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml
    # C: joy_node
    ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false
    # B
@@ -143,7 +144,7 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    ```bash
    # A
    ~/f1tenth_uj/tools/real_car_tests/preflight.sh clean
-   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.25 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml
+   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=0.3 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm12620.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml
    # C: joy_node (step a)
    # B (tmux new -s run)
    ~/f1tenth_uj/tools/real_car_tests/preflight.sh stack t1b
@@ -181,7 +182,7 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    stopped. Measure mark -> bumper with a tape. 3 repeats. `teleop_onset.py <run>`: VESC / LiDAR stop distance vs the
    estimate (0.56 m braking at 0.9 m/s^2, no deadman latency with L1). Pass: <= 1.25 x estimate + 0.05 m (0.74 m at
    1.0 m/s); else put the measured decel (v^2 / 2d) into `ps4_teleop.yaml floor_decel_mps2` and stay <= 1.0.
-**d) PS4 mapping drive** (after b passed; fixed throttle, 0.3 m/s, 2 Dec T3 table, cap 0.25; spotter; hall loop with a
+**d) PS4 mapping drive** (after b passed; fixed throttle, 0.3 m/s, 2 Dec T3 table, cap 0.28; spotter; hall loop with a
    tape start mark). The launch already runs rf2o (`/odom_rf2o`), slam_toolbox (loop closing OFF:
    `enable_slam_loop_closing` false), the IMU and its TF; the runner's bag records `/scan`, `/imu/data_raw`,
    `/sensors/core`, `/odom_rf2o`, `/tf`, `/tf_static` (+ status topics, never `/drive` or `/commands/*`).
