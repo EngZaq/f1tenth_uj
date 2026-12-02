@@ -6,11 +6,11 @@ No mux, no converter, no sensors: t2_servo_sweep.py is the only /commands/servo/
 The servo moves only when t2_servo_sweep.py runs.
 
 servo_min / servo_max = the hard clip, just outside the last range Moatasem approved
-(vehicle_params.yaml t2.clip_margin). NEW servo 2 Dec: servo_min:=0.38 servo_max:=0.98 (the approved range,
-= the defaults = the left / right stops; was 0.41-0.95); hard floor 0.38 / ceiling 0.98. Old servo: 0.10-0.60, extension
+(vehicle_params.yaml t2.clip_margin). NEW servo 2 Dec: servo_min:=0.40 servo_max:=0.98 (the approved range,
+= the defaults; Moatasem 2 Dec; stops 0.38 / 0.98); hard floor 0.40 / ceiling 0.98. Old servo: 0.10-0.60, extension
 to 1.0. vesc_driver reads them at start, so a wider range means a relaunch with new values: that relaunch is the approval.
 
-  ros2 launch ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py servo_min:=0.38 servo_max:=0.98
+  ros2 launch ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py servo_min:=0.40 servo_max:=0.98
   python3 ~/f1tenth_uj/tools/real_car_tests/t2_servo_only.launch.py --self-test   (clip check only)
 """
 import math
@@ -28,9 +28,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import params as vp  # noqa: E402
 
 # Hard limits for the clip. VESC firmware maps servo 0..1 to 1000..2000 us (conf_general.h
-# SERVO_OUT_PULSE_MIN_US / MAX_US). NEW servo 2 Dec (Moatasem): left stop 0.38, NEVER below 0.38 (0.34 stalls; floor was 0.40);
+# SERVO_OUT_PULSE_MIN_US / MAX_US). NEW servo 2 Dec (Moatasem): left stop 0.38, NEVER below 0.40 (0.34 stalls);
 # right stop 0.98. Old servo (until 1 Dec): 0.10 (stop ~0.08) .. 1.00.
-SANITY_MIN, SANITY_MAX = 0.38, 0.98
+SANITY_MIN, SANITY_MAX = 0.40, 0.98
 
 
 def check_clip(lo, hi, centre):
@@ -44,9 +44,9 @@ def check_clip(lo, hi, centre):
 def self_test():
     p = vp.load()
     centre = float(vp.get(p, 'steering.servo_offset'))
-    for lo, hi in ((0.41, 0.95), (0.38, 0.98), (0.60, 0.75)):
+    for lo, hi in ((0.41, 0.95), (0.40, 0.98), (0.60, 0.75)):
         check_clip(lo, hi, centre)
-    for lo, hi in ((0.37, 0.95), (0.41, 0.99), (0.10, 0.60), (0.215, 0.46), (centre, 0.95), (0.41, centre),
+    for lo, hi in ((0.39, 0.95), (0.41, 0.99), (0.10, 0.60), (0.215, 0.46), (centre, 0.95), (0.41, centre),
                    (float('nan'), 0.95), (0.41, float('inf'))):
         try:
             check_clip(lo, hi, centre)
@@ -56,7 +56,7 @@ def self_test():
     # The approved range in vehicle_params.yaml must itself be a valid clip (one launch runs it all)
     check_clip(float(vp.get(p, 't2.approved_servo_min')), float(vp.get(p, 't2.approved_servo_max')),
                float(vp.get(p, 'steering.servo_offset')))
-    print('PASS: clip limits 0.38..0.98 (new servo) accepted at its edges, 0.37 / 0.99 / old 0.10-0.60 / centre outside the')
+    print('PASS: clip limits 0.40..0.98 (new servo) accepted at its edges, 0.39 / 0.99 / old 0.10-0.60 / centre outside the')
     print('      clip / NaN rejected; vehicle_params t2 approved range is a valid clip.')
     print('      No ROS node started; nothing published.')
 
@@ -84,7 +84,7 @@ def driver(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('servo_min', default_value='0.38',
+        DeclareLaunchArgument('servo_min', default_value='0.40',
                               description='Hard servo clip, just below the last approved value.'),
         DeclareLaunchArgument('servo_max', default_value='0.98',
                               description='Hard servo clip, just above the last approved value.'),

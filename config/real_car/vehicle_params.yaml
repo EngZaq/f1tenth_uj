@@ -60,8 +60,8 @@ drivetrain:
 
 steering:
   # Linear converter used by config/real_car/ackermann_to_vesc_real.yaml and vesc_to_odom_real.yaml.
-  # NEW SERVO 2 Dec (Moatasem, stand; results doc row 2026-12-02): left stop 0.38, right stop 0.98, NEVER below 0.38
-  # (0.34 stalls against the left stop). Driving clip 0.38-0.98 (= the stops, Moatasem 2 Dec; was 0.41-0.95) = t2 approved range.
+  # NEW SERVO 2 Dec (Moatasem, stand; results doc row 2026-12-02): left stop 0.38, right stop 0.98, NEVER below 0.40
+  # (0.34 stalls against the left stop). Driving clip 0.40-0.98 (Moatasem 2 Dec) = t2 approved range.
   servo_gain: -0.50             # 14 Nov, OLD servo (baseline C-3); not re-measured for the new servo (T3 will)
   servo_offset: 0.685           # PROVISIONAL 2 Dec, NEW servo: straight by eye 0.65 approached from the right, 0.72
                                 # from the left -> midpoint 0.685. Old servo: 0.335 (21 Nov), 0.330, 0.320, 0.361
@@ -114,8 +114,8 @@ runner:                             # tools/real_car_tests/run_test.py
 # protection, joy_node parameters); read with params.load_ps4().
 
 t2:                                 # servo sweep rules (Moatasem, 14 Nov; two servos already burned)
-  approved_servo_min: 0.38          # NEW servo 2 Dec: = the stand stops 0.38 / 0.98 (Moatasem; was 0.41-0.95, 90 %);
-  approved_servo_max: 0.98          # = converter driving clip. Old servo: 0.10-0.60 (19 Nov). Launch floor 0.38
+  approved_servo_min: 0.40          # NEW servo 2 Dec (Moatasem): left 0.40 (stop 0.38), right 0.98 (stop);
+  approved_servo_max: 0.98          # = converter driving clip. Old servo: 0.10-0.60 (19 Nov). Launch floor 0.40
   inside_step: 0.02                 # steps inside the approved range
   outside_step: 0.01                # beyond it: one step per confirmation, clip relaunch each time
   extend_step: 0.02                 # t2_servo_sweep.py --extend-right (19 Nov): right side past its last free point

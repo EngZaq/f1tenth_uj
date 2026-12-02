@@ -1,8 +1,8 @@
 # vesc_driver for PS4 TELEOP (run_test.py --test teleop_ps4), every teleop speed up to the 1.5 m/s ceiling
 # (Moatasem, 28 Nov). speed_max 12620 = 1.5 m/s x 8414 ERPM per m/s (12621, rounded; the runner allows 5 ERPM of
 # rounding). The speed limit of a run is the MUX cap (launch max_speed_mps:=<v> = run_test.py --speed <v>), not
-# this file. Servo clip 0.38-0.98 = the 2 Dec driving clip = the stand stops (Moatasem 2 Dec, was 0.41-0.95; NEW SERVO: centre 0.685;
-# never below 0.38; as vesc_t3_erpm*.yaml); steering through the t1b table (2 Dec: t1b_converter_teleop_t3_2dec.yaml). Use ONLY with converter:=t1b
+# this file. Servo clip 0.40-0.98 = the 2 Dec driving clip (Moatasem; stops 0.38 / 0.98; NEW SERVO: centre 0.685;
+# never below 0.40; as vesc_t3_erpm*.yaml); steering through the t1b table (2 Dec: t1b_converter_teleop_t3_2dec.yaml). Use ONLY with converter:=t1b
 # stop_method:=brake brake_current_a:=5.0 (brake_max 10 below). VESC firmware timeout 250 ms / 5 A unchanged.
 # Other values as vesc_t3_erpm2780.yaml. NOT an emergency stop.
 vesc_driver:
@@ -18,5 +18,5 @@ vesc_driver:
     duty_cycle_max: 0.0
     position_min: 0.0
     position_max: 0.0
-    servo_min: 0.38
+    servo_min: 0.40
     servo_max: 0.98
