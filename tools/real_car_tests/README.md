@@ -16,6 +16,7 @@ Test tools for the physical car. Owner: Moatasem. Standard values:
 | `teleop_onset.py` | Offline: PS4 teleop brake onset per stop event and L1 stop distance from a `teleop_ps4` run (28 Nov). |
 | `teleop_stub_test.py` | LAPTOP ONLY: end-to-end PS4 teleop test with a stub VESC (real mux, converter, runner). |
 | `hall_loop_map.py` | Offline (laptop): slam_toolbox map from a hall-loop or teleop bag, loop closing off and on, both maps + lap-closure error at the start tape mark. |
+| `map_render.py` | Offline: saved map (.yaml/.pgm) as a PNG with the driven path (map -> base_link from the bag /tf) on top, lap closure per runner segment, SLAM correction jumps (`map_render.png` / `.json`). |
 | `ekf_r_nis.py` | Offline (23 Nov eve): measurement R from steady cruise (VESC / RF2O vx) and the NIS of the C1 shadow EKF replay. |
 
 ## Rules
