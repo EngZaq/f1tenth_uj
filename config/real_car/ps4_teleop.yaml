@@ -6,8 +6,11 @@
 #   ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false
 # The runner refuses to start with other joy_node values (joy_node section below).
 #
-# Indices: joy_node 3.x (SDL2, Linux evdev backend, hid-sony / hid-playstation kernel driver). EXPECTED values, NOT
-# yet read on the real controller: confirm once with `ros2 topic echo /ps4/joy` (SESSION_HANDOFF) and fix here.
+# Indices IN USE (2 Dec, Moatasem): MEASURED on the real DS4 over Bluetooth on the Jetson, which runs it on
+# hid-generic (no hid-sony / hid-playstation in its kernel): R1 5, L1 4, options 9, circle 2, cross 1, square 0,
+# triangle 3, left stick X axis 0, right stick Y axis 5. The two lists below are the hid-sony / HIDAPI orders, for
+# reference only (the runner self-test fixtures use the hid-sony one).
+# Original note (28 Nov): joy_node 3.x (SDL2, Linux evdev backend, hid-sony / hid-playstation kernel driver).
 # The runner's controller check refuses to arm when a pressed button / moved stick does not match this file and
 # prints the index and sign it saw. joy_node negates the raw SDL axes: stick LEFT = +, stick UP = + (expected;
 # "up may be negative" -> throttle_sign -1.0). Triggers rest at +1.0 and are not used.
@@ -26,13 +29,13 @@ ps4_teleop:
   deadman_button: 5                 # R1 HELD = deadman. Nothing moves without it; released = brake + segment end
                                     # (re-arm with options: the mux latches STOP on a deadman release)
   brake_button: 4                   # L1 HELD = brake (t1b brake brake_current_a), overrides the stick, stays ARMED
-  kill_buttons: [1, 0, 3]           # circle (cross, square too) = KILL: brake + latch, re-arm needed
+  kill_buttons: [2, 1, 0]           # circle (cross, square too) = KILL: brake + latch, re-arm needed
   arm_button: 9                     # options = arm (R1 released)
-  placement_button: 2               # triangle = placement readout (idle)
+  placement_button: 3               # triangle = placement readout (idle)
   # --- sticks ---------------------------------------------------------------------------------------------------
   steer_axis: 0                     # left stick X: steering +/- teleop steer max (0.28, or the table's smaller end: 0.25 with the 1 Dec table), + = left
   steer_sign: 1.0                   # multiplies the axis so that stick LEFT reads +
-  throttle_axis: 4                  # right stick Y: speed. R2 is not used
+  throttle_axis: 5                  # right stick Y: speed. R2 is not used
   throttle_sign: 1.0                # multiplies the axis so that stick UP reads +
   stick_deadzone: 0.10              # both sticks: |value| below this = centre (steer 0; throttle = stop -> brake)
   # --- speed ----------------------------------------------------------------------------------------------------

@@ -1741,6 +1741,20 @@ def self_test_23nov(p, world):
 
 PS4_REST = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]   # DS4 under joy_node (evdev): 8 axes, triggers rest at +1
 PS4_NB = 13                                             # 13 buttons
+# The self-test fixtures (PS4_REST, ps4_btn, the scripted controller) are written in the hid-sony / evdev order
+# (28 Nov). The tests use this fixed layout, so they check the code whatever driver the real controller uses; the
+# live ps4_teleop.yaml is checked separately against PS4_MEASURED_LAYOUT (2 Dec).
+PS4_TEST_LAYOUT = dict(deadman_button=5, brake_button=4, kill_buttons=[1, 0, 3], arm_button=9, placement_button=2,
+                       steer_axis=0, steer_sign=1.0, throttle_axis=4, throttle_sign=1.0)
+# Measured on the real DS4 over Bluetooth on the Jetson (hid-generic, joy_node /ps4/joy), Moatasem 2 Dec:
+# circle 2 / cross 1 / square 0 = KILL, triangle 3 = placement, right stick Y = axis 5.
+PS4_MEASURED_LAYOUT = dict(deadman_button=5, brake_button=4, kill_buttons=[2, 1, 0], arm_button=9, placement_button=3,
+                           steer_axis=0, steer_sign=1.0, throttle_axis=5, throttle_sign=1.0)
+
+
+def ps4_test_cfg():
+    """ps4_teleop.yaml (timing, speeds, joy_node) with the fixtures' button / axis layout."""
+    return dict(vp.load_ps4(), **PS4_TEST_LAYOUT)
 
 
 def ps4_btn(*idx):
@@ -1758,9 +1772,10 @@ def ps4_axes(**kv):
 def self_test_23nov_eve(p, world):
     """23 Nov eve (updated 28 Nov for the ps4_teleop.yaml layout): PS4 pad, controller check, teleop_ps4 Machine basics,
     low-visibility rule, keyboard KILL."""
-    cfg = vp.load_ps4()
-    assert (cfg['deadman_button'], cfg['brake_button'], cfg['arm_button'], cfg['steer_axis'], cfg['throttle_axis']) == (
-        5, 4, 9, 0, 4) and 1 in cfg['kill_buttons'] and cfg['throttle_mode'] == 'fixed', cfg
+    live = vp.load_ps4()
+    assert {k: live[k] for k in PS4_MEASURED_LAYOUT} == PS4_MEASURED_LAYOUT, live    # the real controller's layout
+    cfg = ps4_test_cfg()
+    assert cfg['throttle_mode'] == 'fixed', cfg
     assert float(cfg['stick_deadzone']) == 0.10 and float(cfg['joy_node']['deadzone']) == 0.0
     btn, rest = ps4_btn, PS4_REST
     pad = Ps4Pad(cfg)
@@ -1881,7 +1896,7 @@ def self_test_23nov_eve(p, world):
 def self_test_28nov(p, world):
     """28 Nov: mux safety_mode gate, teleop speed (default / floor / ceiling, stack check), VESC yaml match, stopping
     distance, throttle mapping, L1 brake, no jump start, stale joy / old stamp, link heartbeat, events."""
-    cfg = vp.load_ps4()
+    cfg = ps4_test_cfg()
     kb_prof, ps4_prof = PROFILES['teleop'], PROFILES['teleop_ps4']
     # keyboard runner + mux safety_mode teleop is refused (the mux refuses its plain MANUAL too)
     assert safety_mode_gate(kb_prof, dict(safety_mode='teleop'))[1].startswith('mux safety_mode teleop')
