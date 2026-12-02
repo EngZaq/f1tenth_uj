@@ -4,8 +4,9 @@ Publishes LiDAR, RF2O, SLAM, and optionally VESC telemetry + wheel odometry.
 The VESC driver command inputs are remapped away from the standard actuator
 topics. Never publish to /observe_only_unused/*; do not use teleop concurrently.
 
-RF2O is the sole odom -> base_link TF authority. VESC odometry publishes
-/odom_vesc_observe only, with TF explicitly disabled.
+RF2O is the sole odom -> base_link TF authority (default). rf2o_publish_tf:=false (2 Dec, Moatasem, for
+real_car_test.launch.py odom_source:=ekf) keeps /odom_rf2o but drops its TF, so that exactly one other node
+(the EKF) owns odom -> base_link. VESC odometry publishes /odom_vesc_observe only, with TF explicitly disabled.
 SLAM loop closing defaults OFF; can be explicitly enabled for isolated map-only rehearsal.
 """
 
@@ -36,6 +37,7 @@ def generate_launch_description():
     vesc_enabled = LaunchConfiguration('enable_vesc')
     vesc_port = LaunchConfiguration('vesc_port')
     enable_loop_closing = LaunchConfiguration('enable_slam_loop_closing')
+    rf2o_publish_tf = LaunchConfiguration('rf2o_publish_tf')
 
     sensors = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -51,7 +53,7 @@ def generate_launch_description():
         parameters=[{
             'laser_scan_topic': '/scan',
             'odom_topic': '/odom_rf2o',
-            'publish_tf': True,
+            'publish_tf': ParameterValue(rf2o_publish_tf, value_type=bool),
             'base_frame_id': 'base_link',
             'odom_frame_id': 'odom',
             'init_pose_from_topic': '',
@@ -122,6 +124,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'enable_slam_loop_closing', default_value='false',
             description='Enable SLAM loop closure for physically pushed map-only rehearsal; false by default.'),
+        DeclareLaunchArgument(
+            'rf2o_publish_tf', default_value='true',
+            description='RF2O publishes odom -> base_link (default true). false only when another node (EKF) owns '
+                        'that TF edge; /odom_rf2o is published either way.'),
         DeclareLaunchArgument(
             'vesc_port',
             default_value=VESC_BY_ID,
