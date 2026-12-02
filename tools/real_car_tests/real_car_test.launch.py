@@ -14,6 +14,11 @@ Contents (each actuator topic has exactly one publisher and one subscriber):
     OR (converter:=t1b, T1b only) t1b_stop_converter.py: same conversion, test stop method
   physical_drive_mux -> /drive, starts STOP; caps from max_speed_mps / max_steer_rad; safety_mode autonomy
     (default) or teleop (28 Nov, PS4 only: config/real_car/ps4_teleop.yaml, perception gates warn only)
+  odom_source (2 Dec): rf2o (default) = RF2O owns odom -> base_link as before; ekf = RF2O keeps /odom_rf2o without
+    TF, ekf_shadow_inputs.py (live C1 inputs) + robot_localization ekf_node ekf_real_shadow_c1 (publish_tf true,
+    /ekf/odom) own it. SLAM (map -> odom) follows whichever odom TF exists. Exactly one owner in each mode.
+  enable_autonomous_actuation (2 Dec): false (default) | true = the mux accepts AUTO (safety_mode autonomy only;
+    reactive_driver.py on /exploration/drive + auto_supervisor.py holding /control/auto_hold from PS4 R1)
 No explorer, lap watcher, joystick or trial adapter. Exactly one converter: an unknown
 `converter` value starts none, and the mux then refuses (ownership check fails closed).
 
@@ -116,6 +121,29 @@ def mux_safety_params(mode, p, ps4, vis, max_speed, converter, stop_method):
              '-p', 'teleop_ps4_deadman_button:=%d' % int(ps4['deadman_button'])], ms, log)
 
 
+ODOM_SOURCES = ('rf2o', 'ekf')
+EKF_NODE = 'ekf_real_shadow_c1'        # config/real_car/ekf_real_shadow.yaml block (C1, recommended 21 Nov)
+
+
+def odom_source_plan(source):
+    """2 Dec: who owns odom -> base_link. -> dict(rf2o_publish_tf 'true' | 'false', ekf bool)."""
+    s = str(source).strip().lower()
+    if s not in ODOM_SOURCES:
+        raise RuntimeError('odom_source must be rf2o or ekf, got %r' % source)
+    return dict(rf2o_publish_tf='true' if s == 'rf2o' else 'false', ekf=s == 'ekf')
+
+
+def autonomy_flag(flag, safety_mode):
+    """enable_autonomous_actuation for the mux: 'true' / 'false'; true only with safety_mode autonomy (the mux
+    refuses teleop + AUTO too; refused here first, with a clear message)."""
+    f = str(flag).strip().lower()
+    if f not in ('true', 'false'):
+        raise RuntimeError('enable_autonomous_actuation must be true or false, got %r' % flag)
+    if f == 'true' and str(safety_mode).strip().lower() != 'autonomy':
+        raise RuntimeError('enable_autonomous_actuation:=true needs safety_mode:=autonomy (every mux gate)')
+    return f
+
+
 def mux_steer_side_params(left, right):
     """2 Dec: optional per-side mux steering caps (launch max_steer_left_rad / max_steer_right_rad; empty = not set =
     max_steer_rad on that side). Each 0 < v <= 0.40 (mux ceiling); passed as floats (a ROS double parameter refuses an
@@ -199,6 +227,18 @@ def self_test():
             raise AssertionError('side caps %r / %r accepted' % (bad_l, bad_r))
         except RuntimeError:
             pass
+    assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
+    assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
+    assert autonomy_flag('false', 'teleop') == 'false' and autonomy_flag('True', 'autonomy') == 'true'
+    for bad in (lambda: odom_source_plan('vesc'), lambda: autonomy_flag('yes', 'autonomy'),
+                lambda: autonomy_flag('true', 'teleop')):
+        try:
+            bad()
+            raise AssertionError('accepted')
+        except RuntimeError:
+            pass
+    print('PASS: odom_source rf2o (RF2O TF) / ekf (RF2O without TF + C1 EKF with TF), other values refused;')
+    print('      enable_autonomous_actuation true only with safety_mode autonomy.')
     print('PASS: t1b converter command line, with and without the test params file; missing file refused.')
     print('      Per-side mux steering caps: empty = not passed, 0.349 / 0.315 -> floats, 0 / 0.41 / nan / x refused.')
     print('      Mux visibility: standard 0.75, t3_low_visibility:=true -> reduced 0.35 (vehicle_params), bad flag refused;')
@@ -223,11 +263,27 @@ def generate_launch_description():
     def converter_is(name):
         return IfCondition(PythonExpression(["'", converter, "' == '%s'" % name]))
 
-    observation = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(bringup, 'launch', 'observe_only.launch.py')),
-        launch_arguments={'enable_vesc': 'false', 'enable_slam_loop_closing': 'false'}.items(),
-    )
+    def observation_actions(context):
+        plan = odom_source_plan(LaunchConfiguration('odom_source').perform(context))
+        acts = [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(bringup, 'launch', 'observe_only.launch.py')),
+            launch_arguments={'enable_vesc': 'false', 'enable_slam_loop_closing': 'false',
+                              'rf2o_publish_tf': plan['rf2o_publish_tf']}.items(),
+        )]
+        if plan['ekf']:
+            here = os.path.dirname(os.path.realpath(__file__))
+            acts += [
+                LogInfo(msg='ODOM SOURCE EKF (C1): odom -> base_link from ekf_node %s (VESC + gyro + RF2O vx); '
+                            'RF2O publishes /odom_rf2o without TF. Keep the car STILL ~3 s after start (gyro '
+                            'calibration in ekf_shadow_inputs.py).' % EKF_NODE),
+                ExecuteProcess(cmd=['python3', '-u', os.path.join(here, 'ekf_shadow_inputs.py')], output='screen'),
+                Node(package='robot_localization', executable='ekf_node', name=EKF_NODE, output='screen',
+                     parameters=[os.path.join(cfg, 'ekf_real_shadow.yaml'), {'publish_tf': True}],
+                     remappings=[('odometry/filtered', '/ekf/odom')]),
+            ]
+        return acts
+    observation = OpaqueFunction(function=observation_actions)
 
     imu = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(imu_share, 'launch', 'imu.launch.py')))
@@ -301,7 +357,9 @@ def generate_launch_description():
             cmd=['python3', '-u', os.path.join(bringup, 'python_nodes', 'physical_drive_mux.py'),
                  '--ros-args',
                  '-p', 'enable_real_actuation:=%s' % enable_real.perform(context),
-                 '-p', 'enable_autonomous_actuation:=false'] + vis + safety + [
+                 '-p', 'enable_autonomous_actuation:=%s' % autonomy_flag(
+                     LaunchConfiguration('enable_autonomous_actuation').perform(context),
+                     LaunchConfiguration('safety_mode').perform(context))] + vis + safety + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
                      LaunchConfiguration('max_steer_left_rad').perform(context),
@@ -319,6 +377,12 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('enable_real_actuation', default_value='false',
                               description='true only for an approved powered test step.'),
+        DeclareLaunchArgument('enable_autonomous_actuation', default_value='false',
+                              description='2 Dec: true = the mux accepts AUTO (safety_mode autonomy only; '
+                                          'reactive_driver.py + auto_supervisor.py). Default false.'),
+        DeclareLaunchArgument('odom_source', default_value='rf2o',
+                              description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
+                                          'without TF). Exactly one owner in each mode.'),
         DeclareLaunchArgument('max_speed_mps', default_value='',
                               description='Mux speed cap for this test (ceiling 1.5). Empty = %s (autonomy) / '
                                           'ps4_teleop.yaml speed_default_mps (safety_mode teleop).'
