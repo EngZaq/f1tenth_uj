@@ -531,6 +531,28 @@ def teleop_brake_gate(root, speed, decel):
                                                                         '; '.join(seen) or 'no analysed L1 stop'))
 
 
+PAD_DEADMAN_TESTS = ('t3_circle', 't4_straight')
+PAD_DEADMAN_TEXT = ('PS4 R1 HELD = drive, release = brake; controller stale / link lost = brake. Arm: n or options '
+                    '(R1 released). KILL: circle / cross / square or ANY keyboard key (SPACE too); q ends.')
+
+
+def deadman_profile(prof, test, deadman, ps4_cfg=None):
+    """--deadman (2 Dec): 'space' (default, keyboard SPACE auto-repeat) or 'ps4' (T3 / T4 only): R1 HELD on the PS4
+    controller = deadman, release = brake, controller stale / link lost = brake (Ps4Pad.problem: the same joy_node,
+    hidraw heartbeat and stale-input rules as teleop_ps4). Only the deadman changes: speed and steering stay the
+    profile's, the mux stays in safety_mode autonomy (all gates; safety_mode_gate refuses teleop), arm = n or options,
+    KILL = any keyboard key (SPACE included) or circle / cross / square. -> profile (pad_deadman, ps4_cfg)."""
+    if deadman in (None, 'space'):
+        return prof
+    if deadman != 'ps4':
+        raise SystemExit('--deadman must be space or ps4')
+    if prof.get('ps4'):
+        raise SystemExit('teleop_ps4 always uses the PS4 R1 deadman: drop --deadman')
+    if test not in PAD_DEADMAN_TESTS:
+        raise SystemExit('--deadman ps4 is for %s only (got %s)' % (' / '.join(PAD_DEADMAN_TESTS), test))
+    return dict(prof, pad_deadman=True, ps4_cfg=ps4_cfg or vp.load_ps4())
+
+
 def safety_mode_gate(prof, status):
     """Mux safety_mode from /control/status (missing = 'autonomy': a mux built before 28 Nov). 'teleop' (perception
     gates relaxed) is for the PS4 runner only; the mux refuses the keyboard runner's plain MANUAL request too.
@@ -1051,6 +1073,9 @@ class Machine:
         self.fast = bool(prof.get('fast'))
         self.teleop = bool(prof.get('teleop'))
         self.ps4 = bool(prof.get('ps4'))           # teleop_ps4: the deadman is R1 on the controller, arm = options
+        # R1 deadman (teleop_ps4, or --deadman ps4 for T3 / T4): controller loss logged, R1 in the texts. Teleop-only
+        # parts (sticks, L1 brake, no jump start, MANUAL_PS4) stay on self.ps4.
+        self.pad_deadman = self.ps4 or bool(prof.get('pad_deadman'))
         # Mux safety_mode teleop arms only on the PS4 runner's request (physical_drive_mux TELEOP_MANUAL_REQUEST).
         self.manual_request = prof.get('manual_request', 'MANUAL')
         self.safety_mode = prof.get('safety_mode', 'autonomy')
@@ -1330,7 +1355,7 @@ class Machine:
             out = (0.0, 0.0, 0, 'STOP')
         self.log(now, 'KILL', 'key %r in %s' % (key, was))
         self.message = KILL_BANNER
-        if self.ps4:
+        if self.pad_deadman:
             self.message = KILL_BANNER.replace('release SPACE and press n', 'release R1 and press options (or n)')
         return out or (0.0, 0.0, 0, None)
 
@@ -1339,7 +1364,7 @@ class Machine:
         mode = st.get('mode')
         if w.get('erpm') is not None and self.state != 'STOPPING':
             self.last_erpm = w['erpm']
-        if self.ps4:
+        if self.pad_deadman:
             prob = w.get('ps4_problem')
             if prob and not self.ps4_lost:
                 self.ps4_lost = True
@@ -1374,7 +1399,7 @@ class Machine:
             elif key == 'n':
                 reason = self.fault(w)
                 if reason is None and held:
-                    reason = 'RELEASE_DEADMAN_FIRST(R1)' if self.ps4 else 'RELEASE_SPACE_FIRST'
+                    reason = 'RELEASE_DEADMAN_FIRST(R1)' if self.pad_deadman else 'RELEASE_SPACE_FIRST'
                 if reason is None and w.get('imu_problem'):
                     reason = w['imu_problem']   # arm only; a freeze while driving is logged, not a stop
                 if reason is None and self.ground:
@@ -1416,7 +1441,7 @@ class Machine:
                 return 0.0, 0.0, 0, 'STOP'
             if mode == 'MANUAL_READY' and st.get('last_mode_request') == self.manual_request:
                 self.state = 'READY'
-                self.log(now, 'MANUAL_READY', 'hold %s to drive' % ('R1' if self.ps4 else 'SPACE'))
+                self.log(now, 'MANUAL_READY', 'hold %s to drive' % ('R1' if self.pad_deadman else 'SPACE'))
                 if self.ps4:
                     self.log(now, 'ARMED', 'safety_mode %s: hold R1, centre the right stick, then push it up'
                              % self.safety_mode)
@@ -2816,6 +2841,59 @@ def self_test_old_servo(p):
     assert 'needs >= 0.40' in lv.events[-1]['detail'], lv.events[-1]['detail']
     lv.step(0.1, 'n', False, c3world((0, 0, 0), 0.003, lowvis=True, vis=0.38))
     assert lv.state == 'IDLE' and lv.events[-1]['detail'].startswith('CIRCLE_LOW_VISIBILITY(0.38 < 0.40'), lv.events[-1]
+    # 2 Dec: --deadman ps4 for T3 / T4 (R1 held = drive; same Ps4Pad stale / link rules as teleop_ps4)
+    cfg_t = ps4_test_cfg()
+    pp3 = deadman_profile(pr3, 't3_circle', 'ps4', cfg_t)
+    assert pp3['pad_deadman'] and not pp3.get('ps4') and not pp3.get('teleop') and pp3['steer'] == pr3['steer']
+    assert deadman_profile(pr3, 't3_circle', 'space') is pr3 and deadman_profile(pr3, 't3_circle', None) is pr3
+    assert deadman_profile(resolve_profile('t4_straight', 0.5, None, p), 't4_straight', 'ps4', cfg_t)['pad_deadman']
+    for args_, why_ in (((PROFILES['t1b_stop'], 't1b_stop', 'ps4', cfg_t), 'for t3_circle / t4_straight only'),
+                        ((PROFILES['teleop'], 'teleop', 'ps4', cfg_t), 'for t3_circle / t4_straight only'),
+                        ((PROFILES['teleop_ps4'], 'teleop_ps4', 'ps4', cfg_t), 'drop --deadman'),
+                        ((pr3, 't3_circle', 'pad', cfg_t), 'must be space or ps4')):
+        try:
+            deadman_profile(*args_)
+            raise AssertionError(why_)
+        except SystemExit as exc:
+            assert why_ in str(exc), (why_, exc)
+    assert 'PS4 controller only' in safety_mode_gate(pp3, dict(safety_mode='teleop'))[1]   # mux keeps all gates
+    assert safety_mode_gate(pp3, dict(safety_mode='autonomy')) == ('autonomy', None)
+    md = Machine(pp3, p, live=False, ground_ok=True)
+    md.step(0.0, 'n', True, c3world((0, 0, 0), 0.003))                       # R1 already held: refused
+    assert md.state == 'IDLE' and md.events[-1]['detail'] == 'RELEASE_DEADMAN_FIRST(R1)', md.events[-1]
+    assert md.step(0.1, 'n', False, c3world((0, 0, 0), 0.003))[3] == 'MANUAL'  # plain MANUAL (autonomy), not MANUAL_PS4
+    md.step(0.2, None, False, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    assert md.state == 'READY' and md.events[-1]['detail'] == 'hold R1 to drive', md.events[-1]
+    md.step(0.3, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    assert md.state == 'DRIVING'
+    sp_, st_, dd_, _ = md.step(0.32, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_ACTIVE'))
+    assert dd_ == 1 and st_ == pp3['steer'] and sp_ >= 0.0                   # profile steering, not a stick
+    out_ = md.step(0.34, None, False, c3world((0, 0, 0), 0.003, mode='MANUAL_ACTIVE'))
+    assert md.state == 'STOPPING' and out_[:3] == (0.0, 0.0, 0), out_
+    assert md.repeats[-1]['zero_reason'] == 'DEADMAN_RELEASED', md.repeats[-1]
+    ml = Machine(pp3, p, live=False, ground_ok=True)                         # controller lost while driving
+    ml.step(0.0, 'n', False, c3world((0, 0, 0), 0.003))
+    ml.step(0.1, None, False, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    ml.step(0.2, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    lost = 'PS4_LINK_LOST(no hidraw report for 0.10 s)'
+    out_ = ml.step(0.22, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_ACTIVE', ps4_problem=lost))
+    assert ml.state == 'STOPPING' and out_[:3] == (0.0, 0.0, 0) and ml.repeats[-1]['zero_reason'] == lost, ml.repeats
+    assert any(e['event'] == 'CONTROLLER_LOST' and e['detail'].startswith(lost) for e in ml.events), ml.events
+    mk = Machine(pp3, p, live=False, ground_ok=True)                         # circle on the pad = KILL, R1 banner
+    mk.step(0.0, 'n', False, c3world((0, 0, 0), 0.003))
+    mk.step(0.1, None, False, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    mk.step(0.2, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    out_ = mk.step(0.22, 'PS4_KILL', True, c3world((0, 0, 0), 0.003, mode='MANUAL_ACTIVE'))
+    assert mk.killed and out_[:3] == (0.0, 0.0, 0) and 'release R1 and press options (or n)' in mk.message, mk.message
+    mk2 = Machine(pp3, p, live=False, ground_ok=True)                        # SPACE is a KILL key, not the deadman
+    mk2.step(0.0, 'n', False, c3world((0, 0, 0), 0.003))
+    mk2.step(0.1, None, False, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    mk2.step(0.2, None, True, c3world((0, 0, 0), 0.003, mode='MANUAL_READY'))
+    mk2.step(0.22, 'space', True, c3world((0, 0, 0), 0.003, mode='MANUAL_ACTIVE'))
+    assert mk2.killed and mk2.events[-1]['event'] == 'KILL', mk2.events[-1]
+    print('PASS: --deadman ps4 (2 Dec): T3 / T4 only (t1b, keyboard teleop, teleop_ps4, bad value refused); mux stays')
+    print('      autonomy; R1 held at arm refused; plain MANUAL; profile steering; R1 release -> DEADMAN_RELEASED;')
+    print('      controller lost -> CONTROLLER_LOST + zero; circle and SPACE = KILL with the R1 banner.')
     lv.step(0.2, 'n', False, c3world((0, 0, 0), 0.003, lowvis=True, vis=0.44))
     assert lv.state == 'ARMING', lv.events[-1]
     sd_ = Machine(pr3, p, live=False, ground_ok=True)                   # standard mode: 0.44 refused, no banner
@@ -3552,6 +3630,7 @@ def run(args):
 
     p = vp.load(args.params)
     prof = resolve_profile(args.test, args.speed, args.steer, p, args.full_lock, args.throttle_mode)
+    prof = deadman_profile(prof, args.test, args.deadman)
     if prof.get('circle'):
         # VESC timeout fallback (21 Nov): until a passed vesc_timeout_check, the clear disk grows by
         # t3.fallback_extra_m and 0.5 m/s needs a counted 0.3 m/s run of the same command (drive_session).
@@ -3607,7 +3686,7 @@ def run(args):
             if prof.get('converter') == 't1b_stop_converter':
                 self.create_subscription(String, '/t1b_stop_converter/status', self.on_conv, 10)
             self.pad = None
-            if prof.get('ps4'):
+            if prof.get('ps4') or prof.get('pad_deadman'):
                 self.pad = Ps4Pad(prof['ps4_cfg'])
                 self.create_subscription(Joy, prof['ps4_cfg']['topic'], self.on_ps4, qos_profile_sensor_data)
             self.create_subscription(Imu, '/imu/data_raw', self.on_imu, qos_profile_sensor_data)
@@ -4123,6 +4202,8 @@ def drive_session(args, p, prof, r, node):
             raise SystemExit('teleop_ps4 keeps the steering cap at %.2f rad: launch max_steer_rad:=%.2f (mux has %.2f)'
                              % (abs(prof['steer']), abs(prof['steer']), steer_cap))
         ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
+    elif prof.get('pad_deadman'):                     # --deadman ps4 (T3 / T4): same joy_node + heartbeat checks
+        ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
     if prof.get('stop_method') and method != prof['stop_method']:
         raise SystemExit('%s needs stop method %s, the converter runs %s (launch converter:=t1b '
                          'stop_method:=brake brake_current_a:=5.0)' % (args.test, prof['stop_method'], method))
@@ -4182,6 +4263,7 @@ def drive_session(args, p, prof, r, node):
         teleop_ps4 = teleop_start_info(prof, converter_params, vesc_yaml_match(vparams, vp.CONFIG), vparams, ps4_info)
     info = dict(test=args.test, profile=prof, live=args.live, fast=bool(args.fast), started=stamp, git_commit=commit,
                 teleop_ps4=teleop_ps4, safety_mode=prof.get('safety_mode'),
+                deadman='ps4' if prof.get('pad_deadman') or prof.get('ps4') else 'space',
                 stop_method=method, converter=prof['converter'], converter_params=converter_params,
                 step_gate=gate, teleop=teleop_info, ps4=ps4_info,
                 mux_status_at_start=st, mux_max_speed_mps=cap, mux_max_steer_rad=steer_cap,
@@ -4192,14 +4274,18 @@ def drive_session(args, p, prof, r, node):
         '# %s (%s)\n\n%s\n\n- Place: %s; target %.2f m/s, steer %.2f rad, steady %.1f s, %d repeats\n'
         '- Mux real actuation: %s; mux caps %.2f m/s / %.2f rad; vesc_driver speed_max: %s ERPM\n'
         '- Converter %s, stop method %s; step gate: %s\n'
-        '- Runner: %.0f Hz, ramp %.2f m/s^2; git %s\n\n## Operator notes\n\n(fill in)\n' % (
+        '- Runner: %.0f Hz, ramp %.2f m/s^2; git %s\n- Deadman: %s\n\n## Operator notes\n\n(fill in)\n' % (
             args.test, stamp, prof['note'], prof['place'], prof['speed'], prof['steer'],
             prof['steady_s'], prof['repeats'], real, cap, steer_cap, speed_max,
             prof['converter'], method, gate,
-            float(r['publish_hz']), float(r['ramp_accel_mps2']), commit))
+            float(r['publish_hz']), float(r['ramp_accel_mps2']), commit, PAD_DEADMAN_TEXT if prof.get('pad_deadman')
+            else 'PS4 R1 (teleop_ps4)' if prof.get('ps4') else 'keyboard SPACE (auto-repeat)'))
 
     machine = Machine(prof, p, live=args.live, ground_ok=args.t1_passed_confirmed or args.fast)
     pad = node.pad
+    if prof.get('pad_deadman'):
+        say('DEADMAN: ' + PAD_DEADMAN_TEXT)
+        machine.log(time.monotonic(), 'START', 'deadman=ps4 heartbeat=%s' % ((ps4_info or {}).get('link') or {}).get('link'))
     if prof.get('ps4'):
         say(teleop_start_text(prof, info['teleop_ps4']))
         say('START ' + info['teleop_ps4']['start_line'])
@@ -4385,6 +4471,9 @@ def main():
                     'teleop_ps4: teleop_max_speed_mps (default 0.3, hard ceiling 1.5)')
     ap.add_argument('--throttle-mode', choices=THROTTLE_MODES,
                     help='teleop_ps4: fixed (stick up > 20%% = --speed) or proportional; default ps4_teleop.yaml')
+    ap.add_argument('--deadman', choices=['space', 'ps4'], default='space',
+                    help='t3_circle / t4_straight: space (default, keyboard SPACE) or ps4 (R1 held on the controller; '
+                         'joy_node on /ps4/joy as for teleop_ps4)')
     ap.add_argument('--ps4-synthetic', action='store_true', help=argparse.SUPPRESS)  # laptop stub test only
     ap.add_argument('--shutdown-probe', choices=['normal', 'systemexit', 'keyboardinterrupt'],
                     help=argparse.SUPPRESS)
