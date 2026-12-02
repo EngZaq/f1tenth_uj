@@ -9,6 +9,8 @@ Phase A, mux safety_mode teleop: controller check, arm, drive; L1 brake + stays 
 up = no motion until the centre; stick centre / down = brake; obstacle 0.5 m = WARN, no stop; joy silent and old
 stamps = brake (onset < 0.3 s); circle latched until re-arm; R1 release; keyboard runner refused (runner + mux).
 Phase B, mux safety_mode autonomy: the same runner latches STOP on the 0.80 m obstacle gate and on FRONT_UNKNOWN.
+2 Dec: the fake controller follows ps4_teleop.yaml (hid-generic layout, measured rest values: 14 buttons, 8 axes);
+default steering table = the new-servo provisional table (centre 0.685, +/-0.30 rad).
 
 Needs ROS Humble + vesc_msgs (python) sourced, ros2 bag (zstd). Example (scratch overlay for vesc_msgs):
   export ROS_DOMAIN_ID=43 ROS_LOCALHOST_ONLY=1; unset CYCLONEDDS_URI
@@ -35,11 +37,32 @@ REPO = HERE.parents[1]
 MUX = REPO / 'src' / 'f1tenth_bringup' / 'scripts' / 'physical_drive_mux.py'
 CONV = HERE / 't1b_stop_converter.py'
 RUNNER = HERE / 'run_test.py'
-TABLE = REPO / 'config' / 'real_car' / 't1b_converter_t3_table.yaml'
+TABLE = REPO / 'config' / 'real_car' / 't1b_converter_teleop_provisional_2dec.yaml'   # 2 Dec: new servo
 VESC_YAML = REPO / 'config' / 'real_car' / 'vesc_teleop_erpm12620.yaml'
 GAIN = 8414.0
-R1, L1, CIRCLE, OPTIONS = 5, 4, 1, 9
-NB, REST = 13, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+sys.path.insert(0, str(HERE))
+import params as vp  # noqa: E402
+# Fake controller = the real DS4 on the Jetson (hid-generic, Bluetooth). Indices from ps4_teleop.yaml (the runner and
+# the mux read the same file); hands-off rest values measured 2 Dec (`ros2 topic echo /ps4/joy --once`, Moatasem):
+# 14 buttons, 8 axes, L2 / R2 (axes 3 / 4) rest at +1.0, stick offsets inside the 0.10 deadzone.
+PS4 = vp.load_ps4()
+R1, L1, OPTIONS = int(PS4['deadman_button']), int(PS4['brake_button']), int(PS4['arm_button'])
+CIRCLE = int(PS4['kill_buttons'][0])
+THR_AXIS, STEER_AXIS = int(PS4['throttle_axis']), int(PS4['steer_axis'])
+HID_GENERIC = dict(deadman_button=5, brake_button=4, kill_buttons=[2, 1, 0], arm_button=9, placement_button=3,
+                   steer_axis=0, steer_sign=1.0, throttle_axis=5, throttle_sign=1.0)
+NB, REST = 14, [-0.011749626137316227, 0.011780144646763802, 0.035309914499521255, 1.0, 1.0, -0.027436140924692154,
+                0.0, 0.0]
+
+
+def thr(v):
+    """Right stick Y (throttle) as a World.set() keyword: + = up."""
+    return {'a%d' % THR_AXIS: float(PS4['throttle_sign']) * v}
+
+
+def steer(v):
+    """Left stick X (steering) as a World.set() keyword: + = left."""
+    return {'a%d' % STEER_AXIS: float(PS4['steer_sign']) * v}
 
 
 def guard():
@@ -53,6 +76,9 @@ def guard():
         why.append('a VESC serial device is present: this is not the laptop test setup')
     if subprocess.run(['pgrep', '-x', 'vesc_driver_nod'], capture_output=True).returncode == 0:
         why.append('a vesc_driver_node is running')
+    if {k: PS4[k] for k in HID_GENERIC} != HID_GENERIC:
+        why.append('ps4_teleop.yaml is not the hid-generic layout the fake controller rest values were measured '
+                   'for (2 Dec): update NB / REST here first')
     if why:
         raise SystemExit('teleop_stub_test refused:\n  ' + '\n  '.join(why))
 
@@ -284,11 +310,11 @@ def press(w, button, hold=0.25, **axes):
 
 def controller_check(w, r):
     r.wait_for(r'PS4 check 2/4', 30)
-    w.set((), a0=1.0)
+    w.set((), **steer(1.0))
     r.wait_for(r'steer = axis 0')
     w.set(())
     r.wait_for(r'PS4 check 3/4')
-    w.set((), a4=1.0)
+    w.set((), **thr(1.0))
     r.wait_for(r'throttle = axis 4')
     w.set(())
     for name, b in (('R1', R1), ('L1', L1), ('circle', CIRCLE)):
@@ -308,7 +334,7 @@ def arm_and_drive(w, r, label, c, since=None):
     w.set((R1,))
     time.sleep(0.3)
     t0 = time.monotonic()
-    w.set((R1,), a4=1.0)
+    w.set((R1,), **thr(1.0))
     t_move = None
     while time.monotonic() < t0 + 3.0 and t_move is None:
         t_move = w.moving_after(t0)
@@ -379,7 +405,7 @@ def phase_teleop(w, work, env, out, c):
             arm_and_drive(w, r, 'A', c)
             # L1 overrides a full stick, stays armed
             t0 = time.monotonic()
-            w.set((R1, L1), a4=1.0)
+            w.set((R1, L1), **thr(1.0))
             d = onset(w, t0)
             time.sleep(1.0)
             st = w.status or {}
@@ -387,37 +413,37 @@ def phase_teleop(w, work, env, out, c):
             c.add('A: L1 held: still armed (mux MANUAL_ACTIVE)', st.get('mode') == 'MANUAL_ACTIVE', st.get('mode'))
             # L1 released with the stick still up: no motion until the centre
             t1 = time.monotonic()
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             c.add('A: L1 released, stick up: no motion for 1.0 s', no_motion(w, t1, 1.0))
             w.set((R1,))
             time.sleep(0.1)
             t2 = time.monotonic()
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             time.sleep(1.0)
             c.add('A: stick through the centre -> drives again', w.moving_after(t2) is not None)
             # stick centre = brake; then up again at once (no block for a centre stop)
             t3 = time.monotonic()
-            w.set((R1,), a4=0.05)
+            w.set((R1,), **thr(0.05))
             d = onset(w, t3)
             c.add('A: stick in the deadzone = brake', d is not None and d < 0.3, 'onset %s s' % d)
             time.sleep(0.5)
             t4 = time.monotonic()
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             time.sleep(0.8)
             c.add('A: after a centre stop, stick up drives at once', w.moving_after(t4) is not None)
             time.sleep(0.5)
             # stick down = brake + block
             t5 = time.monotonic()
-            w.set((R1,), a4=-0.8)
+            w.set((R1,), **thr(-0.8))
             d = onset(w, t5)
             c.add('A: stick down = brake', d is not None and d < 0.3, 'onset %s s' % d)
             time.sleep(0.3)
             t6 = time.monotonic()
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             c.add('A: down -> up without the centre: no motion for 0.8 s', no_motion(w, t6, 0.8))
             w.set((R1,))
             time.sleep(0.1)
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             time.sleep(1.2)
             # obstacle at 0.5 m: WARN only
             t7 = time.monotonic()
@@ -463,23 +489,23 @@ def phase_teleop(w, work, env, out, c):
             arm_and_drive(w, r, 'A re-arm after old stamps', c)
             # circle = KILL, latched until re-arm
             t10 = time.monotonic()
-            w.set((R1, CIRCLE), a4=1.0)
+            w.set((R1, CIRCLE), **thr(1.0))
             d = onset(w, t10)
             c.add('A: circle KILL -> brake', d is not None and d < 0.3, 'onset %s s' % d)
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             mk = r.mark()
             r.wait_for(r'teleop segment', 5)
             c.add('A: after KILL, R1 + stick up: no motion for 1.5 s', no_motion(w, t10 + 0.5, 1.5))
-            press(w, OPTIONS, 0.15, a4=0.0)          # R1 released by press(): options alone re-arms
+            press(w, OPTIONS, 0.15, **thr(0.0))          # R1 released by press(): options alone re-arms
             r.wait_for(r'ARMED', 5, mk)
             c.add('A: KILL latch cleared only by options (re-arm)', True)
             w.set((R1,))
             time.sleep(0.3)
-            w.set((R1,), a4=1.0)
+            w.set((R1,), **thr(1.0))
             time.sleep(1.2)
             # R1 release
             t11 = time.monotonic()
-            w.set((), a4=1.0)
+            w.set((), **thr(1.0))
             d = onset(w, t11)
             c.add('A: R1 release -> brake onset < 0.3 s', d is not None and d < 0.3, 'onset %s s' % d)
             r.wait_for(r'teleop segment', 5)
@@ -579,8 +605,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--work', required=True, help='scratch folder (logs, HOME of the children, run folders)')
     ap.add_argument('--converter-table', default=str(TABLE),
-                    help='converter params file with the steering table (default: the T3 table; 28 Nov: '
-                         'config/real_car/t1b_converter_teleop_provisional.yaml)')
+                    help='converter params file with the steering table (default since 2 Dec: the new-servo '
+                         'provisional table t1b_converter_teleop_provisional_2dec.yaml; old-servo tables are refused)')
     args = ap.parse_args()
     TABLE = Path(args.converter_table).expanduser().resolve()
     if not TABLE.is_file():
