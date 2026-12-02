@@ -1,0 +1,51 @@
+# Nav2 AMCL in SHADOW on the real car (Moatasem, 2 Dec). Used by tools/real_car_tests/amcl_shadow.launch.py.
+# SHADOW = AMCL never publishes TF (tf_broadcast false) and nothing reads its output: RF2O keeps odom -> base_link,
+# the live slam_toolbox (part of observe_only / real_car_test.launch.py) keeps map -> odom. AMCL lives in its OWN
+# frame `amcl_map` (the saved map's frame) with its own topics /amcl_shadow/{map,pose,particle_cloud,initialpose},
+# so it never clashes with the live SLAM's `map` frame and /map topic (a new SLAM session has a different `map`).
+# Laser + motion model = team model A0, UNCHANGED from the sim file ~/f1tenth_uj_sim/config/fusion_amcl_moatasem.yaml
+# (sigma_hit 0.10, z_hit 0.7, z_rand 0.3, alphas 0.05, 500-2000 particles, max_beams 120, update 0.05 m / 0.05 rad,
+# likelihood_field 2.0 m). Changed from that file: frames (amcl_map / odom / base_link), scan_topic /scan, map_topic,
+# tf_broadcast false, set_initial_pose false (the launch seeds a pose WITH covariance on /amcl_shadow/initialpose;
+# the parameter seed has zero covariance). Names checked against the installed nav2_amcl 1.1.20 (Humble).
+# Not tuned for the real LakiBeam (270 deg FOV, ~0.25 deg step) yet: replay on bags first, judge, then tune.
+amcl_shadow:
+  ros__parameters:
+    use_sim_time: false
+    global_frame_id: amcl_map
+    odom_frame_id: odom
+    base_frame_id: base_link
+    scan_topic: /scan
+    map_topic: /amcl_shadow/map
+    tf_broadcast: false
+    transform_tolerance: 0.3
+    set_initial_pose: false
+    robot_model_type: nav2_amcl::DifferentialMotionModel
+    min_particles: 500
+    max_particles: 2000
+    max_beams: 120
+    update_min_d: 0.05
+    update_min_a: 0.05
+    resample_interval: 1
+    pf_err: 0.05
+    pf_z: 0.99
+    laser_model_type: likelihood_field
+    laser_likelihood_max_dist: 2.0
+    laser_min_range: -1.0
+    laser_max_range: -1.0
+    sigma_hit: 0.10
+    z_hit: 0.7
+    z_rand: 0.3
+    z_max: 0.0
+    z_short: 0.0
+    alpha1: 0.05
+    alpha2: 0.05
+    alpha3: 0.05
+    alpha4: 0.05
+    alpha5: 0.05
+amcl_shadow_map_server:
+  ros__parameters:
+    use_sim_time: false
+    yaml_filename: ''
+    topic_name: /amcl_shadow/map
+    frame_id: amcl_map
