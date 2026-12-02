@@ -2476,6 +2476,29 @@ def self_test_2dec(p):
         raise AssertionError('narrow clip accepted for T3')
     except SystemExit as exc:
         assert 'clip' in str(exc), exc
+    # 2 Dec T3 table (ground circles): left end +0.31 -> 0.439, right -0.25 -> 0.924; the symmetric mux cap is 0.25
+    c3 = yaml.safe_load((vp.CONFIG / 't1b_converter_teleop_t3_2dec.yaml').read_text())[
+        't1b_stop_converter']['ros__parameters']
+    s3 = converter_steering(c3, base)
+    assert s3['mode'] == 'table' and s3['offset'] == 0.685 and s3['limits'] == (-0.25, 0.31), s3
+    assert table_steer_cap(s3) == 0.25 and steer_cap_problem(s3, 0.25) is None
+    assert 'max_steer_rad:=0.25' in steer_cap_problem(s3, 0.26)
+    ti3 = teleop_precheck(tp, s3, 0.25, clip_t)
+    assert ti3['steer_max_rad'] == 0.25, ti3                         # smaller (right) end, not the profile 0.28
+    assert abs(ti3['servo_left'] - (0.502 - 0.046 * 0.03 / 0.068)) < 1e-9, ti3
+    assert abs(ti3['servo_right'] - 0.924) < 1e-9, ti3
+    ct = t3_precheck(resolve_profile('t3_circle', 0.3, None, p, 'right'), p, 0.25, c3, base, clip3)
+    assert ct['steer_rad'] == -0.25 and abs(ct['servo_planned'] - 0.924) < 1e-12, ct
+    try:                                                             # left end 0.31 > cap 0.25: refused
+        t3_precheck(resolve_profile('t3_circle', 0.3, None, p, 'left'), p, 0.25, c3, base, clip3)
+        raise AssertionError('T3 full lock left 0.31 accepted with cap 0.25')
+    except SystemExit as exc:
+        assert 'exceeds the mux cap' in str(exc), exc
+    ct = t3_precheck(resolve_profile('t3_circle', 0.3, 0.25, p), p, 0.25, c3, base, clip3)
+    assert abs(ct['servo_planned'] - ti3['servo_left']) < 1e-12, ct
+    print('PASS: 2 Dec T3 table: left +0.31 / right -0.25 rad, cap 0.25 (0.26 refused), teleop +/-0.25 -> servo')
+    print('      %.4f / %.3f, T3 full lock right 0.924, full lock left refused with cap 0.25.'
+          % (ti3['servo_left'], ti3['servo_right']))
     print('PASS: 2 Dec new servo: centre 0.685, converter clip 0.41-0.95, every VESC yaml clip >= 0.40; provisional')
     print('      table +/-0.30 rad (teleop 0.28 -> servo 0.428 / 0.932, cap 0.31 and old clip refused; T3 full lock')
     print('      0.41 / 0.95, --steer inside, narrow clip refused); old-servo tables refused by the runner.')
@@ -4138,7 +4161,7 @@ def teleop_precheck(prof, steering, steer_cap, clip):
     import t1b_stop_converter as conv
     if not steering or steering['mode'] != 'table':
         raise SystemExit('teleop needs the converter steering TABLE (launch converter_params_file:=/home/ftenth/'
-                         'f1tenth_uj/config/real_car/t1b_converter_teleop_provisional_2dec.yaml)')
+                         'f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml)')
     smax = min(abs(float(prof['steer'])), table_steer_cap(steering))
     bad = steer_cap_problem(steering, steer_cap)
     if bad:
