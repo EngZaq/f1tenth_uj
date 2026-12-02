@@ -47,6 +47,17 @@ SAFETY_MODES = ('autonomy', 'teleop')
 DEFAULT_SAFETY_MODE = 'autonomy'
 TELEOP_MANUAL_REQUEST = 'MANUAL_PS4'
 TELEOP_JOY_TTL = 0.25
+# auto_low_visibility_test (3 Dec, Moatasem, for Zaid's review; start-up parameter, default false = unchanged):
+#   AUTO only. Two swept-path verdicts that come from NO-RETURN rays crossing the swept body, not from a return,
+#   do NOT stop: SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE and SWEEP_INSUFFICIENT_MEASURED_COVERAGE. They are logged (WARN once
+#   per change) and published in /control/status (auto_low_visibility_waived). Unchanged: a measured return in the
+#   swept path (MEASURED_OBSTACLE_IN_SWEPT_PATH), no measured return on any path ray (NO_MEASURED_FORWARD_RANGES,
+#   checked here as well because the guard reports coverage first when nothing was measured), bad scan geometry /
+#   sector / too few rays / compute deadline, stale scan, the auto_hold deadman, command / odom / map freshness, caps,
+#   actuator ownership and operator STOP (KILL). Refused at start-up unless safety_mode is autonomy and
+#   max_speed_mps <= 0.30.
+AUTO_LOW_VISIBILITY_MAX_SPEED = 0.30
+AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE')
 
 
 def evaluate_request(mode, allow_real, allow_auto, deadman, deadman_fresh,
@@ -141,6 +152,34 @@ def validate_safety_mode(mode, allow_auto):
     if m == 'teleop' and allow_auto:
         raise ValueError('safety_mode teleop refuses enable_autonomous_actuation=true')
     return m
+
+
+def validate_auto_low_visibility(enabled, safety_mode, max_speed):
+    """Start-up only: auto_low_visibility_test needs safety_mode autonomy and max_speed_mps <= 0.30."""
+    if not enabled:
+        return False
+    if safety_mode != 'autonomy':
+        raise ValueError('auto_low_visibility_test needs safety_mode autonomy, got %r' % safety_mode)
+    if not (math.isfinite(max_speed) and max_speed <= AUTO_LOW_VISIBILITY_MAX_SPEED):
+        raise ValueError('auto_low_visibility_test refuses max_speed_mps %r > %.2f'
+                         % (max_speed, AUTO_LOW_VISIBILITY_MAX_SPEED))
+    return True
+
+
+def auto_path_gate(path, low_visibility):
+    """AUTO swept-path verdict fed to evaluate_request -> (ready, waived guard reason or None, effective reason).
+    Default (low_visibility False): exactly path['ready']. With auto_low_visibility_test only the two unknown-ray
+    reasons are waived, and only when no return was measured in the path and some return was measured on a path ray."""
+    reason = path.get('reason')
+    if path.get('ready'):
+        return True, None, reason
+    if not low_visibility or reason not in AUTO_LOW_VISIBILITY_WAIVABLE:
+        return False, None, reason
+    if path.get('blocking_return_count') != 0:       # the guard reports this first anyway; fail closed if missing
+        return False, None, 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+    if path.get('nearest_measured_m') is None:
+        return False, None, 'NO_MEASURED_FORWARD_RANGES'
+    return True, reason, 'AUTO_LOW_VISIBILITY_WAIVED_' + reason
 
 
 def manual_scan_gate(safety_mode, scan_ok):
@@ -265,6 +304,90 @@ def self_test_safety_mode():
     print('      teleop, PS4 request accepted only fresh + R1 released + 1 publisher; AUTO refused in teleop.')
 
 
+def self_test_auto_low_visibility():
+    # start-up: off always accepted; on only with safety_mode autonomy and max_speed_mps <= 0.30
+    assert validate_auto_low_visibility(False, 'teleop', 1.5) is False
+    assert validate_auto_low_visibility(True, 'autonomy', .30) is True
+    assert validate_auto_low_visibility(True, 'autonomy', .15) is True
+    for mode, speed in (('autonomy', .31), ('autonomy', .35), ('autonomy', 1.0), ('autonomy', float('nan')),
+                        ('teleop', .30)):
+        try:
+            validate_auto_low_visibility(True, mode, speed)
+        except ValueError:
+            continue
+        raise AssertionError('auto_low_visibility_test accepted with %s / %r m/s' % (mode, speed))
+
+    class Scan:
+        angle_min = -math.pi
+        angle_increment = 2*math.pi/1440
+        range_min = 0.05
+        range_max = 30.0
+
+        def __init__(self, ranges):
+            self.ranges = ranges
+
+    def deg(i):
+        return math.degrees(Scan.angle_min + i*Scan.angle_increment)
+    inf = float('inf')
+    hall = [3.0]*1440                                    # returns 3 m all round (outside the 0.8 m swept path)
+    gap = [inf if -20. <= deg(i) <= -14. else r for i, r in enumerate(hall)]          # 171417 start mark: 6 deg
+    dark = [inf if abs(deg(i)) <= 40. else (1.2 if abs(deg(i)) <= 110. else inf)      # front no return, walls
+            for i in range(1440)]                                                     # 1.2 m at the sides
+    obstacle = [.5 if 0. <= deg(i) <= 3. else r for i, r in enumerate(gap)]           # + a box 0.5 m ahead
+    nothing = [inf]*1440                                 # no return anywhere ahead
+    want = {'gap': 'SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'dark': 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE',
+            'obstacle': 'MEASURED_OBSTACLE_IN_SWEPT_PATH', 'nothing': 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE',
+            'hall': 'SWEEP_PRECONDITION_PASS_NOT_SAFETY_CERTIFIED'}
+    scenes = dict(gap=gap, dark=dark, obstacle=obstacle, nothing=nothing, hall=hall)
+    paths = {k: swept_path_guard(Scan(v), .3, 0.) for k, v in scenes.items()}
+    for k, p in paths.items():
+        assert p['reason'] == want[k], (k, p['reason'])
+    assert paths['nothing']['nearest_measured_m'] is None and paths['dark']['nearest_measured_m'] is not None
+
+    def auto(path, lowvis, hold=True, hold_fresh=True, cmd=(.3, .5), cmd_fresh=True, odom=True, map_=True):
+        ready = auto_path_gate(path, lowvis)[0]
+        return evaluate_request('AUTO_ACTIVE', True, True, hold, hold_fresh, cmd, cmd_fresh, ready, odom, map_,
+                                max_speed=.30, max_steer=.28, max_steer_left=.349, max_steer_right=.315)
+    # default (off): every unknown verdict stops exactly as before; on: the two unknown-ray verdicts pass
+    for k in ('gap', 'dark'):
+        assert auto(paths[k], False) == (0., 0., 'FRONT_SCAN_NOT_CLEAR'), k
+        assert auto_path_gate(paths[k], True) == (True, want[k], 'AUTO_LOW_VISIBILITY_WAIVED_' + want[k]), k
+        assert auto(paths[k], True) == (.3, .349, 'PASS'), k                 # caps still clamp (left 0.349)
+        assert auto(paths[k], True, cmd=(1.0, -.5)) == (.3, -.315, 'PASS'), k
+    # still stops with the mode on: measured obstacle, nothing measured, bad scan, deadline, no fresh scan
+    assert auto_path_gate(paths['obstacle'], True) == (False, None, 'MEASURED_OBSTACLE_IN_SWEPT_PATH')
+    assert auto_path_gate(paths['nothing'], True) == (False, None, 'NO_MEASURED_FORWARD_RANGES')
+    bad = swept_path_guard(Scan([3.0]*500), .3, 0.)
+    assert bad['reason'] == 'BAD_SCAN_GEOMETRY' and auto_path_gate(bad, True)[0] is False
+    for p in (paths['obstacle'], paths['nothing'], bad,
+              {'ready': False, 'reason': 'SWEEP_COMPUTE_DEADLINE_EXCEEDED'},
+              {'ready': False, 'reason': 'NO_FRESH_SCAN_OR_AUTO_PROPOSAL'},
+              {'ready': False, 'reason': 'SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE'}):       # fields missing: fail closed
+        assert auto(p, True) == (0., 0., 'FRONT_SCAN_NOT_CLEAR'), p.get('reason')
+    # measured obstacle under any steering the driver could pick
+    for st in (-.315, -.1, 0., .1, .349):
+        p = swept_path_guard(Scan(obstacle), .3, st)
+        if p['reason'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH':
+            assert auto_path_gate(p, True)[0] is False
+    # the mode changes nothing else: hold released / stale, stale command, odom / map stale, no AUTO at launch
+    g = paths['gap']
+    assert auto(g, True, hold=False)[2] == 'JOYSTICK_DEADMAN_RELEASED_OR_STALE'
+    assert auto(g, True, hold_fresh=False)[2] == 'JOYSTICK_DEADMAN_RELEASED_OR_STALE'
+    assert auto(g, True, cmd_fresh=False)[2] == 'DRIVE_REQUEST_STALE'
+    assert auto(g, True, odom=False)[2] == 'AUTO_LOCALIZATION_OR_MAP_STALE'
+    assert auto(g, True, map_=False)[2] == 'AUTO_LOCALIZATION_OR_MAP_STALE'
+    assert evaluate_request('AUTO_ACTIVE', True, False, True, True, (.3, 0), True,
+                            auto_path_gate(g, True)[0], True, True)[2] == 'AUTONOMY_LOCKED'
+    assert evaluate_request('STOP', True, True, True, True, (.3, 0), True,
+                            auto_path_gate(g, True)[0], True, True)[2] == 'DISARMED_OR_READY'
+    assert auto_path_gate(paths['hall'], True) == auto_path_gate(paths['hall'], False) == (
+        True, None, 'SWEEP_PRECONDITION_PASS_NOT_SAFETY_CERTIFIED')
+    print('PASS: auto_low_visibility_test default off (unknown gap / low coverage still FRONT_SCAN_NOT_CLEAR); on:')
+    print('      only SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE / SWEEP_INSUFFICIENT_MEASURED_COVERAGE pass (caps clamp); a')
+    print('      measured obstacle, nothing measured, bad scan, deadline, no fresh scan, hold released / stale, stale')
+    print('      command / odom / map, AUTO locked, STOP still stop; refused with teleop or max_speed_mps > 0.30.')
+
+
 def self_test():
     ok = evaluate_request('MANUAL_ACTIVE', True, False,
                           True, True, (.12, -.07), True, True, True, True)
@@ -340,6 +463,7 @@ def self_test():
     print('PASS: disarm, deadman, command TTL, LiDAR gate, auto lock,')
     print('      missing map/odom, reverse denial, bounded manual request.')
     self_test_safety_mode()
+    self_test_auto_low_visibility()
     print('No ROS imported and no real actuator commands emitted.')
 
 
@@ -371,6 +495,8 @@ def run_ros():
             self.declare_parameter('safety_mode', DEFAULT_SAFETY_MODE)
             self.declare_parameter('teleop_ps4_topic', '/ps4/joy')
             self.declare_parameter('teleop_ps4_deadman_button', 5)
+            # Start-up only: AUTO low-visibility test (see AUTO_LOW_VISIBILITY_WAIVABLE). Default false = unchanged.
+            self.declare_parameter('auto_low_visibility_test', False)
             self.allow_real = bool(self.get_parameter('enable_real_actuation').value)
             self.allow_auto = bool(self.get_parameter('enable_autonomous_actuation').value)
             self.safety_mode = validate_safety_mode(
@@ -388,6 +514,16 @@ def run_ros():
             self.max_steer_left, self.max_steer_right = validate_side_caps(
                 self.max_steer, float(self.get_parameter('max_steer_left_rad').value),
                 float(self.get_parameter('max_steer_right_rad').value))
+            self.auto_low_visibility = validate_auto_low_visibility(
+                bool(self.get_parameter('auto_low_visibility_test').value), self.safety_mode, self.max_speed)
+            self.last_auto_waived = None
+            if self.auto_low_visibility:
+                self.get_logger().warn(
+                    'AUTO_LOW_VISIBILITY_TEST: AUTO swept-path verdicts %s (no-return rays only) do NOT stop; WARN '
+                    'once per change + /control/status auto_low_visibility_waived. Unchanged: measured obstacle in '
+                    'the swept path, no measured forward ranges, bad / stale scan, auto_hold deadman, freshness, '
+                    'caps (max_speed_mps %.2f <= %.2f), ownership, STOP.' % (
+                        ' / '.join(AUTO_LOW_VISIBILITY_WAIVABLE), self.max_speed, AUTO_LOW_VISIBILITY_MAX_SPEED))
             if (self.max_speed, self.max_steer, self.max_steer_left, self.max_steer_right) != (
                     MAX_SPEED, MAX_STEER, MAX_STEER, MAX_STEER):
                 self.get_logger().warn('TEST CAPS: max_speed_mps=%.2f max_steer_rad=%.2f, steering left %.3f / right '
@@ -471,8 +607,9 @@ def run_ros():
             self.get_logger().warn(
                 'REAL /drive connected. Starts STOP. '
                 'This ROS mux is NOT a physical emergency stop. '
-                'enable_real_actuation=%s enable_autonomous_actuation=%s safety_mode=%s' %
-                (self.allow_real, self.allow_auto, self.safety_mode)
+                'enable_real_actuation=%s enable_autonomous_actuation=%s safety_mode=%s '
+                'auto_low_visibility_test=%s' %
+                (self.allow_real, self.allow_auto, self.safety_mode, self.auto_low_visibility)
             )
             if self.safety_mode == 'teleop':
                 self.get_logger().warn(
@@ -658,9 +795,21 @@ def run_ros():
             # AUTO uses the swept-vehicle geometry and bounded unknown-run
             # policy, NOT the blanket 90% of the +/-20deg sector rule.
             # safety_mode teleop: the MANUAL front gates never stop; computed anyway, published as WARN fields.
+            # auto_low_visibility_test: only the two unknown-ray verdicts are waived (auto_path_gate).
+            path_ready, auto_waived, auto_gate_reason = auto_path_gate(path, self.auto_low_visibility)
+            if self.auto_low_visibility and auto_waived != self.last_auto_waived:
+                self.last_auto_waived = auto_waived
+                if auto_waived:
+                    self.get_logger().warn(
+                        'AUTO_LOW_VISIBILITY_TEST WAIVED (no stop): %s; known fraction %s, max unknown width %s m, '
+                        'nearest measured %s m, mode %s' % (
+                            auto_waived, path.get('swept_known_fraction'), path.get('max_unknown_path_width_m'),
+                            path.get('nearest_measured_m'), self.mode))
+                else:
+                    self.get_logger().warn('AUTO_LOW_VISIBILITY_TEST: nothing waived now (%s)' % auto_gate_reason)
             request_scan_ok = (
                 manual_scan_gate(self.safety_mode, scan_ok) if self.mode.startswith('MANUAL')
-                else bool(path['ready']))
+                else path_ready)
             teleop_warn = (front_warnings(scan_reason, fraction, nearest, self.manual_fraction)
                            if self.safety_mode == 'teleop' else None)
             if teleop_warn is not None and teleop_warn['warn'] != self.last_teleop_warn:
@@ -797,6 +946,9 @@ def run_ros():
                 'motor_subscriber_count': motor_subscribers,
                 'rf2o_publisher_count': rf2o_publishers,
                 'safety_mode': self.safety_mode,
+                'auto_low_visibility_test': self.auto_low_visibility,
+                'auto_low_visibility_waived': auto_waived,
+                'auto_path_gate': auto_gate_reason,
                 'teleop_warn': teleop_warn['warn'] if teleop_warn else None,
                 'teleop_warn_front_unknown': teleop_warn['front_unknown'] if teleop_warn else None,
                 'teleop_warn_obstacle_near': teleop_warn['obstacle_near'] if teleop_warn else None,
