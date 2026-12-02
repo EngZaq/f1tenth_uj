@@ -168,6 +168,52 @@ def render(png, w, h, data, res, origin, track, segs, jumps, title):
     plt.close(fig)
 
 
+def render_panels(png, panels, suptitle=''):
+    """Several maps side by side (2 Dec, map rebuild comparison). panels = [dict(title, yaml = map yaml path,
+    track = [(t, x, y, yaw)] in that map's frame, closure = hall_loop_map closure dict or None)]. Start (green o)
+    and end (red s) still poses of the closure are marked; path coloured by time; 1 m scale bar."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import yaml
+    cols = 3 if len(panels) > 4 else 2 if len(panels) > 1 else 1
+    rows = (len(panels) + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(6.2 * cols, 4.6 * rows), dpi=100, squeeze=False)
+    for ax in axes.flat[len(panels):]:
+        ax.axis('off')
+    for ax, pn in zip(axes.flat, panels):
+        my = yaml.safe_load(Path(pn['yaml']).read_text())
+        w, h, pix = read_pgm(Path(pn['yaml']).parent / my['image'])
+        res, origin = float(my['resolution']), [float(v) for v in my['origin']]
+        img = np.frombuffer(pix, dtype=np.uint8).reshape(h, w)
+        ext = (origin[0], origin[0] + w * res, origin[1], origin[1] + h * res)
+        ax.imshow(img, cmap='gray', vmin=0, vmax=255, extent=ext, origin='upper', interpolation='nearest')
+        tr = pn.get('track') or []
+        if tr:
+            t0 = tr[0][0]
+            ax.scatter([p[1] for p in tr], [p[2] for p in tr], c=[p[0] - t0 for p in tr], s=1.5, cmap='viridis',
+                       zorder=3)
+        c = pn.get('closure')
+        if c:
+            (x0, y0, a0), (x1, y1, _) = c['start'], c['end']
+            ax.plot(x0, y0, 'o', ms=8, mfc='none', mec='tab:green', mew=2, zorder=4)
+            ax.arrow(x0, y0, 0.4 * math.cos(a0), 0.4 * math.sin(a0), width=0.03, color='tab:green', zorder=4)
+            ax.plot(x1, y1, 's', ms=8, mfc='none', mec='tab:red', mew=2, zorder=4)
+        bx, by = ext[0] + 0.3, ext[2] + 0.3
+        ax.plot([bx, bx + 1.0], [by, by], '-', lw=3, color='tab:blue')
+        ax.text(bx, by + 0.15, '1 m', color='tab:blue', fontsize=8)
+        ax.set_aspect('equal')
+        ax.set_title(pn['title'], fontsize=9)
+        ax.tick_params(labelsize=7)
+        ax.grid(alpha=0.2)
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(png)
+    plt.close(fig)
+
+
 def self_test():
     import tempfile
     a = compose((1.0, 2.0, math.pi / 2), (1.0, 0.0, 0.0))
