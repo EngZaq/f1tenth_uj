@@ -368,7 +368,7 @@ def self_test():
     assert to == live
     validate_servo_offset(to, live)
     tt = (parse_steer_table(pt['steer_table_left'], 'left', to), parse_steer_table(pt['steer_table_right'], 'right', to))
-    assert tt[0][-1] == (0.384, 0.38) and tt[1][-1] == (-0.308, 0.98), tt          # ESTIMATED ends at the clip
+    assert tt[0][-1] == (0.354, 0.38) and tt[1][-1] == (-0.315, 0.98), tt          # full-lock ends (T3 2 Dec)
     assert tt[0][1:-1] == [(0.220, 0.502), (0.288, 0.456), (0.347, 0.410)], tt      # measured points kept exactly
     assert tt[1][1:-1] == [(-0.190, 0.862), (-0.232, 0.906), (-0.276, 0.950)], tt
     assert servo_command(to, -0.5, -0.5, 0.0, tt) == 0.685
@@ -378,7 +378,7 @@ def self_test():
     assert abs(servo_command(to, -0.5, -0.5, 0.40, tt) - 0.38) < 1e-12             # clamped at the table end
     assert abs(servo_command(to, -0.5, -0.5, -0.40, tt) - 0.98) < 1e-12
     assert abs(servo_command(to, -0.5, -0.5, 0.28, tt) - (0.502 - 0.046 * 0.06 / 0.068)) < 1e-9   # teleop +0.28
-    assert abs(servo_command(to, -0.5, -0.5, -0.28, tt) - (0.950 + 0.03 * 0.004 / 0.032)) < 1e-9  # teleop -0.28
+    assert abs(servo_command(to, -0.5, -0.5, -0.28, tt) - (0.950 + 0.03 * 0.004 / 0.039)) < 1e-9  # teleop -0.28
     assert abs(servo_command(to, -0.5, -0.5, 0.11, tt) - (0.685 - 0.183 * 0.11 / 0.220)) < 1e-9   # centre..1st pt
     assert float(pt['backlash_gap_servo']) == 0.0
     # Backlash compensation (2 Dec)
@@ -414,8 +414,8 @@ def self_test():
     print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset);')
     print('      1 Dec T2 table (offset 0.34, left end 0.25 -> 0.10, right -0.28 -> 0.56, clamp, needs its offset).')
     print('      2 Dec NEW servo: clip 0.38-0.98 = the stops = vehicle_params t2, floor 0.38, centre 0.685; old-servo')
-    print('      tables refused; provisional table +/-0.30 rad -> 0.41 / 0.95; T3 table (measured points, ESTIMATED ends')
-    print('      left +0.384 -> 0.38, right -0.308 -> 0.98, clamp, teleop +/-0.28); backlash compensation (off by default, direction')
+    print('      tables refused; provisional table +/-0.30 rad -> 0.41 / 0.95; T3 table (measured points incl. full-lock ends')
+    print('      left +0.354 -> 0.38, right -0.315 -> 0.98, clamp, teleop +/-0.28); backlash compensation (off by default, direction')
     print('      with threshold, k x gap / 2, clamped to the clip, bad parameters refused).')
     print('      No ROS imported.')
 

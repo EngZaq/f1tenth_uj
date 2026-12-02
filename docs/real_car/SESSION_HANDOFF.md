@@ -14,9 +14,10 @@ For Moatasem and for the next Claude Code session. Read this, then
   `ackermann_to_vesc.yaml` (0.361) NOT updated: **plain `teleop.launch.py` drives the new servo into its left stop.**
 - **Steering table = `config/real_car/t1b_converter_teleop_t3_2dec.yaml`** (from T3 ground circles, 0.3 m/s): left
   0.502 / 0.456 / full lock 0.410 -> +12.6 / +16.5 / +19.9 deg; right 0.862 / 0.906 / full lock 0.950 -> -10.9 /
-  -13.3 / -15.8 deg. Ends at the clip, **ESTIMATED**: **left 0.38 -> +0.384 rad, right 0.98 -> -0.308 rad**.
-  Teleop steers +/-0.28: **`max_steer_rad:=0.28`**. T3 `--full-lock`: cap = that side's end (left 0.384, right 0.308;
-  `t3.mux_cap_max_rad` 0.39); other T3 runs: cap <= 0.308. Not measured: below ~11 deg, the centre itself (T4
+  -13.3 / -15.8 deg. Ends at the clip, **MEASURED** (163505 / 163927): **left 0.38 -> +20.3 deg = +0.354 rad (R min
+  0.70 m), right 0.98 -> -18.1 deg = -0.315 rad (R min 0.80 m)**.
+  Teleop steers +/-0.28: **`max_steer_rad:=0.28`**. T3 `--full-lock`: cap = that side's end (left 0.354, right 0.315;
+  `t3.mux_cap_max_rad` 0.39); other T3 runs: cap <= 0.315. Not measured: below ~11 deg, the centre itself (T4
   straight next), a turn-in from the other side (backlash). Replaces `t1b_converter_teleop_provisional_2dec.yaml`.
 - **`--deadman ps4` for `t3_circle` / `t4_straight`** (SPACE stays the default): R1 held = drive, release = brake;
   same joy_node + hidraw heartbeat + stale-input brake as teleop_ps4; arm with `n` or options; keyboard KILL keys
@@ -32,7 +33,7 @@ For Moatasem and for the next Claude Code session. Read this, then
   ~1 m/s^2; it re-locks at +0.2 s on the remaining speed. Duty 0, braking current, no speed increase. The runner's
   live "STEP FAILS" is a false alarm on the floor; VESC speed says "stopped" ~0.3 s / 5-8 cm early. Brake unchanged.
 - **teleop_ps4 steering ramp:** `ps4_teleop.yaml steer_rate_rad_s` **4.0** (was the fixed 0.7; keyboard keeps 0.7).
-- **Next:** (0) T3 full lock left 0.38 / right 0.98 (replace the ESTIMATED ends; then per-side limits);
+- **Next:** (0) DONE: T3 full lock 0.38 / 0.98 measured; per-side limits = Moatasem's decision;
   (1) T4 straight with the new centre 0.685 (`--deadman ps4`) -> heading drift = centre check;
   (2) PS4 teleop on the floor with the T3 table, cap 0.28; (3) floor brake check at 1.0 m/s (LiDAR stop distance)
   before anything faster; (4) T3 at 0.5 m/s if wanted (speed dependence of the table); (5) ground backlash value.
