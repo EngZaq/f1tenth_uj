@@ -18,6 +18,7 @@ Test tools for the physical car. Owner: Moatasem. Standard values:
 | `hall_loop_map.py` | Offline (laptop): slam_toolbox map from a hall-loop or teleop bag, loop closing off and on, both maps + lap-closure error at the start tape mark. |
 | `map_render.py` | Offline: saved map (.yaml/.pgm) as a PNG with the driven path (map -> base_link from the bag /tf) on top, lap closure per runner segment, SLAM correction jumps (`map_render.png` / `.json`). |
 | `amcl_shadow.launch.py` | Nav2 AMCL in SHADOW on a saved map (`config/real_car/amcl_shadow_real.yaml`, team model A0): no TF, own frame `amcl_map`, output `/amcl_shadow/pose`; seed pose with covariance; `bag:=` = offline replay (refused in domain 42 / with a car stack). |
+| `reactive_driver.py` | AUTO driver (2 Dec): wall following (default) or follow-the-gap on `/scan` -> `/exploration/drive` only, 20 Hz, speed only in mux AUTO_ACTIVE (ramped), per-side steering limits, the mux's own swept-path check picks the steering, dead end / walls lost = latched stop. `--replay <run folder>` = what it would have commanded on a recorded run; `--self-test` = synthetic scans + closed-loop laps. |
 | `ekf_r_nis.py` | Offline (23 Nov eve): measurement R from steady cruise (VESC / RF2O vx) and the NIS of the C1 shadow EKF replay. |
 
 ## Rules

@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""Reactive driver (Moatasem, 2 Dec; mapping plan option B): wall following (default) or follow-the-gap on /scan ->
+/exploration/drive (AckermannDriveStamped) for physical_drive_mux AUTO. Never /drive, /commands/*, TF or the map.
+
+Per tick (publish_hz, default 20 Hz >= the 10 Hz rule for the 250 ms VESC timeout):
+1. desired steering from the latest scan:
+   wall: a line is fitted (total least squares, one trim pass) to each side's returns (bearing side_min_deg ..
+     side_max_deg, |y| <= lane_width_m, x <= fit_x_max_m, base_link frame = rear axle). The lane centre at
+     lookahead_m ahead = the middle of both wall lines there, or one wall line shifted by wall_distance_m (follow:
+     both | left | right; with both, a side not seen falls back to the other). Pure pursuit to that point:
+     delta = atan(wheelbase * 2 y / (L^2 + y^2)).
+   gap: follow-the-gap inside +/- gap_fov_deg: a no-return is NOT free space (unknown = blocked, the mux's rule),
+     ranges capped at gap_max_range_m, a bubble of gap_bubble_m around the nearest return is blocked, the widest run
+     of beams > gap_min_range_m wins; pure pursuit to its middle beam.
+   Then steer_rate_rad_s limits the change of the desired value.
+2. the SAME swept-path check the mux runs in AUTO (physical_path_guard.swept_path_guard: body + 8 cm along 0.8 m of
+   the arc; a measured return inside = obstacle; no-return rays inside = unknown, > 2 cm unknown width = refused):
+   the desired steering first, then candidates steer_step_rad apart within +/- guard_search_rad (nearest first): the
+   first full PASS is commanded. None passes: the nearest one without a MEASURED obstacle (only unknowns: the mux
+   decides, it latches STOP on it). Every candidate in the whole steering range has a measured obstacle = DEAD_END.
+3. clamp to the per-side limits (+ = left): max_steer_left_rad, max_steer_right_rad.
+4. speed: 0 unless /control/status says AUTO_ACTIVE (fresh < status_ttl_s); from AUTO_ACTIVE on it ramps at
+   accel_mps2 to speed_mps. DEAD_END, WALLS_LOST (wall mode, no wall on either side) or NO_GAP latch speed 0 until
+   the mux leaves AUTO_ACTIVE (operator re-arms). A scan older than scan_ttl_s = speed 0 (SCAN_STALE).
+Status: /reactive_driver/status (JSON String): mode, mux mode, desired / commanded steer, selection, guard reason,
+wall fits, latch.
+
+  python3 reactive_driver.py [--ros-args -p mode:=gap -p speed_mps:=0.3 ...]       node (with the AUTO stack)
+  python3 reactive_driver.py --replay <run folder> [--out DIR] [--mode wall|gap]  what it would have commanded on a
+                                                                                   recorded run (offline, no ROS graph)
+  python3 reactive_driver.py --self-test                                           synthetic scans + closed-loop laps
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+GUARD_SRC = REPO / 'src' / 'f1tenth_bringup' / 'scripts'
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(GUARD_SRC))
+from physical_path_guard import LIDAR_X_M, WHEELBASE_M, swept_path_guard  # noqa: E402  (the mux's own check)
+
+MEASURED = 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+# Values given by Moatasem (2 Dec): speed 0.3, per-side limits 0.349 / 0.315 (T3 table ends), lane 1.0-1.2 m (1.1).
+# accel_mps2 = vehicle_params runner.ramp_accel_mps2; steer_rate_rad_s = ps4_teleop.yaml steer_rate_rad_s.
+# The rest are this driver's own starting values (tuned on synthetic tracks; first real check = --replay).
+DEFAULTS = dict(
+    mode='wall', follow='both', speed_mps=0.3, accel_mps2=0.5,
+    max_steer_left_rad=0.349, max_steer_right_rad=0.315,
+    lane_width_m=1.1, wall_distance_m=0.55, lookahead_m=0.8,
+    side_min_deg=20.0, side_max_deg=110.0, fit_x_max_m=1.4, min_wall_points=12,
+    gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
+    steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
+    publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
+)
+LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
+SPEED_CEILING = 1.5      # = mux MAX_SPEED_CEILING; the mux cap is the real limit
+STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
+
+
+def validate(p):
+    """Parameter dict -> SimpleNamespace; ValueError naming the bad one."""
+    q = dict(DEFAULTS)
+    q.update(p)
+    if q['mode'] not in ('wall', 'gap'):
+        raise ValueError('mode must be wall or gap, got %r' % q['mode'])
+    if q['follow'] not in ('both', 'left', 'right'):
+        raise ValueError('follow must be both, left or right, got %r' % q['follow'])
+    for k, lo, hi in (('speed_mps', 0.0, SPEED_CEILING), ('max_steer_left_rad', 0.0, STEER_CEILING),
+                      ('max_steer_right_rad', 0.0, STEER_CEILING), ('lane_width_m', 0.4, 3.0),
+                      ('wall_distance_m', 0.15, 1.5), ('lookahead_m', 0.3, 3.0), ('accel_mps2', 0.05, 3.0),
+                      ('steer_rate_rad_s', 0.1, 10.0), ('guard_search_rad', 0.0, 0.4), ('steer_step_rad', 0.005, 0.1),
+                      ('publish_hz', 10.0, 50.0), ('gap_bubble_m', 0.0, 1.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and lo < v <= hi) and not (k == 'guard_search_rad' and v == 0.0):
+            raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
+    if q['wall_distance_m'] > q['lane_width_m']:
+        raise ValueError('wall_distance_m %.2f > lane_width_m %.2f' % (q['wall_distance_m'], q['lane_width_m']))
+    return SimpleNamespace(**q)
+
+
+# ---------------------------------------------------------------- scan helpers (pure)
+
+def scan_arrays(scan):
+    """-> (angles rad, ranges with every invalid return = inf). Valid = finite, > range_min, <= range_max."""
+    r = np.asarray(scan.ranges, dtype=np.float64)
+    a = float(scan.angle_min) + float(scan.angle_increment) * np.arange(r.size)
+    ok = np.isfinite(r) & (r > float(scan.range_min)) & (r <= float(scan.range_max)) & (r > 0.0)
+    return a, np.where(ok, r, np.inf)
+
+
+def fit_wall(x, y, p):
+    """Total least squares line through (x, y), one trim pass (|residual| > 8 cm dropped). -> dict or None.
+    y_at(L) = the wall's y at x = L; angle = wall direction (forward-pointing), deg."""
+    if x.size < p.min_wall_points:
+        return None
+    for _ in range(2):
+        cx, cy = float(np.mean(x)), float(np.mean(y))
+        cov = np.cov(np.vstack([x - cx, y - cy]))
+        w, v = np.linalg.eigh(cov)
+        dx, dy = float(v[0, 1]), float(v[1, 1])           # principal direction
+        if dx < 0:
+            dx, dy = -dx, -dy
+        res = np.abs((x - cx) * (-dy) + (y - cy) * dx)
+        keep = res <= 0.08
+        if keep.all() or keep.sum() < p.min_wall_points:
+            break
+        x, y = x[keep], y[keep]
+    if dx < math.cos(math.radians(60.0)):                 # wall more than 60 deg off the car axis: not a side wall
+        return None
+    return dict(cx=cx, cy=cy, dx=dx, dy=dy, n=int(x.size), angle_deg=math.degrees(math.atan2(dy, dx)),
+                rms=float(np.sqrt(np.mean(res[keep] ** 2))) if keep.any() else 0.0)
+
+
+def wall_y_at(w, L):
+    return w['cy'] + (L - w['cx']) * w['dy'] / w['dx']
+
+
+def pursuit_steer(x, y):
+    """Rear-axle pure pursuit to (x, y) in base_link: curvature 2y / d^2."""
+    d2 = x * x + y * y
+    return math.atan(WHEELBASE_M * 2.0 * y / d2) if d2 > 1e-6 else 0.0
+
+
+def wall_desired(a, r, p):
+    """-> (desired steer or None, info). Points in base_link (laser at x = LIDAR_X_M, yaw 0)."""
+    fin = np.isfinite(r)
+    rf = np.where(fin, r, 0.0)
+    xs, ys = LIDAR_X_M + rf * np.cos(a), rf * np.sin(a)
+    deg = np.degrees(a)
+    walls = {}
+    for side, s in (('left', 1.0), ('right', -1.0)):
+        m = fin & (s * deg >= p.side_min_deg) & (s * deg <= p.side_max_deg) & (s * ys > 0.05) & \
+            (s * ys <= p.lane_width_m) & (xs <= p.fit_x_max_m) & (xs >= -0.2)
+        walls[side] = fit_wall(xs[m], ys[m], p)
+    L = p.lookahead_m
+    use = [s for s in ('left', 'right') if walls[s] is not None and p.follow in ('both', s)]
+    if p.follow != 'both' and not use:
+        use = [s for s in ('left', 'right') if walls[s] is not None]      # the followed side lost: the other one
+    info = dict(left=None if walls['left'] is None else dict(n=walls['left']['n'], y_L=round(wall_y_at(walls['left'], L), 3),
+                                                            angle_deg=round(walls['left']['angle_deg'], 1)),
+                right=None if walls['right'] is None else dict(n=walls['right']['n'],
+                                                              y_L=round(wall_y_at(walls['right'], L), 3),
+                                                              angle_deg=round(walls['right']['angle_deg'], 1)))
+    if not use:
+        return None, dict(info, reason='WALLS_LOST')
+    if len(use) == 2:
+        yc = 0.5 * (wall_y_at(walls['left'], L) + wall_y_at(walls['right'], L))
+        how = 'both'
+    else:
+        s = use[0]
+        w = walls[s]
+        yc = wall_y_at(w, L) - (1.0 if s == 'left' else -1.0) * p.wall_distance_m / w['dx']
+        how = s
+    info.update(reason='WALL_' + how.upper(), target_y=round(yc, 3))
+    return pursuit_steer(L, yc), info
+
+
+def gap_desired(a, r, p):
+    """Follow-the-gap. Unknown (inf) = blocked. -> (desired steer or None, info)."""
+    m = np.abs(a) <= math.radians(p.gap_fov_deg)
+    aa, rr = a[m], np.where(np.isfinite(r[m]), np.minimum(r[m], p.gap_max_range_m), 0.0)
+    if aa.size < 10 or not (rr > 0).any():
+        return None, dict(reason='NO_GAP')
+    known = np.where(rr > 0)[0]
+    i0 = int(known[np.argmin(rr[known])])
+    d0 = float(rr[i0])
+    if d0 > 1e-3 and p.gap_bubble_m > 0:
+        half = math.asin(min(1.0, p.gap_bubble_m / d0)) if d0 > p.gap_bubble_m else math.pi
+        rr = np.where(np.abs(aa - aa[i0]) <= half, 0.0, rr)
+    free = rr > p.gap_min_range_m
+    best, cur = None, None
+    for i, f in enumerate(free):
+        if f and cur is None:
+            cur = i
+        if (not f or i == free.size - 1) and cur is not None:
+            end = i if f else i - 1
+            if best is None or end - cur > best[1] - best[0]:
+                best = (cur, end)
+            cur = None
+    if best is None:
+        return None, dict(reason='NO_GAP', nearest_m=round(d0, 3))
+    k = (best[0] + best[1]) // 2
+    tr = min(float(rr[k]), p.lookahead_m * 1.5)
+    x, y = LIDAR_X_M + tr * math.cos(aa[k]), tr * math.sin(aa[k])
+    return pursuit_steer(x, y), dict(reason='GAP', gap_deg=[round(math.degrees(aa[best[0]]), 1),
+                                                          round(math.degrees(aa[best[1]]), 1)],
+                                     target_deg=round(math.degrees(aa[k]), 1), nearest_m=round(d0, 3))
+
+
+def clamp(d, p):
+    return max(-p.max_steer_right_rad, min(p.max_steer_left_rad, d))
+
+
+def candidates(d0, p, full=False):
+    """Steering values to check, nearest to d0 first: within +/- guard_search_rad, or the whole range (full)."""
+    lo, hi = -p.max_steer_right_rad, p.max_steer_left_rad
+    n = int(math.floor((hi - lo) / p.steer_step_rad + 1e-9))
+    grid = [lo + i * p.steer_step_rad for i in range(n + 1)] + [hi]
+    near = [g for g in grid if full or abs(g - d0) <= p.guard_search_rad + 1e-9]
+    near = sorted(set(round(g, 6) for g in near) - {round(d0, 6)}, key=lambda g: (abs(g - d0), g))
+    return [d0] + near
+
+
+def select(scan, speed, d0, p, guard=swept_path_guard):
+    """Guard-aware steering choice. -> (steer, selection, guard result of the chosen steer, checks made)."""
+    tried, first_unknown = set(), None
+    checks = 0
+    for full in (False, True):
+        for d in candidates(d0, p, full):
+            if round(d, 6) in tried:
+                continue
+            tried.add(round(d, 6))
+            g = guard(scan, speed, d)
+            checks += 1
+            if g.get('ready'):
+                return d, ('GUARD_PASS' if abs(d - d0) < 1e-9 else 'GUARD_PASS_SHIFTED'), g, checks
+            if first_unknown is None and g.get('reason') != MEASURED and 'nearest_obstacle_m' in g \
+                    and g.get('relevant_ray_count') is not None:
+                first_unknown = (d, g)
+        if first_unknown is not None:
+            return first_unknown[0], 'UNKNOWN_ONLY', first_unknown[1], checks
+    g0 = guard(scan, speed, d0)
+    return d0, 'DEAD_END', g0, checks + 1
+
+
+class Driver:
+    """The decision logic without ROS (node, replay and self-test use the same object)."""
+
+    def __init__(self, params):
+        self.p = validate(params)
+        self.prev = 0.0
+        self.prev_t = None
+        self.latch = None
+        self.active_since = None
+
+    def decide(self, scan, now, mux_mode=None, mux_fresh=True):
+        p = self.p
+        a, r = scan_arrays(scan)
+        if p.mode == 'wall':
+            d_raw, info = wall_desired(a, r, p)
+        else:
+            d_raw, info = gap_desired(a, r, p)
+        dt = 0.0 if self.prev_t is None else max(0.0, now - self.prev_t)
+        self.prev_t = now
+        stop = info['reason'] if d_raw is None else None
+        d_raw = self.prev if d_raw is None else d_raw
+        step = p.steer_rate_rad_s * dt if dt > 0 else float('inf')
+        d0 = clamp(self.prev + max(-step, min(step, d_raw - self.prev)), p)
+        steer, sel, g, checks = select(scan, p.speed_mps, d0, p)
+        steer = clamp(steer, p)
+        if sel == 'DEAD_END':
+            stop = 'DEAD_END'
+        self.prev = d0
+        active = mux_fresh and mux_mode == 'AUTO_ACTIVE'
+        if not active:
+            self.latch, self.active_since = None, None
+        elif self.active_since is None:
+            self.active_since = now
+        if active and stop in LATCHING and self.latch is None:
+            self.latch = stop
+        if not active or self.latch:
+            speed = 0.0
+        else:
+            speed = min(p.speed_mps, p.accel_mps2 * (now - self.active_since))
+        return dict(speed=speed, steer=steer, desired=d0, raw=d_raw, selection=sel, stop=stop, latch=self.latch,
+                    guard=g.get('reason'), guard_checks=checks, info=info, active=active)
+
+
+# ---------------------------------------------------------------- synthetic world (self-test)
+
+def raycast(segs, pose, n=1440, fov=(-135.75, 134.25), rmax=30.0):
+    """LaserScan-like object for a laser at base pose (x, y, yaw) + LIDAR_X_M, walls = segments (M, 4)."""
+    x, y, th = pose
+    ox, oy = x + LIDAR_X_M * math.cos(th), y + LIDAR_X_M * math.sin(th)
+    inc = 2.0 * math.pi / n
+    ang = -math.pi + inc * np.arange(n)
+    dx, dy = np.cos(th + ang)[:, None], np.sin(th + ang)[:, None]
+    P, E = segs[:, :2], segs[:, 2:] - segs[:, :2]
+    wx, wy = P[:, 0] - ox, P[:, 1] - oy
+    den = dx * E[:, 1] - dy * E[:, 0]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = (wx * E[:, 1] - wy * E[:, 0]) / den
+        u = (wx * dy - wy * dx) / den
+    hit = (np.abs(den) > 1e-12) & (t > 1e-6) & (u >= 0) & (u <= 1)
+    r = np.where(hit, t, np.inf).min(axis=1, initial=np.inf)
+    deg = np.degrees(ang)
+    r[(deg < fov[0]) | (deg > fov[1]) | (r > rmax)] = np.inf
+    return SimpleNamespace(angle_min=-math.pi, angle_increment=inc, range_min=0.0, range_max=100.0,
+                           ranges=r.tolist())
+
+
+def arc(cx, cy, R, a0, a1, step_deg=5.0):
+    n = max(2, int(abs(math.degrees(a1 - a0)) / step_deg) + 1)
+    t = np.linspace(a0, a1, n)
+    return list(zip(cx + R * np.cos(t), cy + R * np.sin(t)))
+
+
+def poly(points):
+    return [(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1]) for i in range(len(points) - 1)]
+
+
+def oval(S=3.0, R=1.2, W=1.1):
+    """Counter-clockwise oval: bottom straight y=0 (x 0..S, +x), left turns around (S, R) and (0, R).
+    -> (segments, centreline offset function)."""
+    segs = []
+    for off in (-W / 2, W / 2):                    # outer (-), inner (+) relative to the centreline, left = inside
+        Rr = R - off
+        pts = [(0.0, off), (S, off)] + arc(S, R, Rr, -math.pi / 2, math.pi / 2)[1:] + [(0.0, 2 * R - off)] + \
+            arc(0.0, R, Rr, math.pi / 2, 1.5 * math.pi)[1:]
+        segs += poly(pts)
+
+    def offset(x, y):
+        if 0.0 <= x <= S:
+            return R - abs(y - R)                  # + = inside (left of travel)
+        cx = S if x > S else 0.0
+        return R - math.hypot(x - cx, y - R)       # + = inside (left of travel)
+    return np.array(segs), offset
+
+
+def simulate(drv, segs, offset, pose, laps_m, v=0.3, dt=0.05, mirror=False):
+    """Kinematic bicycle (rear axle), mux always AUTO_ACTIVE. -> (max |offset|, path m, stop or None, steps)."""
+    x, y, th = pose
+    s, worst, t = 0.0, 0.0, 0.0
+    while s < laps_m:
+        sc = raycast(segs, (x, y, th))
+        if mirror:                                  # mirrored world: reverse the beam order (left <-> right)
+            r = sc.ranges
+            sc.ranges = [r[0]] + r[:0:-1]
+        out = drv.decide(sc, t, 'AUTO_ACTIVE')
+        if out['latch']:
+            return worst, s, out['latch'], out
+        d = -out['steer'] if mirror else out['steer']
+        vv = out['speed']
+        x += vv * math.cos(th) * dt
+        y += vv * math.sin(th) * dt
+        th += vv / WHEELBASE_M * math.tan(d) * dt
+        s += vv * dt
+        t += dt
+        worst = max(worst, abs(offset(x, y)))
+    return worst, s, None, out
+
+
+def self_test():
+    import params as vp
+    pv = vp.load()
+    assert abs(float(vp.get(pv, 'vehicle.wheelbase_m')) - WHEELBASE_M) < 1e-9, 'guard wheelbase != vehicle_params'
+    assert abs(float(vp.get(pv, 'lidar.x_m')) - LIDAR_X_M) < 1e-9, 'guard laser x != vehicle_params'
+    p0 = validate({})
+    assert (p0.max_steer_left_rad, p0.max_steer_right_rad, p0.speed_mps) == (0.349, 0.315, 0.3)
+    for bad in (dict(mode='x'), dict(follow='up'), dict(speed_mps=0.0), dict(max_steer_left_rad=0.41),
+                dict(wall_distance_m=1.2, lane_width_m=1.1), dict(publish_hz=5.0)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % bad)
+    assert abs(clamp(0.5, p0) - 0.349) < 1e-12 and abs(clamp(-0.5, p0) + 0.315) < 1e-12
+    c = candidates(0.0, p0)
+    assert c[0] == 0.0 and all(abs(x) <= 0.1 + 1e-9 for x in c) and len(c) == 9, c
+    cf = candidates(0.0, p0, full=True)
+    assert min(cf) == -0.315 and max(cf) == 0.349, (min(cf), max(cf))
+
+    W = 1.1
+    corr = np.array(poly([(-2.0, W / 2), (10.0, W / 2)]) + poly([(-2.0, -W / 2), (10.0, -W / 2)]) +
+                    poly([(10.0, -W / 2), (10.0, W / 2)]))      # far end wall 9.8 m ahead (a hall wall)
+    rows = []
+    for mode in ('wall', 'gap'):
+        d = Driver(dict(mode=mode))
+        o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 0.0, 'AUTO_ACTIVE')
+        assert abs(o['steer']) < 0.03 and o['selection'] == 'GUARD_PASS' and o['stop'] is None, (mode, o)
+        rows.append('%s straight centred %+.3f' % (mode, o['steer']))
+    d = Driver({})
+    o = d.decide(raycast(corr, (0.0, -0.2, 0.0)), 0.0, 'AUTO_ACTIVE')     # 0.2 m right of centre -> steer left
+    assert o['steer'] > 0.05, o
+    d = Driver({})
+    o = d.decide(raycast(corr, (0.0, 0.0, math.radians(10))), 0.0, 'AUTO_ACTIVE')   # pointing left -> steer right
+    assert o['steer'] < -0.05, o
+    d = Driver(dict(follow='left'))
+    o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 0.0, 'AUTO_ACTIVE')
+    assert abs(o['steer']) < 0.03 and o['info']['reason'] == 'WALL_LEFT', o
+    # corners: oval R 1.2, car at the start of the left arc
+    segs, off = oval()
+    for mode in ('wall', 'gap'):
+        o = Driver(dict(mode=mode)).decide(raycast(segs, (3.2, 0.0, 0.1)), 0.0, 'AUTO_ACTIVE')
+        assert o['steer'] > 0.08, (mode, o)
+        mo = raycast(segs, (3.2, 0.0, 0.1))
+        mo.ranges = [mo.ranges[0]] + mo.ranges[:0:-1]                 # mirrored = right corner
+        o = Driver(dict(mode=mode)).decide(mo, 0.0, 'AUTO_ACTIVE')
+        assert o['steer'] < -0.08, (mode, o)
+        rows.append('%s corner R1.2 entry: left %+.3f / right (mirror) %+.3f' % (
+            mode, Driver(dict(mode=mode)).decide(raycast(segs, (3.2, 0.0, 0.1)), 0.0, 'AUTO_ACTIVE')['steer'],
+            o['steer']))
+    # dead end: wall across the corridor 0.9 m ahead of the laser -> stop, latched while AUTO_ACTIVE
+    dead = np.vstack([corr, np.array(poly([(LIDAR_X_M + 0.9, -W / 2), (LIDAR_X_M + 0.9, W / 2)]))])
+    for mode in ('wall', 'gap'):
+        d = Driver(dict(mode=mode))
+        o = d.decide(raycast(dead, (0.0, 0.0, 0.0)), 1.0, 'AUTO_ACTIVE')
+        assert o['stop'] == 'DEAD_END' and o['latch'] == 'DEAD_END' and o['speed'] == 0.0, (mode, o)
+        o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 1.1, 'AUTO_ACTIVE')     # cleared: stays latched
+        assert o['latch'] == 'DEAD_END' and o['speed'] == 0.0, o
+        o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 1.2, 'STOP')            # operator re-arm resets
+        assert o['latch'] is None and o['speed'] == 0.0
+        o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 1.3, 'AUTO_ACTIVE')
+        o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 1.5, 'AUTO_ACTIVE')
+        assert abs(o['speed'] - 0.1) < 1e-9, o                                 # ramp 0.5 m/s^2 x 0.2 s
+    # speed only in AUTO_ACTIVE with a fresh status; walls lost latches
+    d = Driver({})
+    assert d.decide(raycast(corr, (0, 0, 0)), 0.0, 'AUTO_READY')['speed'] == 0.0
+    assert d.decide(raycast(corr, (0, 0, 0)), 0.1, 'AUTO_ACTIVE', mux_fresh=False)['speed'] == 0.0
+    o = d.decide(raycast(np.zeros((0, 4)), (0, 0, 0)), 0.2, 'AUTO_ACTIVE')
+    assert o['latch'] == 'WALLS_LOST' and o['speed'] == 0.0, o
+    # unknown ahead (open end, no return) but no measured obstacle: never a DEAD_END; the mux decides
+    openend = np.array(poly([(-2.0, W / 2), (1.0, W / 2)]) + poly([(-2.0, -W / 2), (1.0, -W / 2)]))
+    o = Driver({}).decide(raycast(openend, (0.0, 0.0, 0.0)), 0.0, 'AUTO_ACTIVE')
+    assert o['stop'] is None and o['selection'] in ('UNKNOWN_ONLY', 'GUARD_PASS', 'GUARD_PASS_SHIFTED'), o
+    # per-side limits hold even when the geometry asks for more
+    tight = oval(R=0.6)[0]
+    o = Driver({}).decide(raycast(tight, (3.2, 0.0, 0.0)), 0.0, 'AUTO_ACTIVE')
+    assert -0.315 - 1e-9 <= o['steer'] <= 0.349 + 1e-9, o
+    # closed loop: one full lap each way on the oval (lane 1.1, corners R 1.2), both modes
+    lap = 2 * 3.0 + 2 * math.pi * 1.2
+    t0 = time.monotonic()
+    for mode in ('wall', 'gap'):
+        for mirror in (False, True):
+            worst, s, stop, last = simulate(Driver(dict(mode=mode)), segs, off, (0.5, 0.0, 0.0), lap,
+                                            dt=0.1, mirror=mirror)
+            assert stop is None and s >= lap - 0.05, (mode, mirror, stop, s, last)
+            assert worst < 0.25, (mode, mirror, worst)
+            rows.append('%s lap %s: %.1f m, max |offset from centreline| %.3f m' % (
+                mode, 'clockwise (right turns)' if mirror else 'counter-clockwise (left turns)', s, worst))
+    print('\n'.join('  ' + r for r in rows))
+    print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad; bad values refused), clamp, candidate '
+          'order; straight corridor ~0 (wall, gap), offset / heading corrected, follow left; left and right '
+          'corners R 1.2 steer the right way; dead end -> DEAD_END stop, latched until the mux leaves AUTO_ACTIVE, '
+          'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
+          'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes '
+          '(%.0f s). No ROS node started.' % (time.monotonic() - t0))
+
+
+# ---------------------------------------------------------------- replay on a recorded run
+
+def parse_sets(items):
+    """--set k=v pairs -> dict with the DEFAULTS types."""
+    out = {}
+    for it in items or []:
+        k, _, v = it.partition('=')
+        if k not in DEFAULTS:
+            raise SystemExit('--set %s: unknown parameter (known: %s)' % (k, ', '.join(DEFAULTS)))
+        out[k] = type(DEFAULTS[k])(v)
+    return out
+
+
+def replay(folder, out, mode=None, every=1, sets=None):
+    import bisect
+    import csv
+    import analyze as A
+    folder = Path(folder).expanduser()
+    bag = folder / 'bag' if (folder / 'bag' / 'metadata.yaml').exists() else folder
+    data = A.read_bag(bag)
+    scans = data.get('/scan') or []
+    if not scans:
+        raise SystemExit('no /scan in %s' % bag)
+    man = data.get('/manual/drive') or []
+    mt = [t for t, _ in man]
+    params = dict(sets or {})
+    if mode is not None:
+        params['mode'] = mode
+    drv = Driver(params)
+    out = Path(out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    rows, t0 = [], scans[0][0]
+    for t, sc in scans[::every]:
+        i = bisect.bisect_right(mt, t) - 1
+        tv, ts = (man[i][1].drive.speed, man[i][1].drive.steering_angle) if i >= 0 else (0.0, 0.0)
+        o = drv.decide(sc, t, 'AUTO_ACTIVE')
+        drv.latch = None                              # replay: show every decision, never latch
+        tg = swept_path_guard(sc, max(0.0, tv), ts)['reason'] if tv > 0.05 else ''
+        rows.append(dict(t=round(t - t0, 3), teleop_speed=round(tv, 3), teleop_steer=round(ts, 4),
+                         driver_desired=round(o['desired'], 4), driver_steer=round(o['steer'], 4),
+                         selection=o['selection'], driver_guard=o['guard'], stop=o['stop'] or '',
+                         teleop_guard=tg, reason=o['info'].get('reason'), checks=o['guard_checks']))
+    with open(out / 'reactive_replay.csv', 'w', newline='') as fp:
+        w = csv.DictWriter(fp, list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    moving = [r for r in rows if r['teleop_speed'] > 0.05]
+    err = [r['driver_steer'] - r['teleop_steer'] for r in moving]
+    count = {}
+    for r in moving:
+        count[r['selection']] = count.get(r['selection'], 0) + 1
+    tcount = {}
+    for r in moving:
+        tcount[r['teleop_guard']] = tcount.get(r['teleop_guard'], 0) + 1
+    summ = dict(folder=str(folder), mode=drv.p.mode, params=vars(drv.p), scans=len(rows), moving_scans=len(moving),
+                steer_mae_vs_teleop_rad=round(float(np.mean(np.abs(err))), 4) if err else None,
+                steer_corr_vs_teleop=round(float(np.corrcoef([r['driver_steer'] for r in moving],
+                                                             [r['teleop_steer'] for r in moving])[0, 1]), 3)
+                if len(moving) > 2 else None,
+                driver_selection_while_moving=count, teleop_command_guard_while_moving=tcount,
+                dead_end_while_moving=sum(1 for r in moving if r['stop'] == 'DEAD_END'),
+                walls_lost_while_moving=sum(1 for r in moving if r['stop'] in ('WALLS_LOST', 'NO_GAP')))
+    (out / 'reactive_replay.json').write_text(json.dumps(summ, indent=1, default=str))
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        fig, (ax, bx) = plt.subplots(2, 1, figsize=(13, 6.5), sharex=True, gridspec_kw=dict(height_ratios=[3, 1]))
+        T = [r['t'] for r in rows]
+        ax.plot(T, [r['teleop_steer'] for r in rows], '-', color='0.4', lw=1.2, label='teleop command (PS4, recorded)')
+        ax.plot(T, [r['driver_desired'] for r in rows], '-', color='tab:blue', lw=0.8, alpha=0.6,
+                label='driver desired (%s)' % drv.p.mode)
+        ax.plot(T, [r['driver_steer'] for r in rows], '-', color='tab:orange', lw=1.2,
+                label='driver commanded (after guard choice)')
+        ax.axhline(drv.p.max_steer_left_rad, ls=':', color='k', lw=0.8)
+        ax.axhline(-drv.p.max_steer_right_rad, ls=':', color='k', lw=0.8)
+        ax.set_ylabel('steering rad (+ = left)')
+        ax.legend(loc='upper right', fontsize=8)
+        ax.grid(alpha=0.3)
+        ax.set_title('%s: reactive driver replay (%s%s), MAE vs teleop %s rad, corr %s while moving' % (
+            folder.name[:15], drv.p.mode, ''.join(', %s=%s' % kv for kv in sorted((sets or {}).items())),
+            summ['steer_mae_vs_teleop_rad'], summ['steer_corr_vs_teleop']), fontsize=9)
+        cat = {'GUARD_PASS': 0, 'GUARD_PASS_SHIFTED': 1, 'UNKNOWN_ONLY': 2, 'DEAD_END': 3}
+        bx.scatter(T, [cat.get(r['selection'], 3) for r in rows], s=3,
+                   c=['tab:green' if r['selection'].startswith('GUARD_PASS') else 'tab:red' for r in rows])
+        bx.scatter(T, [-1 if r['teleop_guard'].startswith('SWEEP_PRECONDITION') else -2 if r['teleop_guard'] else -3
+                       for r in rows], s=3, color='0.4')
+        bx.set_yticks([-2, -1, 0, 1, 2, 3])
+        bx.set_yticklabels(['teleop: guard fail', 'teleop: guard pass', 'PASS', 'PASS shifted', 'unknown only',
+                            'DEAD END'], fontsize=7)
+        bx.set_ylim(-2.5, 3.5)
+        bx.set_xlabel('time since bag start (s)')
+        bx.grid(alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(out / 'reactive_replay.png', dpi=110)
+        plt.close(fig)
+    except ImportError:
+        pass
+    return summ
+
+
+# ---------------------------------------------------------------- ROS node
+
+def main_node():
+    import rclpy
+    from ackermann_msgs.msg import AckermannDriveStamped
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import String
+
+    class ReactiveDriver(Node):
+        def __init__(self):
+            super().__init__('reactive_driver')
+            vals = {}
+            for k, v in DEFAULTS.items():
+                self.declare_parameter(k, v)
+                vals[k] = self.get_parameter(k).value
+            self.drv = Driver(vals)
+            self.scan, self.scan_at, self.mux, self.mux_at = None, None, None, None
+            self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
+            self.st_pub = self.create_publisher(String, '/reactive_driver/status', 10)
+            self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
+            self.create_subscription(String, '/control/status', self.on_status, 10)
+            self.create_timer(1.0 / self.drv.p.publish_hz, self.tick)
+            self.get_logger().warn(
+                'reactive_driver %s -> /exploration/drive at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
+                '%.3f / right %.3f rad, lane %.2f m, lookahead %.2f m. Not a safety system: the mux gates, the '
+                'PS4 hold and the physical cutoff stay in charge.' % (
+                    self.drv.p.mode, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
+                    self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.lookahead_m))
+
+        def on_scan(self, msg):
+            self.scan, self.scan_at = msg, time.monotonic()
+
+        def on_status(self, msg):
+            try:
+                self.mux = json.loads(msg.data)
+            except ValueError:
+                return
+            self.mux_at = time.monotonic()
+
+        def tick(self):
+            now = time.monotonic()
+            mux_mode = (self.mux or {}).get('mode')
+            fresh = self.mux_at is not None and now - self.mux_at < self.drv.p.status_ttl_s
+            out = AckermannDriveStamped()
+            out.header.stamp = self.get_clock().now().to_msg()
+            out.header.frame_id = 'base_link'
+            if self.scan is None or now - self.scan_at >= self.drv.p.scan_ttl_s:
+                st = dict(stop='SCAN_STALE', speed=0.0, steer=0.0)
+                self.drv.latch, self.drv.active_since = None, None
+            else:
+                t_c = time.perf_counter()
+                st = self.drv.decide(self.scan, now, mux_mode, fresh)
+                st['compute_ms'] = round(1000.0 * (time.perf_counter() - t_c), 1)
+            out.drive.speed = float(st['speed'])
+            out.drive.steering_angle = float(st['steer'])
+            self.pub.publish(out)
+            st.update(mux_mode=mux_mode, mux_fresh=fresh, mode=self.drv.p.mode, speed_param=self.drv.p.speed_mps,
+                      limits=[self.drv.p.max_steer_left_rad, -self.drv.p.max_steer_right_rad])
+            self.st_pub.publish(String(data=json.dumps(st, default=str)))
+
+    rclpy.init()
+    node = ReactiveDriver()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            z = AckermannDriveStamped()
+            for _ in range(3):
+                node.pub.publish(z)
+                time.sleep(0.02)
+        except Exception:  # noqa: BLE001
+            pass
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def main():
+    if '--self-test' in sys.argv:
+        self_test()
+        return 0
+    if '--replay' in sys.argv:
+        ap = argparse.ArgumentParser()
+        ap.add_argument('--replay', required=True)
+        ap.add_argument('--out')
+        ap.add_argument('--mode', choices=['wall', 'gap'])
+        ap.add_argument('--every', type=int, default=1, help='use every Nth scan (default all)')
+        ap.add_argument('--set', action='append', metavar='K=V', help='driver parameter for this replay (repeatable)')
+        a = ap.parse_args()
+        out = a.out or str(Path(a.replay).expanduser().parent / ('reactive_replay_' + Path(a.replay).name[:15]))
+        s = replay(a.replay, out, a.mode, a.every, parse_sets(a.set))
+        print(json.dumps({k: v for k, v in s.items() if k != 'params'}, indent=1))
+        print('-> %s/reactive_replay.png / .csv / .json' % out)
+        return 0
+    main_node()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
