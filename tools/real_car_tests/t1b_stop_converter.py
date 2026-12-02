@@ -25,6 +25,13 @@ are TEST-ONLY per-side piecewise-linear steering tables, flat [delta_rad, servo,
 with (0, servo_offset); left angles >= 0 rising, right angles <= 0 falling, servo monotonic outward and inside
 the driving clip. When given (both or neither), they replace the per-side gains; the command is clamped to
 the table's end angles. Empty (default) = per-side gains, as before.
+Backlash compensation (2 Dec, OFF by default): backlash_gap_servo (0 = off), backlash_k, backlash_reversal_threshold_servo.
+The steering direction is tracked in servo units on the uncompensated command u (+1 rising, -1 falling, 0 before the
+first move; it flips only after u came back more than the threshold from its extreme), and the output is
+u + direction x k x gap / 2, clamped to the driving clip. Stand 2 Dec: straight at 0.72 approached rising (from the
+left), 0.65 falling (from the right) -> gap 0.07 around 0.685; the gap to use comes from a ground measurement.
+
+  t1b_stop_converter.py --self-test
 """
 import argparse
 import json
@@ -40,10 +47,12 @@ METHODS = ('speed0', 'brake', 'current0')
 BRAKE_MAX_A = 10.0      # never above the T1b yaml brake_max
 HOLD_MAX_S = 5.0
 SERVO_OFFSET_MAX_DELTA = 0.05     # test override at most this far from the baseline offset
-SERVO_HARD_MIN = 0.40             # never below (Moatasem 2 Dec: 0.34 stalls against the left stop)
 SERVO_DRIVE_CLIP = (0.41, 0.95)   # NEW servo 2 Dec: stops 0.38 / 0.98, 90 % of the free range; = vehicle_params t2
 OLD_SERVO_CLIP = (0.10, 0.68)     # old servo (T2 19 Nov): self-test of the table logic on the old yaml tables only
-
+SERVO_HARD_MIN = 0.40             # never below (Moatasem 2 Dec: 0.34 stalls against the left stop)
+BACKLASH_GAP_MAX = 0.10           # servo units (stand 2 Dec: 0.07)
+BACKLASH_K_MAX = 1.0
+BACKLASH_THRESHOLD_RANGE = (0.001, 0.05)
 SERVO_GAIN_RANGE = (-1.2, -0.4)  # test gain override limits (baseline -0.50, T2 fit -0.87 / -1.06)
 STEER_TABLE_MAX_RAD = 0.40       # table angles never beyond the mux steer ceiling
 STALE_S = 0.2           # same order as the mux COMMAND_TTL (0.22 s)
@@ -114,6 +123,42 @@ def servo_command(offset, gain_left, gain_right, steer, tables=None, clip=None):
     else:
         servo = offset + (gain_left if steer > 0 else gain_right) * steer
     return min(clip[1], max(clip[0], servo))
+
+
+def validate_backlash(gap, k, threshold):
+    if not (math.isfinite(gap) and 0.0 <= gap <= BACKLASH_GAP_MAX):
+        raise ValueError('backlash_gap_servo %r must be in 0..%.2f (0 = off)' % (gap, BACKLASH_GAP_MAX))
+    if not (math.isfinite(k) and 0.0 <= k <= BACKLASH_K_MAX):
+        raise ValueError('backlash_k %r must be in 0..%.1f' % (k, BACKLASH_K_MAX))
+    lo, hi = BACKLASH_THRESHOLD_RANGE
+    if not (math.isfinite(threshold) and lo <= threshold <= hi):
+        raise ValueError('backlash_reversal_threshold_servo %r must be in %.3f..%.3f' % (threshold, lo, hi))
+
+
+class BacklashComp:
+    """Steering backlash compensation (2 Dec, OFF when gap or k is 0). step(u) -> u + dir x k x gap / 2, clamped to
+    the clip; dir = direction of the last servo movement larger than threshold (+1 rising, -1 falling, 0 none yet)."""
+
+    def __init__(self, gap, k, threshold, clip=None):
+        validate_backlash(gap, k, threshold)
+        clip = SERVO_DRIVE_CLIP if clip is None else clip
+        self.half, self.threshold, self.clip = k * gap / 2.0, threshold, clip
+        self.enabled = self.half > 0.0
+        self.dir, self.ref = 0, None
+
+    def step(self, u):
+        if not self.enabled:
+            return u
+        if self.ref is None:
+            self.ref = u
+        elif self.dir == 0:
+            if abs(u - self.ref) > self.threshold:
+                self.dir, self.ref = (1 if u > self.ref else -1), u
+        elif self.dir * (u - self.ref) > 0:
+            self.ref = u                                    # further in the same direction: new extreme
+        elif abs(u - self.ref) > self.threshold:
+            self.dir, self.ref = -self.dir, u               # reversal
+        return min(self.clip[1], max(self.clip[0], u + self.dir * self.half))
 
 
 class StopLogic:
@@ -315,6 +360,33 @@ def self_test():
     assert abs(servo_command(no, -0.5, -0.5, -0.30, nt) - 0.95) < 1e-12
     assert abs(servo_command(no, -0.5, -0.5, 0.40, nt) - 0.41) < 1e-12            # clamped at the table end
     assert abs(servo_command(no, -0.5, -0.5, -0.15, nt) - 0.8175) < 1e-9          # linear halfway right
+    assert float(pn['backlash_gap_servo']) == 0.0                                 # compensation OFF in the file
+    # Backlash compensation (2 Dec)
+    off_ = BacklashComp(0.0, 1.0, 0.005)
+    assert not off_.enabled and [off_.step(u) for u in (0.685, 0.5, 0.9)] == [0.685, 0.5, 0.9]   # off: unchanged
+    assert not BacklashComp(0.07, 0.0, 0.005).enabled
+    for bad in ((-0.01, 1.0, 0.005), (0.11, 1.0, 0.005), (0.07, 1.1, 0.005), (0.07, -0.1, 0.005),
+                (0.07, 1.0, 0.0005), (0.07, 1.0, 0.06), (float('nan'), 1.0, 0.005), (0.07, float('inf'), 0.005)):
+        try:
+            validate_backlash(*bad)
+        except ValueError:
+            continue
+        raise AssertionError('backlash %r accepted' % (bad,))
+    bc = BacklashComp(0.07, 1.0, 0.005)
+    assert bc.step(0.685) == 0.685 and bc.dir == 0                                # start: no direction yet
+    assert bc.step(0.688) == 0.688 and bc.dir == 0                                # within the threshold
+    assert abs(bc.step(0.70) - 0.735) < 1e-12 and bc.dir == 1                      # rising: + gap/2
+    assert abs(bc.step(0.80) - 0.835) < 1e-12                                     # further: same side
+    assert abs(bc.step(0.797) - 0.832) < 1e-12 and bc.dir == 1                     # back < threshold: no flip
+    assert abs(bc.step(0.79) - 0.755) < 1e-12 and bc.dir == -1                     # back > threshold: reversal
+    assert abs(bc.step(0.685) - 0.65) < 1e-12                                     # falling to the centre = 0.65 (stand)
+    assert abs(bc.step(0.70) - 0.735) < 1e-12 and bc.dir == 1                      # rising again
+    assert abs(bc.step(0.95) - 0.95) < 1e-12                                      # clamped at the clip, never past
+    assert abs(bc.step(0.43) - 0.41) < 1e-12 and bc.dir == -1                      # falling, clamped at 0.41
+    assert min(bc.step(u) for u in (0.41, 0.42, 0.41)) >= SERVO_HARD_MIN           # never below 0.40
+    half = BacklashComp(0.07, 0.5, 0.005)
+    half.step(0.685)
+    assert abs(half.step(0.70) - 0.7175) < 1e-12                                  # k scales the offset
     print('PASS: method/limit validation, drive pass-through, brake hold then release,')
     print('      current0, speed0, stale and non-finite /drive stop, servo_offset override limits,')
     print('      per-side servo gains (limits, T3 values), output clamp (old-servo logic on 0.10-0.68);')
@@ -322,7 +394,8 @@ def self_test():
     print('      28 Nov provisional teleop table (offset 0.36 allowed, linear to 0.10 / 0.68, clamp, needs its offset);')
     print('      1 Dec T2 table (offset 0.34, left end 0.25 -> 0.10, right -0.28 -> 0.56, clamp, needs its offset).')
     print('      2 Dec NEW servo: clip 0.41-0.95 = vehicle_params t2, >= 0.40, centre 0.685; old-servo tables refused;')
-    print('      provisional table +/-0.30 rad -> 0.41 / 0.95.')
+    print('      provisional table +/-0.30 rad -> 0.41 / 0.95; backlash compensation (off by default, direction')
+    print('      with threshold, k x gap / 2, clamped to the clip, bad parameters refused).')
     print('      No ROS imported.')
 
 
@@ -358,6 +431,9 @@ def main():
             self.declare_parameter('servo_gain_right', s_gain)
             self.declare_parameter('steer_table_left', Parameter.Type.DOUBLE_ARRAY)    # unset = per-side gains
             self.declare_parameter('steer_table_right', Parameter.Type.DOUBLE_ARRAY)
+            self.declare_parameter('backlash_gap_servo', 0.0)                  # 0 = compensation OFF (default)
+            self.declare_parameter('backlash_k', 1.0)
+            self.declare_parameter('backlash_reversal_threshold_servo', 0.005)
             method = str(self.get_parameter('method').value)
             brake_a = float(self.get_parameter('brake_current_a').value)
             hold_s = float(self.get_parameter('brake_hold_s').value)
@@ -388,6 +464,12 @@ def main():
                                parse_steer_table(raw['right'], 'right', self.servo_offset))
                 self.get_logger().warn('TEST steering TABLE (gains unused): left %s | right %s' % (
                     self.tables[0], self.tables[1]))
+            self.backlash = BacklashComp(float(self.get_parameter('backlash_gap_servo').value),      # raises -> exits
+                                         float(self.get_parameter('backlash_k').value),
+                                         float(self.get_parameter('backlash_reversal_threshold_servo').value))
+            if self.backlash.enabled:
+                self.get_logger().warn('TEST backlash compensation ON: +/- %.4f servo (k x gap / 2), reversal '
+                                       'threshold %.4f' % (self.backlash.half, self.backlash.threshold))
             self.speed_pub = self.create_publisher(Float64, '/commands/motor/speed', 10)
             self.brake_pub = self.create_publisher(Float64, '/commands/motor/brake', 10)
             self.current_pub = self.create_publisher(Float64, '/commands/motor/current', 10)
@@ -411,14 +493,17 @@ def main():
             pub = {'speed': self.speed_pub, 'brake': self.brake_pub, 'current': self.current_pub}[kind]
             pub.publish(Float64(data=float(value)))
             steer = self.steer if (age is not None and age < STALE_S and math.isfinite(self.steer)) else 0.0
-            servo = servo_command(self.servo_offset, self.gain_left, self.gain_right, steer, self.tables)
+            servo_raw = servo_command(self.servo_offset, self.gain_left, self.gain_right, steer, self.tables)
+            servo = self.backlash.step(servo_raw)
             self.servo_pub.publish(Float64(data=servo))
             self.status_pub.publish(String(data=json.dumps(dict(
                 method=self.logic.method, phase=phase, out=kind, value=round(value, 3),
                 speed_in=round(self.speed, 4), drive_age_s=None if age is None else round(age, 3),
                 servo=round(servo, 4), servo_offset=self.servo_offset, servo_gain_left=self.gain_left,
                 servo_gain_right=self.gain_right, steer_mode='table' if self.tables else 'gain',
-                steer_limits=[self.tables[1][-1][0], self.tables[0][-1][0]] if self.tables else None),
+                steer_limits=[self.tables[1][-1][0], self.tables[0][-1][0]] if self.tables else None,
+                servo_raw=round(servo_raw, 4), backlash_dir=self.backlash.dir,
+                backlash_half=round(self.backlash.half, 4)),
                 separators=(',', ':'))))
 
     rclpy.init()

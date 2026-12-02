@@ -3388,6 +3388,8 @@ def get_node_params(node, node_name, names):
 T1B_PARAMS_REQUIRED = ('method', 'brake_current_a', 'brake_hold_s', 'servo_offset', 'servo_gain_left',
                        'servo_gain_right')
 T1B_PARAMS_OPTIONAL = ('steer_table_left', 'steer_table_right')
+T1B_PARAMS_BACKLASH = ('backlash_gap_servo', 'backlash_k', 'backlash_reversal_threshold_servo')  # 2 Dec: recorded
+# in run_info.json (converter_params) only; always declared with defaults (gap 0 = compensation off)
 
 
 def t1b_params_problem(cp):
@@ -4090,7 +4092,8 @@ def drive_session(args, p, prof, r, node):
     base_off = float(vp.get(p, 'steering.servo_offset'))
     method = 'speed0'
     if prof['converter'] == 't1b_stop_converter':
-        converter_params = node.get_params('t1b_stop_converter', T1B_PARAMS_REQUIRED + T1B_PARAMS_OPTIONAL)
+        converter_params = node.get_params('t1b_stop_converter', T1B_PARAMS_REQUIRED + T1B_PARAMS_OPTIONAL
+                                           + T1B_PARAMS_BACKLASH)
         bad = t1b_params_problem(converter_params)
         if bad:
             raise SystemExit(bad)

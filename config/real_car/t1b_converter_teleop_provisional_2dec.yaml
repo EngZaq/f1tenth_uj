@@ -9,6 +9,7 @@
 # LINEAR between the centre and each end, NOT GROUND-CHECKED. To be replaced by the T3 table (t1b_converter_teleop_t3_2dec.yaml).
 # Max steering: 0.30 rad both sides: launch max_steer_rad:=0.30 (run_test.py refuses a mux cap above the smaller end).
 # vesc_teleop_erpm12620.yaml / vesc_t3_erpm<N>.yaml clip the servo at 0.41-0.95, so both ends pass unchanged.
+# Backlash compensation OFF (gap 0); set backlash_gap_servo from the ground measurement.
 # Flat [delta_rad, servo, delta_rad, servo, ...]; floats only (written with a decimal point).
 # Use: real_car_test.launch.py converter:=t1b ... max_steer_rad:=0.30 converter_params_file:=<this file>
 t1b_stop_converter:
@@ -16,3 +17,6 @@ t1b_stop_converter:
     servo_offset: 0.685
     steer_table_left: [0.0, 0.685, 0.30, 0.41]
     steer_table_right: [0.0, 0.685, -0.30, 0.95]
+    backlash_gap_servo: 0.0
+    backlash_k: 1.0
+    backlash_reversal_threshold_servo: 0.005
