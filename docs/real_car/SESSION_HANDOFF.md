@@ -224,6 +224,42 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
        init_yaw:=<rad> record:=$HOME/f1tenth_hw_evidence/real_car_tests/$(date +%Y%m%d_%H%M%S)_amcl_shadow
    ros2 topic echo /amcl_shadow/pose --field pose.pose.position      # moves with the car; covariance shrinks
    ```
+**f) Reactive AUTO (2 Dec, mapping plan option B)**: `reactive_driver.py` (wall following; `mode:=gap` = follow
+   the gap) -> `/exploration/drive`; `auto_supervisor.py` = PS4 R1 -> `/control/auto_hold`; mux `safety_mode
+   autonomy` with every gate (swept path, odom, map < 8 s, hold < 0.2 s, ownership) + `enable_autonomous_actuation`.
+   Release R1 / controller lost / circle -> mux STOP -> `/drive` 0 -> t1b brake 5 A. Speed 0.3 m/s (mux cap 0.3,
+   VESC speed_max 2780), steering caps left 0.349 / right 0.315 (= the table ends). Odom: `odom_source:=rf2o`
+   (default) or `ekf` (C1 EKF owns odom -> base_link; **needs Moatasem's approval**). SLAM runs in every AUTO
+   launch (the mux needs a fresh `/map`): save it at the end as in d).
+   **Known blocker (replay of 171417):** the mux's swept-path check fails on ~half of that lap (no-return gaps
+   wider than 2 cm in the 0.8 m path, e.g. bearing -15..-20 deg at the start mark, neighbours 6-8 m) -> AUTO
+   latches STOP there. Before arming, watch `/reactive_driver/status` `guard` at the start spot; close open
+   directions (boards) or start elsewhere. The inner ducts were NOT seen by the LiDAR in 171417 (left 4-9 m all
+   lap): run `scan_probe.py` at the ducts first.
+   ```bash
+   # once after these commits: the launch includes observe_only from the INSTALLED package
+   cd ~/f1tenth_uj && colcon build --packages-select f1tenth_bringup
+   # every terminal
+   source /opt/ros/humble/setup.bash && source ~/f1tenth_uj/install/setup.bash && source ~/f1tenth_uj/tools/real_car_tests/local_env.sh
+   # A: stack (preflight.sh clean first)
+   ros2 launch ~/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true \
+       enable_autonomous_actuation:=true safety_mode:=autonomy max_speed_mps:=0.3 \
+       max_steer_left_rad:=0.349 max_steer_right_rad:=0.315 \
+       vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_t3_erpm2780.yaml converter:=t1b stop_method:=brake \
+       brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml \
+       odom_source:=rf2o
+   # C: joy_node (as teleop)
+   ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false
+   # B: preflight BEFORE the driver (it wants 0 /exploration/drive publishers)
+   ~/f1tenth_uj/tools/real_car_tests/preflight.sh stack t1b
+   # D: driver, then watch it (guard / selection / stop) while disarmed
+   python3 ~/f1tenth_uj/tools/real_car_tests/reactive_driver.py --ros-args -p mode:=wall -p speed_mps:=0.3
+   ros2 topic echo /reactive_driver/status --field data
+   # B: supervisor (controller check, then options = arm, hold R1 = drive)
+   python3 ~/f1tenth_uj/tools/real_car_tests/auto_supervisor.py --note "<stand | floor>"
+   # after q: replay what it did
+   python3 ~/f1tenth_uj/tools/real_car_tests/reactive_driver.py --replay <run folder>
+   ```
 
 **Status 23 Nov evening (laptop, no car; nothing actuated; ROS domain 43, localhost only, CYCLONEDDS_URI unset):**
 - **Deadman stops of the 23 Nov corridor teleop = Wi-Fi SSH, not the code** (results doc row "Teleop deadman stops"):
