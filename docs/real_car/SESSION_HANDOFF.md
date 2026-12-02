@@ -207,6 +207,23 @@ domain 42, `source ~/f1tenth_uj/tools/real_car_tests/local_env.sh`.
    ```
    Laptop, offline: `python3 tools/real_car_tests/hall_loop_map.py <run folder>` (loop closing off and on, lap
    closure at the mark).
+   **Done 2 Dec `20261202_171417`: live map NOT usable** (results doc row "PS4 mapping drive, live map": SLAM re-fit
+   ~4 m / 50 deg 1.6-6.7 s after the start -> hall outline drawn twice). `map_render.py <run folder> --out <dir>`
+   renders a map + driven path PNG. Next: `hall_loop_map.py` rebuild with the stack down, else re-map.
+**e) AMCL shadow** (on a map with single walls only; `tools/real_car_tests/amcl_shadow.launch.py`,
+   `config/real_car/amcl_shadow_real.yaml` = team model A0). AMCL publishes no TF, lives in its own frame `amcl_map`,
+   outputs `/amcl_shadow/pose`; the live SLAM keeps map -> odom. Seed = the lap start pose in that map
+   (`map_render.json` `lap_closure_map.start` / `hall_loop_map.json`), std 0.25 m / 10 deg.
+   ```bash
+   # 1. REPLAY first (stack down; isolated domain; refused in domain 42 or while a car stack runs)
+   export ROS_DOMAIN_ID=89 ROS_LOCALHOST_ONLY=1
+   ros2 launch tools/real_car_tests/amcl_shadow.launch.py map_yaml:=<map.yaml> init_x:=<x> init_y:=<y> \
+       init_yaw:=<rad> bag:=<run folder>/bag record:=<scratch dir>/amcl_replay
+   # 2. LIVE, next to the teleop launch of d) (same terminals setup, source local_env.sh), car on the start mark:
+   ros2 launch tools/real_car_tests/amcl_shadow.launch.py map_yaml:=<map.yaml> init_x:=<x> init_y:=<y> \
+       init_yaw:=<rad> record:=$HOME/f1tenth_hw_evidence/real_car_tests/$(date +%Y%m%d_%H%M%S)_amcl_shadow
+   ros2 topic echo /amcl_shadow/pose --field pose.pose.position      # moves with the car; covariance shrinks
+   ```
 
 **Status 23 Nov evening (laptop, no car; nothing actuated; ROS domain 43, localhost only, CYCLONEDDS_URI unset):**
 - **Deadman stops of the 23 Nov corridor teleop = Wi-Fi SSH, not the code** (results doc row "Teleop deadman stops"):
