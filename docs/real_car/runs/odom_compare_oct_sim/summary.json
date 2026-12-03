@@ -1,0 +1,221 @@
+{
+ "run": "20261101_104504",
+ "notes": [
+  "/sim/vesc/wheel_odom has speed only (no pose, yaw rate 0): used as the VESC speed (distance, speed ratio), not as a trajectory",
+  "/odom_rf2o missing in the bag",
+  "simulator bag: reference = simulator ground truth (/ego_racecar/odom)",
+  "(c) RF2O replayed offline from /scan (base ego_racecar/base_link, laser ego_racecar/laser, 5134 outputs)",
+  "SLAM rebuilds skipped (simulator bag: ground truth is the reference; --slam to force)"
+ ],
+ "reference": "truth",
+ "sources": [
+  "truth",
+  "ekf_rec",
+  "rf2o"
+ ],
+ "extra": {
+  "folder": "/home/zaids_laptop/f1tenth_engineering_evidence/exp08/mapping_20261101_104504",
+  "gain": 8414.0,
+  "wheelbase": 0.26,
+  "lidar": [
+   0.1,
+   0.0,
+   0.0
+  ],
+  "lidar_source": "/tf (ego_racecar/base_link -> ego_racecar/laser)",
+  "topics": {
+   "/sim/imu/data_raw": 20382,
+   "/mission/first_lap_complete": 1,
+   "/mission/slam_map": 80,
+   "/fusion/scan": 2036,
+   "/scan": 7703,
+   "/sim/vesc/wheel_odom": 10993,
+   "/ego_racecar/collision": 63981,
+   "/odometry/filtered": 7299,
+   "/ego_racecar/odom": 63981,
+   "/tf_static": 2,
+   "/drive": 5093,
+   "/tf": 403215
+  },
+  "rf2o_replay": {
+   "base_frame": "ego_racecar/base_link",
+   "laser_frame": "ego_racecar/laser",
+   "outputs": 5134
+  }
+ },
+ "motion": {
+  "start_s": 3.0,
+  "end_s": 230.91604804992676,
+  "duration_s": 227.91604804992676,
+  "ref_path_m": 34.29225616187594,
+  "moving_s": 228.4
+ },
+ "distance_m": {
+  "truth": 34.29225616187594,
+  "ekf_rec": 34.226924141028476,
+  "rf2o": 32.496325959740794,
+  "vesc_integral": 34.281606804699415
+ },
+ "carried": {
+  "n": 0,
+  "seconds": 0.0,
+  "metres": 0.0,
+  "at_s": []
+ },
+ "vesc_invalid": false,
+ "implied_gain_distance": 8411.38705756599,
+ "cruise_s": 119.30000000000001,
+ "speed_ratio_basis": "straight cruise",
+ "implied_gain_cruise": 8417.003940881756,
+ "cruise_speed_ratio": {
+  "vesc": 1.0003570169814304,
+  "ekf_rec": 0.9994393881121572,
+  "rf2o": 1.0009182802479895
+ },
+ "errors": {
+  "ekf_rec": {
+   "rms_m": 0.225237621256432,
+   "max_m": 0.33421550627123825,
+   "end_m": 0.08665367582293525,
+   "cm_per_m": 0.25269167305262225,
+   "end_heading_deg": 0.5910846100219151,
+   "heading_deg_per_m": 0.017236678952580766,
+   "max_heading_deg": 0.8027383473126152
+  },
+  "rf2o": {
+   "rms_m": 1.2236731233282612,
+   "max_m": 2.906946383345942,
+   "end_m": 2.9058751311999558,
+   "cm_per_m": 8.47385228164291,
+   "end_heading_deg": 24.896943017785716,
+   "heading_deg_per_m": 0.7260223095342625,
+   "max_heading_deg": 24.943931548808806
+  }
+ },
+ "heading_fit": {
+  "ekf_rec": {
+   "still_drift_deg_per_min": -0.38442923365199033,
+   "turned_deg": 639.8702595018565,
+   "ratio": 0.9982511583660569,
+   "scale": 0.9996598814595407,
+   "bias_deg_s": 0.0021293584532884806,
+   "method": "fit dpsi = s dpsi_ref + b dt",
+   "deg_per_360": -0.12244267456536395
+  },
+  "rf2o": {
+   "still_drift_deg_per_min": -3.72383196232043,
+   "turned_deg": 639.8702595018565,
+   "ratio": 0.9282204618882265,
+   "scale": 0.9451370203678449,
+   "bias_deg_s": 0.025570260731666926,
+   "method": "fit dpsi = s dpsi_ref + b dt",
+   "deg_per_360": -19.75067266757585
+  }
+ },
+ "pairwise_rms_m": {
+  "truth|ekf_rec": 0.225237621256432,
+  "truth|rf2o": 1.2236731233282612,
+  "ekf_rec|rf2o": 1.1128698866755302
+ },
+ "ref_closure": {
+  "distance_m": 0.7192487979929305,
+  "heading_deg": 13.542496762581667,
+  "vector": [
+   0.4788064421736422,
+   -0.5367152171750806
+  ]
+ },
+ "returned": true,
+ "closure": {
+  "truth": {
+   "distance_m": 0.7192487979929305,
+   "heading_deg": 13.542496762581667,
+   "vector": [
+    0.4788064421736422,
+    -0.5367152171750806
+   ]
+  },
+  "ekf_rec": {
+   "distance_m": 0.8056320303292904,
+   "heading_deg": 14.164027811204496,
+   "vector": [
+    0.5283613109494816,
+    -0.6081753804489622
+   ]
+  },
+  "rf2o": {
+   "distance_m": 3.6068191000030216,
+   "heading_deg": 38.351397698332875,
+   "vector": [
+    1.9411306408530242,
+    -3.0399269490052117
+   ]
+  }
+ },
+ "brakes": [],
+ "tight_turns": {
+  "n": 0,
+  "seconds": 0.0,
+  "turned_deg": 0.0,
+  "per_source": {}
+ },
+ "walls": {
+  "n_lines": 8,
+  "line_lengths_m": [
+   3.497362940701387,
+   3.388945460869956,
+   3.354813809336598,
+   2.979811066023175,
+   2.8700351963598028,
+   2.7053127671859927,
+   2.703449781674382,
+   2.049999710409235
+  ],
+  "pairs": [
+   {
+    "i": 0,
+    "j": 2,
+    "sep_m": 1.3923992507071565,
+    "overlap_m": 3.100321277534049
+   },
+   {
+    "i": 4,
+    "j": 6,
+    "sep_m": 1.4513618002525062,
+    "overlap_m": 2.5111132241482386
+   }
+  ],
+  "per_map": {
+   "proj_rf2o": {
+    "wall_cells": 5842,
+    "thickness_m": 0.22512027206419805,
+    "doubled_share": 0.05235042735042735,
+    "coverage": 0.6627622377622377,
+    "lane_widths_m": [
+     null,
+     1.400117953600573
+    ]
+   },
+   "proj_ekf_rec": {
+    "wall_cells": 7005,
+    "thickness_m": 0.29390763032303235,
+    "doubled_share": 0.0,
+    "coverage": 1.0,
+    "lane_widths_m": [
+     1.3690729112810898,
+     1.4296594771300453
+    ]
+   },
+   "proj_truth": {
+    "wall_cells": 3625,
+    "thickness_m": 0.17221613936203722,
+    "doubled_share": 0.0,
+    "coverage": 1.0,
+    "lane_widths_m": [
+     1.4035769363385944,
+     1.4602340432663674
+    ]
+   }
+  }
+ }
+}

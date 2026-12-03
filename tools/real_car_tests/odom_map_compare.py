@@ -29,6 +29,21 @@ SLAM outputs). <out>/summary.md for all runs, <out>/group_<name>.png / .json.
                       [--group name=id,id,...] [--reference slam_rf2o_on|slam_c1_on] [--no-slam] [--steer-table YAML]
   odom_map_compare.py --groups-only --out DIR --group name=id,id,...     (re-run the overlays from finished runs)
   odom_map_compare.py --self-test                                       (synthetic track, no ROS)
+  odom_map_compare.py --check <run> [...]                               (topics present / sources possible; no ROS)
+
+Simulator bags (Oct 2026: /ego_racecar/odom present) are handled too: the simulator pose is GROUND TRUTH and becomes
+the reference (--reference auto picks it); /sim/vesc/wheel_odom = sim wheel odometry, /odometry/filtered = the EKF as
+it ran. A bag with /scan but no /odom_rf2o gets RF2O replayed offline (rf2o_laser_odometry must be on the path, e.g.
+source ~/lakibeam_ws/install/setup.bash; --no-rf2o-replay to skip). Note: simulated scans are cleaner than the real
+Lakibeam, so sim RF2O errors are a lower bound for the car.
+
+Environment (bash, not zsh: the setup files are bash):
+  source /opt/ros/humble/setup.bash
+  source ~/vesc_msgs_ws/install/setup.bash      # vesc_msgs, needed for /sensors/core in real-car bags
+  source ~/lakibeam_ws/install/setup.bash       # rf2o_laser_odometry, only for the offline RF2O replay
+Saturday (3 Dec bags copied off the Jetson to e.g. ~/dec_bags/<run>/bag/):
+  python3 odom_map_compare.py --check ~/dec_bags/*            # seconds: what each bag allows
+  python3 odom_map_compare.py ~/dec_bags/* --out ~/omc_dec --jobs 2
 """
 import argparse
 import json
@@ -68,6 +83,9 @@ BAND = 0.40                          # wall band (m) each side of a reference wa
 BIN = 0.25                           # along-wall bins (m)
 DOUBLE_GAP = 0.10                    # empty gap inside a bin's wall cells that makes it "doubled" (strands >= 0.15 m)
 SOURCES = [  # key, label, colour
+    ('truth', 'simulator ground truth (/ego_racecar/odom)', '#000000'),
+    ('sim_wheel', "(a') sim wheel odom (/sim/vesc/wheel_odom)", '#b5651d'),
+    ('ekf_rec', 'EKF as recorded (/odometry/filtered)', '#0f8f8f'),
     ('wheel', '(a) wheel: VESC speed + steering', '#eb6834'),
     ('vesc_gyro', '(b) VESC + gyro (EKF A)', '#d6409f'),
     ('rf2o', '(c) RF2O laser odom', '#2a78d6'),
@@ -79,7 +97,10 @@ SOURCES = [  # key, label, colour
 ]
 LABEL = {k: lab for k, lab, _ in SOURCES}
 COLOR = {k: c for k, _, c in SOURCES}
-ODOM_KEYS = ['wheel', 'vesc_gyro', 'rf2o', 'c1']
+ODOM_KEYS = ['wheel', 'sim_wheel', 'vesc_gyro', 'rf2o', 'ekf_rec', 'c1']
+SIM_TOPICS = {'truth': '/ego_racecar/odom', 'sim_wheel': '/sim/vesc/wheel_odom', 'ekf_rec': '/odometry/filtered'}
+RF2O_PARAMS = dict(laser_scan_topic='/scan', odom_topic='/omc/odom_rf2o', publish_tf=False, init_pose_from_topic='',
+                   odom_frame_id='omc_odom', freq=20.0)  # as observe_only.launch.py on the car
 CAR_STACK = ('vesc_driver_node', 'bmi160_node', 'lakibeam1_scan_node', 'rf2o_laser_odometry_node',
              'physical_drive_mux', 't1b_stop_converter', 'async_slam_toolbox_node', 'ekf_node')
 
@@ -499,16 +520,19 @@ def analyse(run, tracks, ref_key, scan, lidar, vesc, brakes, slam_maps, notes, o
     S = dict(run=run, notes=list(notes), reference=ref_key, sources=[k for k, _, _ in SOURCES if k in tracks],
              extra=extra or {})
     if ref_key not in tracks:
-        alt = next((k for k in ('slam_rf2o_on', 'slam_c1_on', 'rf2o', 'c1') if k in tracks), None)
-        S['notes'].append('reference %s not available: using %s instead (%s)' % (
-            ref_key, alt, 'NOT a SLAM map: errors are only between sources' if alt in ('rf2o', 'c1') else 'SLAM'))
+        alt = next((k for k in ('truth', 'slam_rf2o_on', 'slam_c1_on', 'rf2o', 'c1', 'ekf_rec') if k in tracks), None)
+        if ref_key != 'auto' or alt not in ('truth', 'slam_rf2o_on'):
+            S['notes'].append('reference %s not available: using %s instead (%s)' % (
+                ref_key, alt, 'ground truth' if alt == 'truth' else 'SLAM' if alt and alt.startswith('slam')
+                else 'NOT a SLAM map: errors are only between sources'))
         ref_key = S['reference'] = alt
-    if ref_key is None:
-        S['notes'].append('no track at all: nothing to compare')
+    if ref_key is None or len(tracks) < 2:
+        S['notes'].append('fewer than two tracks (%s): nothing to compare' % (', '.join(tracks) or 'none'))
+        S['failed'] = True
         return S
     ref = tracks[ref_key]
     # motion bounds: first / last sample farther than 5 cm from the first / last pose of the reference odometry
-    base = tracks.get('rf2o') or tracks.get('c1') or ref
+    base = tracks.get('truth') or tracks.get('rf2o') or tracks.get('c1') or ref
     b = hlm.still_bounds(list(zip(base['t'], base['x'], base['y'], base['yaw'])))
     t0 = max(min(tr['t'][0] for tr in tracks.values()), ref['t'][0])
     t1 = min(ref['t'][-1], max(tr['t'][-1] for tr in tracks.values()))
@@ -757,7 +781,8 @@ def plot_maps(png, run, grid, imgs, A, ref_key, S, t_a):
         bx, by = ext[0] + 0.3, ext[2] + 0.3
         ax.plot([bx, bx + 1.0], [by, by], '-', lw=3, color='tab:blue')
     fig.suptitle('%s: map drawn by each source (same grid, same scale, reference frame; black = wall, grey line = '
-                 'reference path). Reference = %s (not ground truth)' % (run, LABEL.get(ref_key, ref_key)), fontsize=9)
+                 'reference path). Reference = %s%s' % (run, LABEL.get(ref_key, ref_key),
+                                                       '' if ref_key == 'truth' else ' (not ground truth)'), fontsize=9)
     fig.tight_layout()
     fig.savefig(png)
     plt.close(fig)
@@ -790,8 +815,8 @@ def plot_errors(png, run, tg, G, ref_key, err, moving, S):
     for a in ax:
         a.tick_params(labelsize=7)
         a.grid(alpha=0.3)
-    fig.suptitle('%s (grey band = moving; reference = %s, not ground truth)' % (run, LABEL.get(ref_key, ref_key)),
-                 fontsize=9)
+    fig.suptitle('%s (grey band = moving; reference = %s%s)' % (run, LABEL.get(ref_key, ref_key),
+                 '' if ref_key == 'truth' else ', not ground truth'), fontsize=9)
     fig.tight_layout()
     fig.savefig(png)
     plt.close(fig)
@@ -966,6 +991,17 @@ def extract(data):
             k = [i for i, s in enumerate(srv) if s is not None]
             X['servo'] = dict(t=np.array([ts[i] for i in k]), v=np.array([srv[i] for i in k], float),
                               source='/t1b_stop_converter/status servo')
+    for key, tp in SIM_TOPICS.items():
+        od = data.get(tp) or []
+        if od and key == 'sim_wheel' and max(abs(m.pose.pose.position.x) + abs(m.pose.pose.position.y)
+                                             for _, m in od) < 1e-6:
+            # the sim VESC topic carries speed only (pose and yaw rate stay 0): a speed source, not a trajectory
+            X['sim_speed'] = dict(t=np.array([stamp(m) for _, m in od]), v=np.array([m.twist.twist.linear.x
+                                                                                     for _, m in od]))
+            continue
+        if od:
+            X[key] = track([stamp(m) for _, m in od], [m.pose.pose.position.x for _, m in od],
+                           [m.pose.pose.position.y for _, m in od], [hlm.yaw_of(m.pose.pose.orientation) for _, m in od])
     imu = data.get('/imu/data_raw') or []
     if imu:
         X['imu'] = dict(t=np.array([stamp(m) for _, m in imu]),
@@ -974,14 +1010,165 @@ def extract(data):
 
 
 def lidar_offset(data):
-    for _, m in data.get('/tf_static') or []:
-        for tr in m.transforms:
-            if tr.header.frame_id.lstrip('/') == 'base_link' and tr.child_frame_id.lstrip('/') == 'laser':
-                return (tr.transform.translation.x, tr.transform.translation.y, hlm.yaw_of(tr.transform.rotation)), \
-                    '/tf_static'
+    sc = data.get('/scan') or []
+    laser = sc[0][1].header.frame_id.lstrip('/') if sc else 'laser'
+    for topic in ('/tf_static', '/tf'):
+        for _, m in (data.get(topic) or [])[:20000]:
+            for tr in m.transforms:
+                if tr.header.frame_id.lstrip('/').endswith('base_link') and tr.child_frame_id.lstrip('/') == laser:
+                    return (tr.transform.translation.x, tr.transform.translation.y,
+                            hlm.yaw_of(tr.transform.rotation)), '%s (%s -> %s)' % (topic, tr.header.frame_id, laser)
     p = vp.load()
     return (float(vp.get(p, 'lidar.x_m')), float(vp.get(p, 'lidar.y_m')), float(vp.get(p, 'lidar.yaw_rad'))), \
         'vehicle_params (no base_link -> laser in /tf_static)'
+
+
+def bag_dir(folder):
+    folder = Path(folder)
+    return folder / 'bag' if (folder / 'bag' / 'metadata.yaml').exists() else folder
+
+
+def bag_topics(folder):
+    """metadata.yaml only (no ROS): {topic: (type, count)} or raises SystemExit with a readable reason."""
+    import yaml
+    b = bag_dir(folder)
+    meta = b / 'metadata.yaml'
+    if not b.is_dir():
+        raise SystemExit('%s: not a bag folder (give the folder holding metadata.yaml, or its parent with bag/)' % b)
+    if not meta.exists():
+        dbs = sorted(b.glob('*.db3')) + sorted(b.glob('*.mcap'))
+        raise SystemExit('%s: no metadata.yaml%s. The recording was probably not closed cleanly; on a copy run '
+                         '"ros2 bag reindex <copy>" (Iron+) or re-record.' % (
+                             b, ' (found %s)' % ', '.join(d.name for d in dbs) if dbs else ''))
+    info = yaml.safe_load(meta.read_text())['rosbag2_bagfile_information']
+    return {t['topic_metadata']['name']: (t['topic_metadata']['type'], int(t['message_count']))
+            for t in info['topics_with_message_count']}, info
+
+
+def type_loads(tp):
+    try:
+        from rosidl_runtime_py.utilities import get_message
+        get_message(tp)
+        return True
+    except Exception:  # noqa: BLE001 (any import failure = not available)
+        return False
+
+
+def rf2o_available():
+    return shutil.which('ros2') is not None and subprocess.run(
+        ['ros2', 'pkg', 'prefix', 'rf2o_laser_odometry'], capture_output=True).returncode == 0
+
+
+def preflight(folder, rf2o_replay=True, check_types=True):
+    """-> (lines, fatal or None, topics). What the bag allows, decided from metadata.yaml before any copy."""
+    topics, info = bag_topics(folder)
+    has = lambda tp: topics.get(tp, (None, 0))[1] > 0  # noqa: E731
+    L = ['%s: %.0f s, %s, %d topics' % (folder, info['duration']['nanoseconds'] * 1e-9, info['storage_identifier'],
+                                         len(topics))]
+    for tp in ('/scan', '/odom_rf2o', '/sensors/core', '/sensors/servo_position_command', '/t1b_stop_converter/status',
+               '/imu/data_raw', '/tf_static') + tuple(SIM_TOPICS.values()):
+        L.append('  %-34s %s' % (tp, '%6d msgs' % topics[tp][1] if has(tp) else 'MISSING'))
+    rf2o = has('/odom_rf2o') or (has('/scan') and rf2o_replay)
+    plan = [('truth', has(SIM_TOPICS['truth']), 'simulator only'),
+            ('wheel', has('/sensors/core') and (has('/sensors/servo_position_command') or
+                                                has('/t1b_stop_converter/status')),
+             'needs /sensors/core + servo command or converter status'),
+            ('sim_wheel', has(SIM_TOPICS['sim_wheel']), 'simulator only'),
+            ('vesc_gyro', has('/sensors/core') and has('/imu/data_raw'), 'needs /sensors/core + /imu/data_raw'),
+            ('rf2o', rf2o, 'needs /odom_rf2o, or /scan for the offline replay'),
+            ('ekf_rec', has(SIM_TOPICS['ekf_rec']), 'simulator only'),
+            ('c1', has('/sensors/core') and has('/imu/data_raw') and rf2o, 'needs VESC + IMU + RF2O'),
+            ('slam', has('/scan') and rf2o, 'needs /scan + RF2O')]
+    L.append('  sources: ' + ', '.join(k + ('' if ok else ' (no: %s)' % why) for k, ok, why in plan
+                                           if ok or not why.startswith('simulator')))
+    if has('/scan') and not has('/odom_rf2o') and rf2o_replay:
+        L.append('  RF2O will be replayed offline from /scan%s' % ('' if not check_types or rf2o_available() else
+                 ' -- BUT rf2o_laser_odometry is not on the path: source ~/lakibeam_ws/install/setup.bash'))
+    fatal = None
+    n = sum(1 for k, ok, _ in plan if ok and k != 'slam')
+    if n < 2:
+        fatal = 'only %d trajectory source in this bag (%s): nothing to compare. Needs two of: /odom_rf2o or /scan, ' \
+                '/sensors/core (+ /imu/data_raw), /ego_racecar/odom' % (n, ', '.join(k for k, ok, _ in plan if ok) or
+                                                                        'none')
+    if check_types and fatal is None:
+        bad = sorted({tp for tp, _ in topics.values() if tp.startswith('vesc_msgs/')} - {''})
+        bad = [tp for tp in bad if not type_loads(tp)]
+        if bad:
+            fatal = 'message type(s) %s not importable: source ~/vesc_msgs_ws/install/setup.bash (built from ' \
+                    'f1tenth_system/vesc/vesc_msgs) and run again' % ', '.join(bad)
+    return L, fatal, topics
+
+
+def read_bag(bag_dir_):
+    """analyze.read_bag, but topics whose message type is not installed are skipped (named) instead of failing."""
+    import rosbag2_py
+    import yaml
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+    import analyze as A
+    info = yaml.safe_load((Path(bag_dir_) / 'metadata.yaml').read_text())['rosbag2_bagfile_information']
+    if str(info.get('compression_mode') or '').upper() not in ('', 'NONE'):
+        return A.read_bag(bag_dir_), []
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag_dir_), storage_id=info['storage_identifier']),
+                rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    types, skipped = {}, []
+    for x in reader.get_all_topics_and_types():
+        try:
+            types[x.name] = get_message(x.type)
+        except Exception:  # noqa: BLE001
+            skipped.append('%s (%s not installed)' % (x.name, x.type))
+    reader.set_filter(rosbag2_py.StorageFilter(topics=list(types)))
+    data = {name: [] for name in types}
+    while reader.has_next():
+        topic, raw, t_ns = reader.read_next()
+        data[topic].append((t_ns * 1e-9, deserialize_message(raw, types[topic])))
+    del reader
+    return data, skipped
+
+
+def rf2o_replay(bag, data, work, env, rate):
+    """RF2O on the bag's /scan (frames from the bag's TF), as on the car. -> (samples, None) or (None, reason)."""
+    if not rf2o_available():
+        return None, 'rf2o_laser_odometry not on the path (source ~/lakibeam_ws/install/setup.bash)'
+    sc = data.get('/scan') or []
+    laser = sc[0][1].header.frame_id.lstrip('/')
+    base = None
+    for topic in ('/tf_static', '/tf'):
+        for _, m in (data.get(topic) or [])[:20000]:
+            for tr in m.transforms:
+                if tr.child_frame_id.lstrip('/') == laser:
+                    base = tr.header.frame_id.lstrip('/')
+                    break
+            if base:
+                break
+        if base:
+            break
+    if base is None:
+        return None, 'no TF parent of the scan frame %s in /tf_static or /tf' % laser
+    rec = MultiRecorder({'rf2o': RF2O_PARAMS['odom_topic']})
+    args = []
+    for k, v in dict(RF2O_PARAMS, base_frame_id=base, use_sim_time=True).items():
+        args += ['-p', '%s:=%s' % (k, str(v).lower() if isinstance(v, bool) else (v if v != '' else '""'))]
+    log = open(work / 'rf2o_replay.log', 'w')
+    node = subprocess.Popen(['ros2', 'run', 'rf2o_laser_odometry', 'rf2o_laser_odometry_node', '--ros-args',
+                             '-r', '__node:=omc_rf2o'] + args, env=env, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    dur = sc[-1][0] - sc[0][0]
+    try:
+        time.sleep(2.5)
+        subprocess.run(['ros2', 'bag', 'play', str(bag), '--clock', '100', '-d', '1.0', '--rate', str(rate),
+                        '--disable-keyboard-controls', '--topics', '/scan', '/tf', '/tf_static'], env=env, check=True,
+                       stdout=log, stderr=subprocess.STDOUT, timeout=dur / rate * 1.5 + 120)
+        time.sleep(1.0)
+    finally:
+        hlm.stop_group(node)
+        log.close()
+        rec.close()
+    s = sorted(rec.samples['rf2o'])
+    if len(s) < 10:
+        return None, 'RF2O replay produced %d outputs (see %s)' % (len(s), work / 'rf2o_replay.log')
+    return s, dict(base_frame=base, laser_frame=laser, outputs=len(s))
 
 
 class MultiRecorder:
@@ -1146,7 +1333,6 @@ def load_slam(d, lc):
 
 
 def worker(a):
-    import analyze as A
     folder = Path(a._worker)
     out = Path(a.out) / run_key(folder.name)
     work = out / 'work'
@@ -1154,8 +1340,16 @@ def worker(a):
     os.environ['ROS_DOMAIN_ID'] = str(a.domain)
     env = dict(os.environ)
     notes, extra = [], dict(folder=str(folder))
+    lines, fatal, _ = preflight(folder, not a.no_rf2o_replay)
+    print('\n'.join(lines))
+    if fatal:
+        (out / 'summary.md').write_text('## %s\n\nFAILED: %s\n' % (run_key(folder.name), fatal))
+        print('FAILED: ' + fatal)
+        return 3
     bag = copy_bag(folder, work)
-    data = A.read_bag(bag)
+    data, skipped = read_bag(bag)
+    if skipped:
+        notes.append('topics not read (type not installed): ' + ', '.join(skipped))
     X = extract(data)
     p = vp.load()
     gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
@@ -1164,14 +1358,39 @@ def worker(a):
     extra.update(gain=gain, wheelbase=L, lidar=lidar, lidar_source=lsrc,
                  topics={k: len(v) for k, v in data.items()})
     tracks = {}
-    vesc = dict(t=X['core']['t'], v=X['core']['erpm'] / gain) if 'core' in X else None
+    vesc = dict(t=X['core']['t'], v=X['core']['erpm'] / gain) if 'core' in X else X.get('sim_speed')
+    if 'sim_speed' in X:
+        notes.append('/sim/vesc/wheel_odom has speed only (no pose, yaw rate 0): used as the VESC speed '
+                     '(distance, speed ratio), not as a trajectory')
+    sim = 'truth' in X
     for need, what in (('scan', '/scan'), ('rf2o', '/odom_rf2o'), ('core', '/sensors/core'), ('imu', '/imu/data_raw')):
-        if need not in X:
+        if need not in X and not (sim and need in ('core', 'imu')):
             notes.append('%s missing in the bag' % what)
+    for key in SIM_TOPICS:
+        if key in X:
+            tracks[key] = X[key]
+    if sim:
+        notes.append('simulator bag: reference = simulator ground truth (/ego_racecar/odom)')
+    if 'rf2o' not in X and 'scan' in X and not a.no_rf2o_replay:
+        cache = work / 'rf2o_replay.json'
+        if cache.exists():
+            s, info = json.loads(cache.read_text())
+        else:
+            s, info = rf2o_replay(bag, data, work, dict(env, ROS_DOMAIN_ID=str(a.domain)), a.rate)
+            if s is not None:
+                cache.write_text(json.dumps([s, info], default=float))
+        if s is None:
+            notes.append('(c) RF2O offline replay failed: %s' % info)
+        else:
+            X['rf2o'] = track(*zip(*[r[:4] for r in s]))
+            extra['rf2o_replay'] = info
+            notes.append('(c) RF2O replayed offline from /scan (base %s, laser %s, %d outputs)' % (
+                info['base_frame'], info['laser_frame'], info['outputs']))
     if 'rf2o' in X:
         tracks['rf2o'] = X['rf2o']
     else:
-        notes.append('(c) RF2O skipped: no /odom_rf2o; (d) C1 skipped: C1 needs RF2O; SLAM with RF2O skipped')
+        notes.append('(c) RF2O skipped: no /odom_rf2o and no replay; (d) C1 skipped: C1 needs RF2O; '
+                     'SLAM with RF2O skipped')
     if 'core' in X and 'servo' in X:
         tab = steer_table(folder.name, a.steer_table)
         sv = X['servo']
@@ -1182,17 +1401,18 @@ def worker(a):
         tracks['wheel'] = track(X['core']['t'], x, y, yaw)
         extra['steer_model'] = dict(table=tab['source'], servo_topic=sv['source'],
                                     servo_range=[float(sv['v'].min()), float(sv['v'].max())])
-    else:
+    elif not sim:
         notes.append('(a) wheel odometry skipped: %s' % ('no /sensors/core' if 'core' not in X else
                                                          'no servo command (/sensors/servo_position_command or '
                                                          'converter status): steering unknown'))
     brakes = brake_windows(*X['phase']) if 'phase' in X else []
-    if 'phase' not in X:
+    if 'phase' not in X and not sim:
         notes.append('no /t1b_stop_converter/status: braking events not analysed')
     slam_dirs, procs = {}, []
     logs = []
-    if a.no_slam or 'scan' not in X:
-        notes.append('SLAM rebuilds skipped (%s)' % ('--no-slam' if a.no_slam else 'no /scan'))
+    if a.no_slam or 'scan' not in X or (sim and not a.slam):
+        notes.append('SLAM rebuilds skipped (%s)' % ('--no-slam' if a.no_slam else 'no /scan' if 'scan' not in X else
+                                                     'simulator bag: ground truth is the reference; --slam to force'))
     elif 'rf2o' in X:
         rb = write_odom_bag(data, list(zip(X['rf2o']['t'], X['rf2o']['x'], X['rf2o']['y'], X['rf2o']['yaw'])),
                             work / 'bag_odom_rf2o')
@@ -1237,7 +1457,7 @@ def worker(a):
                         logs.append(lg)
                         procs.append(slam_start(cb, lc, d, a.domain + 3 + i, a.rate, lg))
                     slam_dirs['slam_c1_' + lc] = (d, lc)
-    else:
+    elif not sim:
         notes.append('(b) VESC + gyro and (d) C1 skipped: %s' % ('no /imu/data_raw' if 'imu' not in X else
                                                                  'no /sensors/core'))
     for pr in procs:
@@ -1264,7 +1484,7 @@ def worker(a):
     print(summary_md(S))
     if not a.keep_bag:
         shutil.rmtree(work / 'bag', ignore_errors=True)
-    return 0
+    return 4 if S.get('failed') else 0
 
 
 # ================================================================ groups (same place, several runs)
@@ -1345,7 +1565,12 @@ def main():
     ap.add_argument('--domain-base', type=int, default=DOMAIN_BASE)
     ap.add_argument('--rate', type=float, default=1.0, help='bag rate for slam_toolbox (async drops scans above 1)')
     ap.add_argument('--ekf-rate', type=float, default=1.0)
-    ap.add_argument('--reference', default='slam_rf2o_on', choices=['slam_rf2o_on', 'slam_c1_on'])
+    ap.add_argument('--reference', default='auto', choices=['auto', 'truth', 'slam_rf2o_on', 'slam_c1_on'],
+                    help='auto (default): simulator ground truth if the bag has it, else SLAM RF2O LC on')
+    ap.add_argument('--check', action='store_true',
+                    help='only print, per run, the topics present and the sources they allow (no ROS, seconds)')
+    ap.add_argument('--no-rf2o-replay', action='store_true', help='do not replay RF2O when /odom_rf2o is missing')
+    ap.add_argument('--slam', action='store_true', help='also run the SLAM rebuilds on simulator bags')
     ap.add_argument('--group', action='append', default=[], help='name=run,run,... overlay of runs of the same place')
     ap.add_argument('--groups-only', action='store_true')
     ap.add_argument('--no-slam', action='store_true')
@@ -1362,12 +1587,34 @@ def main():
     if a._slam:
         return slam_child(Path(a._slam), a.lc, Path(a.out), a.rate)
     if a._worker:
+        if a.reference == 'auto':
+            a.reference = 'truth' if 'truth' in SIM_TOPICS and _has_truth(Path(a._worker)) else 'slam_rf2o_on'
         return worker(a)
+    roots = a.root or ['~/f1tenth_hw_evidence/real_car_tests', '~/Data/real_car_evidence/real_car_tests']
+    if a.check:
+        if not a.runs:
+            ap.error('--check needs run folders')
+        rc = 0
+        for r in a.runs:
+            try:
+                lines, fatal, _ = preflight(resolve(r, roots), not a.no_rf2o_replay, check_types=_ros_ok())
+            except SystemExit as e:
+                print('%s\n  UNUSABLE: %s' % (r, e))
+                rc = 1
+                continue
+            print('\n'.join(lines))
+            print('  ' + ('UNUSABLE: ' + fatal if fatal else 'OK'))
+            rc |= bool(fatal)
+        return rc
     if not a.out:
         ap.error('--out DIR is required')
+    if not a.groups_only and not _ros_ok():
+        print('ERROR: ROS 2 Python is not importable (rosbag2_py). In bash:\n  source /opt/ros/humble/setup.bash\n'
+              '  source ~/vesc_msgs_ws/install/setup.bash\n  source ~/lakibeam_ws/install/setup.bash\n'
+              '(sourcing setup.bash from zsh fails: use bash, or setup.zsh). --check and --self-test work without ROS.')
+        return 2
     out = Path(a.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
-    roots = a.root or ['~/f1tenth_hw_evidence/real_car_tests', '~/Data/real_car_evidence/real_car_tests']
     groups = []
     for g in a.group:
         name, _, items = g.partition('=')
@@ -1381,6 +1628,18 @@ def main():
             print('\n'.join('  ' + b for b in busy))
             return 2
         folders = [resolve(r, roots) for r in a.runs]
+        for fo in folders:
+            lines, fatal, _ = preflight(fo, not a.no_rf2o_replay)
+            print('\n'.join(lines + ['  ' + ('UNUSABLE, skipped: ' + fatal if fatal else 'OK')]))
+            if fatal:
+                o = out / run_key(fo.name)
+                o.mkdir(parents=True, exist_ok=True)
+                (o / 'summary.md').write_text('## %s\n\nFAILED: %s\n' % (run_key(fo.name), fatal))
+        folders_all = folders
+        folders = [fo for fo in folders if preflight(fo, not a.no_rf2o_replay, check_types=False)[1] is None]
+        if not folders:
+            print('no usable run: nothing analysed')
+            return 3
         pending = list(enumerate(folders))
         running = {}
         free = list(range(max(1, a.jobs)))
@@ -1396,6 +1655,8 @@ def main():
                        '--domain', str(a.domain_base + 5 * slot), '--rate', str(a.rate), '--ekf-rate', str(a.ekf_rate),
                        '--reference', a.reference]
                 cmd += ['--no-slam'] if a.no_slam else []
+                cmd += ['--no-rf2o-replay'] if a.no_rf2o_replay else []
+                cmd += ['--slam'] if a.slam else []
                 cmd += ['--keep-bag'] if a.keep_bag else []
                 cmd += ['--steer-table', a.steer_table] if a.steer_table else []
                 print('start %s (domains %d-%d)' % (fo.name, a.domain_base + 5 * slot, a.domain_base + 5 * slot + 4))
@@ -1411,14 +1672,29 @@ def main():
                     del running[slot]
                     free.append(slot)
         md = ['# odom_map_compare: %s' % out, '']
-        for fo in folders:
+        for fo in folders_all:
             p = out / run_key(fo.name) / 'summary.md'
             md.append(p.read_text() if p.exists() else '## %s\n\nFAILED: see %s/worker.log\n' % (fo.name, p.parent))
         (out / 'summary.md').write_text('\n'.join(md))
     for name, runs in groups:
         group_overlay(out, name, runs)
     print('-> %s' % out)
-    return 0
+    return 0 if a.groups_only else rc_all
+
+
+def _ros_ok():
+    try:
+        import rosbag2_py  # noqa: F401,F811
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_truth(folder):
+    try:
+        return bag_topics(folder)[0].get(SIM_TOPICS['truth'], (None, 0))[1] > 0
+    except SystemExit:
+        return False
 
 
 # ================================================================ self-test (synthetic track, no ROS)
