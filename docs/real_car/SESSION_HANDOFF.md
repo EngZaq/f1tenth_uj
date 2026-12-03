@@ -1,10 +1,27 @@
-# Real-car tests: session handoff (updated 2026-12-03: AUTO low-visibility test mode, offline)
+# Real-car tests: session handoff (updated 2026-12-03 afternoon: first autonomous drives on the floor)
 
 For Moatasem and for the next Claude Code session. Read this, then
 [REAL_CAR_BASELINE_2026-11-14.md](REAL_CAR_BASELINE_2026-11-14.md) (standard values) and
 [REAL_CAR_TEST_RESULTS.md](REAL_CAR_TEST_RESULTS.md) (every measured result). Code:
 `tools/real_car_tests/` (README there, sections "23 Nov", "23 Nov eve" and "28 Nov"). Numbers:
 `config/real_car/vehicle_params.yaml`; PS4 layout: `config/real_car/ps4_teleop.yaml`.
+
+**Status 3 Dec afternoon (car, floor; details: results row "First autonomous drives on the floor"):**
+- **First autonomous drives: PASS.** Three AUTO runs (`20261203_135737` / `140146` / `140334`, reactive driver wall / both,
+  git 7cee3a9, `auto_low_visibility_test:=true`, cap 0.30 m/s, steer caps 0.349 / 0.315, brake 5 A): the car drove
+  autonomously at **0.3 m/s** (VESC median 0.30) in the wall + pipe lane (operator note "0.68 / 0.72") for **22.5 / 23.1 /
+  30.5 s, 5.9 / 6.1 / 7.9 m** (RF2O), centred within median |target_y| 0.05 / 0.04 / 0.15 m (both walls seen).
+- **Every stop was correct, on a measured obstacle:** one per run, LATCH_STOP_FRONT_SCAN_NOT_CLEAR with
+  MEASURED_OBSTACLE_IN_SWEPT_PATH at 0.98 / 0.99 / 0.97 m (2-4 returns, steer +0.05 / +0.11 / -0.05 rad); ~0.1 m more
+  after the stop. The low-visibility mode waived only SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE (289 / 307 / 393 active ticks).
+- **Not yet shown by the data (check before writing it down):** a stop at a HARD steering angle where the swept arc meets
+  the wall. All three stops were at |steer| <= 0.11 rad; the hard-steer stretch of 140334 (up to +0.31 rad) had no
+  measured return in the path. Also confirm what "0.68 / 0.72" measures: the driver's wall fits put the walls ~0.85 m
+  each side (~1.7 m apart at 0.8 m ahead).
+- Bags intact (2 Dec's 183434 was not). Replay outputs + per-run summaries: `docs/real_car/runs/20261203_auto_reactive/`.
+  Live SLAM map + pose graph saved after 140334 in that evidence folder (`slam_map/`): an overlay of the whole session
+  (car carried back between runs), not a clean map of 140334; `hall_loop_map.py` can rebuild 140334 alone once the car
+  stack is stopped (it refuses while one runs).
 
 **Status 3 Dec (laptop, no car; nothing actuated; no ROS graph):**
 - **Mux `auto_low_visibility_test`** (`physical_drive_mux.py`, Zaid's file, own commit for his review; Moatasem's option b):
