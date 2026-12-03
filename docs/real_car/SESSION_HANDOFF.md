@@ -1,10 +1,23 @@
-# Real-car tests: session handoff (updated 2026-12-03 afternoon: first autonomous drives on the floor)
+# Real-car tests: session handoff (updated 2026-12-03 evening: analysis of all seven AUTO runs)
 
 For Moatasem and for the next Claude Code session. Read this, then
 [REAL_CAR_BASELINE_2026-11-14.md](REAL_CAR_BASELINE_2026-11-14.md) (standard values) and
 [REAL_CAR_TEST_RESULTS.md](REAL_CAR_TEST_RESULTS.md) (every measured result). Code:
 `tools/real_car_tests/` (README there, sections "23 Nov", "23 Nov eve" and "28 Nov"). Numbers:
 `config/real_car/vehicle_params.yaml`; PS4 layout: `config/real_car/ps4_teleop.yaml`.
+
+**Status 3 Dec evening (offline, no car): all seven AUTO runs analysed; read
+[AUTO_DAY_ANALYSIS_2026-12-03.md](AUTO_DAY_ANALYSIS_2026-12-03.md) before the next session.**
+- 362 s and 99 m in AUTO at 0.30 m/s. 9 / 9 safety stops were on measured returns (0.97-0.99 m); the car came to rest
+  within 0.06-0.09 m. PS4 KILL while driving: brake command 47-67 ms after the press, car at rest after 0.13 m.
+- PS4 link: no report gap over 50 ms while ARMED or AUTO_ACTIVE. The 0.131 s gap in 135737 was 32 s after the stop,
+  supervisor IDLE.
+- WALLS_LOST stalls (144421) are at the inner corner of the bend: the 60 deg side-wall rule plus the outer wall beyond
+  1.1 m. `lane_width_m` alone does not fix it. Recommendations (nothing changed): reposition before re-arming; a
+  driver parameter for the 60 deg limit (75) plus `lane_width_m` 2.5, after a replay check.
+- Above 0.3 m/s: first find out what the waived no-return blind spots are (54 % of active ticks, up to 0.24 m wide),
+  then a teleop brake test at 0.4 / 0.5, then 0.40 only (mux constant, launch, driver, a new vesc_t3_erpm3700.yaml).
+  Never use vesc_test_erpm3500.yaml for AUTO (brake_max 0).
 
 **Status 3 Dec afternoon (car, floor; details: results row "First autonomous drives on the floor"):**
 - **First autonomous drives: PASS.** Three AUTO runs (`20261203_135737` / `140146` / `140334`, reactive driver wall / both,
