@@ -315,7 +315,7 @@ def controller_check(w, r):
     w.set(())
     r.wait_for(r'PS4 check 3/4')
     w.set((), **thr(1.0))
-    r.wait_for(r'throttle = axis 4')
+    r.wait_for(r'throttle = axis %d' % THR_AXIS)
     w.set(())
     for name, b in (('R1', R1), ('L1', L1), ('circle', CIRCLE)):
         r.wait_for(r'press and release %s' % name)
