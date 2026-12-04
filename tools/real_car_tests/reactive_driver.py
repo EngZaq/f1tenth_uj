@@ -56,7 +56,7 @@ DEFAULTS = dict(
     mode='wall', follow='both', speed_mps=0.3, accel_mps2=0.5,
     max_steer_left_rad=0.349, max_steer_right_rad=0.315,
     lane_width_m=1.1, wall_distance_m=0.55, lookahead_m=0.8,
-    side_min_deg=20.0, side_max_deg=110.0, fit_x_max_m=1.4, min_wall_points=12,
+    side_min_deg=20.0, side_max_deg=110.0, fit_x_max_m=1.4, min_wall_points=12, side_wall_max_angle_deg=60.0,
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
@@ -78,7 +78,8 @@ def validate(p):
                       ('max_steer_right_rad', 0.0, STEER_CEILING), ('lane_width_m', 0.4, 3.0),
                       ('wall_distance_m', 0.15, 1.5), ('lookahead_m', 0.3, 3.0), ('accel_mps2', 0.05, 3.0),
                       ('steer_rate_rad_s', 0.1, 10.0), ('guard_search_rad', 0.0, 0.4), ('steer_step_rad', 0.005, 0.1),
-                      ('publish_hz', 10.0, 50.0), ('gap_bubble_m', 0.0, 1.0)):
+                      ('publish_hz', 10.0, 50.0), ('gap_bubble_m', 0.0, 1.0),
+                      ('side_wall_max_angle_deg', 30.0, 85.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo < v <= hi) and not (k == 'guard_search_rad' and v == 0.0):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
@@ -115,8 +116,8 @@ def fit_wall(x, y, p):
         if keep.all() or keep.sum() < p.min_wall_points:
             break
         x, y = x[keep], y[keep]
-    if dx < math.cos(math.radians(60.0)):                 # wall more than 60 deg off the car axis: not a side wall
-        return None
+    if dx < math.cos(math.radians(p.side_wall_max_angle_deg)):   # wall more than this (default 60 deg) off the car
+        return None                                                # axis: not a side wall
     return dict(cx=cx, cy=cy, dx=dx, dy=dy, n=int(x.size), angle_deg=math.degrees(math.atan2(dy, dx)),
                 rms=float(np.sqrt(np.mean(res[keep] ** 2))) if keep.any() else 0.0)
 
@@ -365,6 +366,24 @@ def self_test():
             continue
         raise AssertionError('accepted %r' % bad)
     assert abs(clamp(0.5, p0) - 0.349) < 1e-12 and abs(clamp(-0.5, p0) + 0.315) < 1e-12
+    rows = []
+    # side_wall_max_angle_deg (5 Dec): default 60 = the old fixed limit; 30 < v <= 85
+    assert p0.side_wall_max_angle_deg == 60.0
+    for bad in (30.0, 85.5, 90.0, float('nan')):
+        try:
+            validate(dict(side_wall_max_angle_deg=bad))
+        except ValueError:
+            continue
+        raise AssertionError('side_wall_max_angle_deg %r accepted' % bad)
+    assert validate(dict(side_wall_max_angle_deg=75)).side_wall_max_angle_deg == 75.0
+    tt = np.linspace(0.0, 1.0, 40)
+    for ang, lim, ok in ((55.0, 60.0, True), (62.0, 60.0, False), (62.0, 75.0, True), (74.0, 75.0, True),
+                         (77.0, 75.0, False)):
+        a_ = math.radians(ang)                       # 144421 inner corner: a wall 60.2-62.3 deg off the axis
+        w_ = fit_wall(0.3 + tt * math.cos(a_), 0.4 + tt * math.sin(a_), validate(dict(side_wall_max_angle_deg=lim)))
+        assert (w_ is not None) == ok, (ang, lim, w_)
+        assert w_ is None or abs(w_['angle_deg'] - ang) < 0.5, (ang, w_)
+    rows.append('side-wall limit: 55 deg wall fitted at 60, 62 deg refused at 60 / fitted at 75, 77 refused at 75')
     c = candidates(0.0, p0)
     assert c[0] == 0.0 and all(abs(x) <= 0.1 + 1e-9 for x in c) and len(c) == 9, c
     cf = candidates(0.0, p0, full=True)
@@ -373,7 +392,6 @@ def self_test():
     W = 1.1
     corr = np.array(poly([(-2.0, W / 2), (10.0, W / 2)]) + poly([(-2.0, -W / 2), (10.0, -W / 2)]) +
                     poly([(10.0, -W / 2), (10.0, W / 2)]))      # far end wall 9.8 m ahead (a hall wall)
-    rows = []
     for mode in ('wall', 'gap'):
         d = Driver(dict(mode=mode))
         o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 0.0, 'AUTO_ACTIVE')
@@ -439,7 +457,8 @@ def self_test():
             rows.append('%s lap %s: %.1f m, max |offset from centreline| %.3f m' % (
                 mode, 'clockwise (right turns)' if mirror else 'counter-clockwise (left turns)', s, worst))
     print('\n'.join('  ' + r for r in rows))
-    print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad; bad values refused), clamp, candidate '
+    print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad, side-wall limit 60 deg; bad values '
+          'refused), side-wall limit as a parameter (62 deg wall refused at 60, fitted at 75), clamp, candidate '
           'order; straight corridor ~0 (wall, gap), offset / heading corrected, follow left; left and right '
           'corners R 1.2 steer the right way; dead end -> DEAD_END stop, latched until the mux leaves AUTO_ACTIVE, '
           'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
@@ -553,6 +572,7 @@ def replay(folder, out, mode=None, every=1, sets=None):
 def main_node():
     import rclpy
     from ackermann_msgs.msg import AckermannDriveStamped
+    from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import LaserScan
@@ -563,8 +583,13 @@ def main_node():
             super().__init__('reactive_driver')
             vals = {}
             for k, v in DEFAULTS.items():
-                self.declare_parameter(k, v)
+                if isinstance(v, float):     # -p k:=75 (an integer) is accepted for a float parameter; validate() checks
+                    self.declare_parameter(k, v, ParameterDescriptor(dynamic_typing=True))
+                else:
+                    self.declare_parameter(k, v)
                 vals[k] = self.get_parameter(k).value
+                if isinstance(v, float) and isinstance(vals[k], int) and not isinstance(vals[k], bool):
+                    vals[k] = float(vals[k])
             self.drv = Driver(vals)
             self.scan, self.scan_at, self.mux, self.mux_at = None, None, None, None
             self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
@@ -574,10 +599,11 @@ def main_node():
             self.create_timer(1.0 / self.drv.p.publish_hz, self.tick)
             self.get_logger().warn(
                 'reactive_driver %s -> /exploration/drive at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
-                '%.3f / right %.3f rad, lane %.2f m, lookahead %.2f m. Not a safety system: the mux gates, the '
-                'PS4 hold and the physical cutoff stay in charge.' % (
+                '%.3f / right %.3f rad, lane %.2f m, wall distance %.2f m, lookahead %.2f m, side-wall limit %.0f deg. '
+                'Not a safety system: the mux gates, the PS4 hold and the physical cutoff stay in charge.' % (
                     self.drv.p.mode, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
-                    self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.lookahead_m))
+                    self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.wall_distance_m,
+                    self.drv.p.lookahead_m, self.drv.p.side_wall_max_angle_deg))
 
         def on_scan(self, msg):
             self.scan, self.scan_at = msg, time.monotonic()
