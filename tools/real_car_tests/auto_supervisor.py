@@ -17,7 +17,9 @@ If this program dies, /control/auto_hold goes stale -> the mux latches STOP afte
 Refuses to start unless: mux safety_mode autonomy with enable_autonomous_actuation true; converter t1b, stop method
 brake; exactly one /exploration/drive publisher (reactive_driver) with a fresh /reactive_driver/status; the driver's
 speed = the mux max_speed_mps and its per-side steering limits = the mux per-side caps, each within the converter
-table end; vesc_driver speed_max covers the speed; VESC timeout verified (vesc_timeout_check); one /ps4/joy publisher
+table end; vesc_driver speed_max covers the speed; VESC timeout verified (vesc_timeout_check); above 0.30 m/s (5 Dec,
+armed only) >= 3 floor L1 stops from that speed with brake command -> rest <= 0.50 m (teleop_onset.json under the
+evidence root); one /ps4/joy publisher
 with the teleop joy_node parameters + the controller check. enable_real_actuation false = a DISARMED rehearsal (the
 mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>_erpmmax<N>_<armed|disarmed>/.
 
@@ -122,7 +124,41 @@ class AutoHold:
         return bool(r1), req
 
 
-def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain):
+AUTO_BRAKE_GATE_FREE_MPS = 0.30     # 3 Dec AUTO speed: no floor brake test needed (stops measured in AUTO)
+AUTO_BRAKE_GATE_M = 0.50            # Moatasem 5 Dec: brake command -> rest <= 0.50 m (teleop_onset.py brake_stop_m)
+AUTO_BRAKE_GATE_N = 3               # L1 stops from at least the AUTO speed (- 0.05 m/s)
+AUTO_BRAKE_GATE_TOL_MPS = 0.05
+
+
+def auto_brake_gate(root, speed):
+    """5 Dec: AUTO above 0.30 m/s only after the floor brake test at that speed: >= 3 L1 stops (teleop_onset.json
+    of armed teleop_ps4 runs under root) from >= speed - 0.05 m/s, measured brake command -> rest, all <= 0.50 m.
+    -> (ok, reason)."""
+    if speed <= AUTO_BRAKE_GATE_FREE_MPS + 1e-9:
+        return True, '%.2f m/s <= %.2f m/s: no floor brake gate' % (speed, AUTO_BRAKE_GATE_FREE_MPS)
+    stops = []
+    for f in sorted(Path(root).expanduser().glob('*_teleop_ps4_v*_armed/teleop_onset.json')):
+        try:
+            rows = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        for r in rows if isinstance(rows, list) else []:
+            if r.get('event') == 'BRAKE_BUTTON' and r.get('brake_stop_m') is not None and \
+                    (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
+                stops.append((f.parent.name[:15], float(r['speed_mps']), float(r['brake_stop_m'])))
+    bad = [x for x in stops if x[2] > AUTO_BRAKE_GATE_M]
+    if bad:
+        return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m)'
+                       % (speed, bad[0][0], bad[0][2], bad[0][1], AUTO_BRAKE_GATE_M))
+    if len(stops) < AUTO_BRAKE_GATE_N:
+        return False, ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
+                       '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>)'
+                       % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed))
+    return True, '%d L1 stops from >= %.2f m/s, worst %.2f m <= %.2f m' % (
+        len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, max(x[2] for x in stops), AUTO_BRAKE_GATE_M)
+
+
+def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, '')):
     """Refusals before anything can arm (list of texts; empty = OK). st = mux status, drv = driver status."""
     out = []
     if st is None:
@@ -154,6 +190,8 @@ def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_m
         out.append(steer_issue)
     if not timeout_ok:
         out.append('VESC firmware timeout not verified (vesc_timeout_check)')
+    if not brake_gate[0]:
+        out.append(brake_gate[1])
     return out
 
 
@@ -225,6 +263,36 @@ def self_test():
     b2 = auto_problems(dict(st, max_speed_mps=0.5, max_steer_left_rad=0.28), drv, 1, ok, None, True, 2000.0, 8414.0)
     assert any('max_speed_mps:=0.30' in b for b in b2) and any('max_steer_left_rad:=0.349' in b for b in b2) and \
         any('speed_max 2000' in b for b in b2), b2
+    # 5 Dec brake gate above 0.30 m/s
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        assert auto_brake_gate(td, 0.30)[0] and not auto_brake_gate(td, 0.5)[0]
+        assert 'missing' in auto_brake_gate(td, 0.7)[1]
+        run = Path(td) / '20261205_150000_teleop_ps4_v0.70_brake5A_erpmmax12620_armed'
+        run.mkdir()
+        l1 = dict(event='BRAKE_BUTTON', speed_mps=0.69, brake_stop_m=0.31)
+        (run / 'teleop_onset.json').write_text(json.dumps([l1, l1, dict(l1, event='KILL')]))
+        assert 'missing' in auto_brake_gate(td, 0.7)[1]                       # 2 of 3
+        (run / 'teleop_onset.json').write_text(json.dumps([l1, l1, dict(l1, brake_stop_m=0.44)]))
+        ok7, why = auto_brake_gate(td, 0.7)
+        assert ok7 and 'worst 0.44' in why, why
+        assert auto_brake_gate(td, 0.5)[0]                                     # 0.7 stops cover 0.5
+        (run / 'teleop_onset.json').write_text(json.dumps([l1, l1, l1, dict(l1, brake_stop_m=0.52)]))
+        assert 'FAILED' in auto_brake_gate(td, 0.7)[1]
+        slow = Path(td) / '20261205_140000_teleop_ps4_v0.50_brake5A_erpmmax12620_armed'
+        slow.mkdir()
+        (slow / 'teleop_onset.json').write_text(json.dumps([dict(l1, speed_mps=0.5, brake_stop_m=0.15)] * 3))
+        (run / 'teleop_onset.json').write_text(json.dumps([dict(l1, brake_stop_m=None)] * 3))   # not measured
+        assert auto_brake_gate(td, 0.5)[0] and not auto_brake_gate(td, 0.7)[0]  # 0.5 stops do not cover 0.7
+        dis = Path(td) / '20261205_160000_teleop_ps4_v0.70_brake5A_erpmmax12620_disarmed'
+        dis.mkdir()
+        (dis / 'teleop_onset.json').write_text(json.dumps([l1] * 3))
+        assert not auto_brake_gate(td, 0.7)[0]                                  # disarmed runs never count
+    b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
+                       (False, 'floor brake test missing for 0.70 m/s'))
+    assert b3 == ['floor brake test missing for 0.70 m/s'], b3
+    print('PASS: brake gate above 0.30 m/s: >= 3 armed teleop_ps4 L1 stops from >= v - 0.05 m/s, brake command ->')
+    print('      rest <= 0.50 m (one over = refused; slower stops, unmeasured stops and disarmed runs do not count).')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
     print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
     print('      re-arm needed; circle / laptop key -> KILL (STOP 0.5 s, latched until options with R1 released);')
@@ -305,7 +373,10 @@ def main_run(args):
         vparams = node.get_params('vesc_driver', ['speed_max'])
         speed_max = vparams.get('speed_max')
         gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
-        bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain)
+        real = bool(st.get('real_actuation_enabled')) if st else False
+        gate = auto_brake_gate(root, float(drv['speed_param'])) if (drv and real) else (True, 'disarmed')
+        rt.say('floor brake gate: %s' % gate[1])
+        bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate)
         if bad:
             raise SystemExit('auto_supervisor REFUSED:\n  ' + '\n  '.join(bad))
         hold_pubs = node.get_publishers_info_by_topic('/control/auto_hold')
@@ -331,7 +402,8 @@ def main_run(args):
         drv_params = node.get_params('reactive_driver', list(__import__('reactive_driver').DEFAULTS))
         info = dict(test='auto_reactive', started=stamp, git_commit=commit, note=args.note, real=real,
                     mux_status_at_start=st, driver_status_at_start=drv, driver_params=drv_params,
-                    converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, ps4=dict(check, link=link),
+                    converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, brake_gate=gate[1],
+                    ps4=dict(check, link=link),
                     bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS)
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
         (out / 'README.md').write_text('# auto_reactive (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
