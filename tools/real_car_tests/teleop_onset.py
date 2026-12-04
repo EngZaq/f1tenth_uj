@@ -12,6 +12,10 @@ Controller switched off on the stand: PASS onset < 0.3 s; 0.3..0.5 s MARGINAL; >
 floor runs (SESSION_HANDOFF). For BRAKE_BUTTON on the floor: speed at the press (/sensors/core ERPM / gain), VESC
 distance from the press to |ERPM| < 100, the LiDAR front median (+/-3 deg) change over the same time, and the
 estimate v * onset + v^2 / (2 * floor_decel_mps2) (no deadman latency: the operator presses L1).
+5 Dec: the VESC reads "stopped" ~0.3 s / 5-8 cm before the car is at rest on the floor (sensorless, 2 Dec), so the
+L1 stop is also measured from the BRAKE COMMAND (converter STOP_BRAKE) to REST, rest = the LiDAR front median (and,
+separately, the RF2O path) changes by < 1 cm over 0.3 s. Brake gate (Moatasem 5 Dec): brake command -> rest
+<= 0.50 m (the larger of LiDAR and RF2O); 'at 0.7' = the stop projected to 0.7 m/s as d x (0.7 / v)^2.
 
   python3 teleop_onset.py <run folder>
   python3 teleop_onset.py --self-test
@@ -31,6 +35,8 @@ import params as vp  # noqa: E402
 STOP_EVENTS = ('DEADMAN_RELEASED', 'BRAKE_BUTTON', 'STICK_STOP', 'KILL', 'CONTROLLER_LOST')
 PASS_S, USB_S = 0.3, 0.5
 STOPPED_ERPM = 100.0
+BRAKE_GATE_M = 0.50          # Moatasem 5 Dec: at 0.7 m/s the stop (brake command -> rest) must be <= 0.50 m
+REST_STILL_M, REST_STILL_S, REST_HORIZON_S = 0.01, 0.3, 3.0
 
 
 def wall_from(detail, key):
@@ -90,6 +96,32 @@ def stop_distance(erpm, gain, t0):
     return v0, dist, None
 
 
+def rest_after(series, t0, decreasing=False):
+    """series = [(t, value)] sorted (LiDAR front median, or RF2O path length) -> (distance travelled from t0 to rest,
+    time of rest) or (None, None). Rest = the first time from which the value stays within REST_STILL_M for
+    REST_STILL_S, within REST_HORIZON_S of t0. decreasing: the value falls as the car moves (range to a wall ahead)."""
+    seg = [(t, v) for t, v in series if t0 - 0.1 <= t <= t0 + REST_HORIZON_S + REST_STILL_S]
+    before = [v for t, v in series if t <= t0]
+    if len(seg) < 3 or not before:
+        return None, None
+    v0 = before[-1]
+    for i, (ti, vi) in enumerate(seg):
+        if ti < t0:
+            continue
+        win = [v for t, v in seg[i:] if t <= ti + REST_STILL_S]
+        if seg[-1][0] < ti + REST_STILL_S:
+            return None, None
+        if max(win) - min(win) < REST_STILL_M:
+            return ((v0 - vi) if decreasing else (vi - v0)), ti
+    return None, None
+
+
+def brake_gate(d):
+    if d is None:
+        return 'NO MEASUREMENT'
+    return 'PASS (<= %.2f m)' % BRAKE_GATE_M if d <= BRAKE_GATE_M else 'FAIL (> %.2f m)' % BRAKE_GATE_M
+
+
 def nearest_scan(scans, t, before=False):
     """scans = [(t, front median m)] -> the first scan at or after t, or (before=True) the last one at or before t."""
     if before:
@@ -113,7 +145,7 @@ def verdict(onset):
     return 'FAIL (>= %.1f s): use the USB cable for floor runs' % USB_S
 
 
-def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None):
+def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None, rf2o=None):
     rows = []
     for ev in events:
         if ev['event'] not in STOP_EVENTS:
@@ -131,6 +163,15 @@ def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None):
                        lidar_distance_m=(r0 - r1) if (r0 is not None and r1 is not None) else None,
                        estimate_m=(v0 * (onset if math.isfinite(onset) else 0.0) + v0 * v0 / (2 * decel))
                        if v0 is not None else None)
+            if math.isfinite(onset):                       # 5 Dec: brake command -> rest
+                tb = t_ref + onset
+                dl, tl = rest_after(scans, tb, decreasing=True)
+                dr, tr = rest_after(rf2o or [], tb)
+                worst = max([d for d in (dl, dr) if d is not None], default=None)
+                rest_t = max([x for x in (tl, tr) if x is not None], default=None)
+                row.update(lidar_rest_m=dl, rf2o_rest_m=dr, rest_s=(rest_t - tb) if rest_t else None,
+                           brake_stop_m=worst, gate=brake_gate(worst),
+                           at_0p7_m=worst * (0.7 / v0) ** 2 if (worst is not None and v0) else None)
         rows.append(row)
     return rows
 
@@ -140,12 +181,15 @@ def fmt(x, nd=3):
 
 
 def report(rows):
-    out = ['| event | reference | brake onset s | verdict | speed m/s | VESC stop m | LiDAR stop m | estimate m |',
-           '|---|---|---|---|---|---|---|---|']
+    out = ['| event | reference | brake onset s | verdict | speed m/s | VESC stop m | LiDAR stop m | estimate m | '
+           'brake -> rest LiDAR / RF2O m | rest s | at 0.7 m/s m | gate |',
+           '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for r in rows:
-        out.append('| %s | %s | %s | %s | %s | %s | %s | %s |' % (
+        out.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s | %s | %s |' % (
             r['event'], r['reference'], fmt(r['onset_s']), r['verdict'], fmt(r.get('speed_mps'), 2),
-            fmt(r.get('vesc_distance_m')), fmt(r.get('lidar_distance_m')), fmt(r.get('estimate_m'))))
+            fmt(r.get('vesc_distance_m')), fmt(r.get('lidar_distance_m')), fmt(r.get('estimate_m')),
+            fmt(r.get('lidar_rest_m')), fmt(r.get('rf2o_rest_m')), fmt(r.get('rest_s'), 2), fmt(r.get('at_0p7_m')),
+            r.get('gate', '-')))
     return '\n'.join(out)
 
 
@@ -166,7 +210,14 @@ def load_run(folder):
     erpm = [(t, float(m.state.speed)) for t, m in data.get('/sensors/core', [])]
     scans = [(t, front_range(m, 3.0)) for t, m in data.get('/scan', [])]
     scans = [(t, r) for t, r in scans if math.isfinite(r)]
-    return events, joy, conv, erpm, scans, run_heartbeat(folder)
+    rf2o, path, last = [], 0.0, None                 # RF2O path length along the run
+    for t, m in data.get('/odom_rf2o', []):
+        xy = (m.pose.pose.position.x, m.pose.pose.position.y)
+        if last is not None:
+            path += math.hypot(xy[0] - last[0], xy[1] - last[1])
+        last = xy
+        rf2o.append((t, path))
+    return events, joy, conv, erpm, scans, run_heartbeat(folder), rf2o
 
 
 def run_heartbeat(folder):
@@ -227,10 +278,43 @@ def self_test():
     assert 'USB' in verdict(0.5) and verdict(float('inf')) == 'NO BRAKE SEEN'
     assert brake_onset([(1.0, 'DRIVE'), (2.0, 'DRIVE')], 1.5) == float('inf')
     assert '| CONTROLLER_LOST |' in report(rows)
+    # 5 Dec: brake command -> rest. 0.7 m/s, brake at 11.00 (L1 at 10.95), decel 0.9 m/s^2 -> 0.272 m in 0.78 s;
+    # LiDAR front median every 33 ms (+/-2 mm noise), RF2O path at 20 Hz; the VESC 'stops' at +0.3 s (sensorless)
+    import random
+    rnd = random.Random(3)
+    v, a, tb = 0.7, 0.9, 11.0
+
+    def x_at(t):                                     # distance driven since 10.0
+        if t <= tb:
+            return v * (t - 10.0)
+        tt = min(t - tb, v / a)
+        return v * (tb - 10.0) + v * tt - 0.5 * a * tt * tt
+    conv7 = [(10.0 + 0.02 * k, 'DRIVE') for k in range(50)] + [(11.0 + 0.02 * k, 'STOP_BRAKE') for k in range(100)]
+    erpm7 = [(10.0 + 0.01 * k, v * gain) for k in range(100)] + [
+        (11.0 + 0.01 * k, max(0.0, v * gain * (1 - 0.01 * k / 0.3))) for k in range(300)]
+    scans7 = [(10.0 + k / 30.0, 3.0 - x_at(10.0 + k / 30.0) + rnd.uniform(-0.002, 0.002)) for k in range(150)]
+    rf7 = [(10.0 + k / 20.0, x_at(10.0 + k / 20.0) * 0.98) for k in range(100)]
+    l7 = analyse([dict(wall='10.95', event='BRAKE_BUTTON', detail='L1 pressed: brake 5 A')], joy, conv7, erpm7,
+                 scans7, gain, decel, None, rf7)[0]
+    want = v * v / (2 * a)
+    assert abs(l7['lidar_rest_m'] - want) < 0.02 and abs(l7['rf2o_rest_m'] - 0.98 * want) < 0.02, l7
+    assert l7['lidar_distance_m'] < want - 0.05, l7                  # the VESC-timed LiDAR value under-counts
+    assert l7['gate'].startswith('PASS') and 0.6 < l7['rest_s'] < 1.0 and abs(l7['at_0p7_m'] - l7['brake_stop_m']) < 0.02
+    slow = analyse([dict(wall='10.95', event='BRAKE_BUTTON', detail='L1 pressed: brake 5 A')], joy, conv7, erpm7,
+                   scans7, gain, decel, None,
+                   [(t, d * 2.0) for t, d in rf7])[0]       # RF2O says twice as far: the larger one decides
+    assert abs(slow['brake_stop_m'] - slow['rf2o_rest_m']) < 1e-9 and slow['rf2o_rest_m'] > 0.5
+    assert slow['gate'].startswith('FAIL')
+    assert brake_gate(None) == 'NO MEASUREMENT' and brake_gate(0.5).startswith('PASS')
+    assert rest_after([(10.0, 1.0), (10.1, 0.9)], 10.0) == (None, None)            # never still within the data
+    assert 'gate' in report([l7])
     print('PASS: teleop_onset: reference per event (last /ps4/joy, last link report, event time), brake onset from')
     print('      the converter STOP_BRAKE, verdict < 0.3 / 0.3-0.5 / >= 0.5 s (USB), L1 stop distance (VESC, LiDAR,')
     print('      estimate), not-moving events, released-L1 rows skipped; hidraw heartbeat run: CONTROLLER_LOST from')
     print('      the last hidraw report (also PS4_STALE), source read from run_info.json. No ROS, no bag.')
+    print('PASS: L1 stop from the brake command to rest (LiDAR front median / RF2O path still < 1 cm over 0.3 s):')
+    print('      0.7 m/s at 0.9 m/s^2 -> 0.27 m (VESC-timed value under-counts), larger source decides, gate <= 0.50 m,')
+    print('      projection to 0.7 m/s.')
 
 
 def main():
@@ -244,9 +328,9 @@ def main():
     if not args.folder:
         ap.error('run folder or --self-test')
     p, ps4 = vp.load(), vp.load_ps4()
-    events, joy, conv, erpm, scans, heartbeat = load_run(args.folder)
+    events, joy, conv, erpm, scans, heartbeat, rf2o = load_run(args.folder)
     rows = analyse(events, joy, conv, erpm, scans, float(vp.get(p, 'drivetrain.speed_to_erpm_gain')),
-                   float(ps4['floor_decel_mps2']), heartbeat)
+                   float(ps4['floor_decel_mps2']), heartbeat, rf2o)
     print('heartbeat source: %s' % heartbeat)
     text = report(rows)
     print(text)
