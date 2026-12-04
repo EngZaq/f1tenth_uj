@@ -508,6 +508,10 @@ def self_test():
             rows.append('wall lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
     rows += adaptive_lane_test()
+    assert node_args_problem([]) is None and node_args_problem(['--ros-args', '-p', 'speed_mps:=0.5']) is None
+    assert node_args_problem(['--help']) == 'help' and node_args_problem(['-h', '--ros-args']) == 'help'
+    assert 'not started' in node_args_problem(['--mode', 'gap']) and 'not started' in node_args_problem(['x'])
+    rows.append('node start: --help / -h print the usage, any other argument before --ros-args is refused')
     print('\n'.join('  ' + r for r in rows))
     print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad, side-wall limit 60 deg; bad values '
           'refused), side-wall limit as a parameter (62 deg wall refused at 60, fitted at 75), clamp, candidate '
@@ -876,8 +880,27 @@ def main():
         print(json.dumps({k: v for k, v in s.items() if k != 'params'}, indent=1))
         print('-> %s/reactive_replay.png / .csv / .json' % out)
         return 0
+    bad = node_args_problem(sys.argv[1:])
+    if bad == 'help':
+        print(__doc__)
+        print('parameters (-p k:=v) and defaults:\n' + '\n'.join('  %s = %r' % kv for kv in DEFAULTS.items()))
+        return 0
+    if bad:
+        raise SystemExit(bad)
     main_node()
     return 0
+
+
+def node_args_problem(args):
+    """5 Dec: anything before --ros-args (--help, a typo) used to start the node anyway. -> None (start the node),
+    'help', or the refusal text."""
+    pre = args[:args.index('--ros-args')] if '--ros-args' in args else list(args)
+    if '-h' in pre or '--help' in pre:
+        return 'help'
+    if pre:
+        return ('reactive_driver.py: unknown argument(s) %s; node not started. Use --self-test, --replay <run> or '
+                '[--ros-args -p k:=v ...]' % ' '.join(pre))
+    return None
 
 
 if __name__ == '__main__':
