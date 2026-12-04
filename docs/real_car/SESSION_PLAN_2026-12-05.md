@@ -360,6 +360,13 @@ python3 tools/real_car_tests/driver_replay_grid.py $R --far-wall-m $(python3 -c 
 5. Without 2b: the smallest case that passes the straight and bend runs, plus the 0.3 m/s lap in step 4 as the real
    check.
 
+**`adaptive_lane` (commit `46124f2`) is not used on the car today.** It is off by default. When on, it measures the lane
+width while both walls are seen and, with one wall, steers half that width off it (instead of `wall_distance_m`).
+It has only been tested on synthetic lanes. To see it on the bags, add a comparison case (only for comparison; it
+cannot be the CANDIDATE unless you approve it):
+`--case adapt lane_width_m=$LW1 wall_distance_m=$WD adaptive_lane=true`. The replay CSV shows `lane_sample` /
+`lane_est`.
+
 ## 3. Brake tests, PS4 teleop on the floor (≈ 40 min)
 
 **Set-up:**
@@ -715,3 +722,5 @@ hide dark objects: no driving above 0.3 m/s next time until that is solved.
 | `a3995cd` | `auto_supervisor.py` | AUTO above 0.30 m/s only after the floor brake test at that speed |
 | `e844bf9` | `amcl_compare.py` (new) | AMCL vs live SLAM / odom from the AMCL record bag |
 | `d6b0d6f` | `map_measure.py` (new) | Map vs tape |
+| `3dad3fe` | this plan | |
+| `46124f2` | `reactive_driver.py` | `adaptive_lane` (default false): one wall -> offset by half the live lane width. Not used today |
