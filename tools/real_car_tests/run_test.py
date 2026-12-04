@@ -2002,9 +2002,17 @@ def self_test_28nov(p, world):
     assert 'unreadable' in teleop_speed_problem(0.3, 0.3, None, g)
     # VESC yaml in use, matched from the vesc_driver parameters
     import yaml
-    for name in ('vesc_teleop_erpm12620.yaml', 'vesc_t3_erpm2780.yaml'):
+    for name in ('vesc_teleop_erpm12620.yaml', 'vesc_t3_erpm2780.yaml', 'vesc_t3_erpm4630.yaml',
+                 'vesc_t3_erpm6480.yaml'):
         rp = yaml.safe_load((vp.CONFIG / name).read_text())['vesc_driver']['ros__parameters']
         assert vesc_yaml_match({k: rp[k] for k in VESC_MATCH_KEYS}, vp.CONFIG) == [name], name
+    # 5 Dec: the 0.5 / 0.7 m/s step files = vesc_t3_erpm2780.yaml except speed_min / speed_max (v x gain x 1.10)
+    t3 = yaml.safe_load((vp.CONFIG / 'vesc_t3_erpm2780.yaml').read_text())['vesc_driver']['ros__parameters']
+    for name, v in (('vesc_t3_erpm4630.yaml', 0.5), ('vesc_t3_erpm6480.yaml', 0.7)):
+        rp = yaml.safe_load((vp.CONFIG / name).read_text())['vesc_driver']['ros__parameters']
+        assert {k for k in rp if rp[k] != t3[k]} == {'speed_min', 'speed_max'}, name
+        assert rp['speed_max'] == -rp['speed_min'] and abs(v * g * 1.10 - rp['speed_max']) <= SPEED_MAX_ROUNDING, name
+        assert teleop_speed_problem(v, v, rp['speed_max'], g) is None, name
     tele = yaml.safe_load((vp.CONFIG / 'vesc_teleop_erpm12620.yaml').read_text())['vesc_driver']['ros__parameters']
     assert (tele['speed_max'], tele['servo_min'], tele['servo_max'], tele['brake_max']) == (12620.0, 0.40, 0.98, 10.0)   # live file: new servo clip 0.40-0.98 (2 Dec)
     assert abs(1.5 * g - tele['speed_max']) <= SPEED_MAX_ROUNDING
@@ -2460,7 +2468,8 @@ def self_test_2dec(p):
     import t1b_stop_converter as conv
     base = float(vp.get(p, 'steering.servo_offset'))
     assert base == 0.685 and conv.SERVO_DRIVE_CLIP == (0.40, 0.98), (base, conv.SERVO_DRIVE_CLIP)
-    for name in ('vesc_teleop_erpm12620.yaml', 'vesc_t3_erpm2780.yaml', 'vesc_t3_erpm4630.yaml', 'vesc_t2_servo_only.yaml'):
+    for name in ('vesc_teleop_erpm12620.yaml', 'vesc_t3_erpm2780.yaml', 'vesc_t3_erpm4630.yaml', 'vesc_t3_erpm6480.yaml',
+                 'vesc_t2_servo_only.yaml'):
         rp = yaml.safe_load((vp.CONFIG / name).read_text())['vesc_driver']['ros__parameters']
         assert (float(rp['servo_min']), float(rp['servo_max'])) == (0.40, 0.98), (name, rp)    # Moatasem 2 Dec
     for f in sorted(vp.CONFIG.glob('vesc_*.yaml')):                 # never a clip below 0.40 (left stop 0.38)
