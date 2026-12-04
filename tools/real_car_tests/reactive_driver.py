@@ -9,6 +9,10 @@ Per tick (publish_hz, default 20 Hz >= the 10 Hz rule for the 250 ms VESC timeou
      lookahead_m ahead = the middle of both wall lines there, or one wall line shifted by wall_distance_m (follow:
      both | left | right; with both, a side not seen falls back to the other). Pure pursuit to that point:
      delta = atan(wheelbase * 2 y / (L^2 + y^2)).
+     adaptive_lane (5 Dec, default false = the above unchanged): while both walls are fitted and within
+     ADAPTIVE_PARALLEL_DEG of each other, their perpendicular distance updates a smoothed live lane width
+     (exponential, adaptive_lane_alpha per scan); with one wall the offset is half that width instead of
+     wall_distance_m (still the fallback until a width has been measured). Only lanes <= 2 x lane_width_m are seen.
    gap: follow-the-gap inside +/- gap_fov_deg: a no-return is NOT free space (unknown = blocked, the mux's rule),
      ranges capped at gap_max_range_m, a bubble of gap_bubble_m around the nearest return is blocked, the widest run
      of beams > gap_min_range_m wins; pure pursuit to its middle beam.
@@ -59,11 +63,14 @@ DEFAULTS = dict(
     max_steer_left_rad=0.349, max_steer_right_rad=0.315,
     lane_width_m=1.1, wall_distance_m=0.55, lookahead_m=0.8,
     side_min_deg=20.0, side_max_deg=110.0, fit_x_max_m=1.4, min_wall_points=12, side_wall_max_angle_deg=60.0,
+    adaptive_lane=False, adaptive_lane_alpha=0.2,
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
 )
 LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
+ADAPTIVE_PARALLEL_DEG = 10.0   # adaptive_lane: both wall fits within this of each other -> a lane-width sample
+ADAPTIVE_MIN_WIDTH_M = 0.4
 SPEED_CEILING = 1.5      # = mux MAX_SPEED_CEILING; the mux cap is the real limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 
@@ -81,11 +88,13 @@ def validate(p):
                       ('wall_distance_m', 0.15, 1.5), ('lookahead_m', 0.3, 3.0), ('accel_mps2', 0.05, 3.0),
                       ('steer_rate_rad_s', 0.1, 10.0), ('guard_search_rad', 0.0, 0.4), ('steer_step_rad', 0.005, 0.1),
                       ('publish_hz', 10.0, 50.0), ('gap_bubble_m', 0.0, 1.0),
-                      ('side_wall_max_angle_deg', 30.0, 85.0)):
+                      ('side_wall_max_angle_deg', 30.0, 85.0), ('adaptive_lane_alpha', 0.0, 1.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo < v <= hi) and not (k == 'guard_search_rad' and v == 0.0):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    if not isinstance(q['adaptive_lane'], bool):
+        raise ValueError('adaptive_lane must be true or false, got %r' % (q['adaptive_lane'],))
     if q['wall_distance_m'] > q['lane_width_m']:
         raise ValueError('wall_distance_m %.2f > lane_width_m %.2f' % (q['wall_distance_m'], q['lane_width_m']))
     return SimpleNamespace(**q)
@@ -134,8 +143,19 @@ def pursuit_steer(x, y):
     return math.atan(WHEELBASE_M * 2.0 * y / d2) if d2 > 1e-6 else 0.0
 
 
-def wall_desired(a, r, p):
-    """-> (desired steer or None, info). Points in base_link (laser at x = LIDAR_X_M, yaw 0)."""
+def lane_width_sample(walls, L, p):
+    """Perpendicular distance between the left and right wall fits (m), or None: one missing, not parallel within
+    ADAPTIVE_PARALLEL_DEG, or outside ADAPTIVE_MIN_WIDTH_M .. 2 x lane_width_m."""
+    lw, rw = walls['left'], walls['right']
+    if lw is None or rw is None or abs(lw['angle_deg'] - rw['angle_deg']) > ADAPTIVE_PARALLEL_DEG:
+        return None
+    w = (wall_y_at(lw, L) - wall_y_at(rw, L)) * 0.5 * (lw['dx'] + rw['dx'])    # vertical gap x cos(wall angle)
+    return w if ADAPTIVE_MIN_WIDTH_M <= w <= 2.0 * p.lane_width_m else None
+
+
+def wall_desired(a, r, p, half_width=None):
+    """-> (desired steer or None, info). Points in base_link (laser at x = LIDAR_X_M, yaw 0). half_width: the
+    single-wall offset (adaptive_lane), None = wall_distance_m. info['width_sample'] = this scan's lane width."""
     fin = np.isfinite(r)
     rf = np.where(fin, r, 0.0)
     xs, ys = LIDAR_X_M + rf * np.cos(a), rf * np.sin(a)
@@ -154,6 +174,7 @@ def wall_desired(a, r, p):
                 right=None if walls['right'] is None else dict(n=walls['right']['n'],
                                                               y_L=round(wall_y_at(walls['right'], L), 3),
                                                               angle_deg=round(walls['right']['angle_deg'], 1)))
+    info['width_sample'] = lane_width_sample(walls, L, p)
     if not use:
         return None, dict(info, reason='WALLS_LOST')
     if len(use) == 2:
@@ -162,8 +183,10 @@ def wall_desired(a, r, p):
     else:
         s = use[0]
         w = walls[s]
-        yc = wall_y_at(w, L) - (1.0 if s == 'left' else -1.0) * p.wall_distance_m / w['dx']
+        off = p.wall_distance_m if half_width is None else half_width
+        yc = wall_y_at(w, L) - (1.0 if s == 'left' else -1.0) * off / w['dx']
         how = s
+        info['offset_m'] = round(off, 3)
     info.update(reason='WALL_' + how.upper(), target_y=round(yc, 3))
     return pursuit_steer(L, yc), info
 
@@ -245,12 +268,20 @@ class Driver:
         self.prev_t = None
         self.latch = None
         self.active_since = None
+        self.lane_est = None          # adaptive_lane: smoothed live lane width (m), None until both walls seen
 
     def decide(self, scan, now, mux_mode=None, mux_fresh=True):
         p = self.p
         a, r = scan_arrays(scan)
         if p.mode == 'wall':
-            d_raw, info = wall_desired(a, r, p)
+            half = 0.5 * self.lane_est if p.adaptive_lane and self.lane_est is not None else None
+            d_raw, info = wall_desired(a, r, p, half)
+            ws = info.get('width_sample')
+            if p.adaptive_lane and ws is not None:
+                self.lane_est = ws if self.lane_est is None else \
+                    (1.0 - p.adaptive_lane_alpha) * self.lane_est + p.adaptive_lane_alpha * ws
+            if p.adaptive_lane:
+                info['lane_est'] = None if self.lane_est is None else round(self.lane_est, 3)
         else:
             d_raw, info = gap_desired(a, r, p)
         dt = 0.0 if self.prev_t is None else max(0.0, now - self.prev_t)
@@ -312,14 +343,16 @@ def poly(points):
     return [(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1]) for i in range(len(points) - 1)]
 
 
-def oval(S=3.0, R=1.2, W=1.1):
+def oval(S=3.0, R=1.2, W=1.1, open_outer_bend=False):
     """Counter-clockwise oval: bottom straight y=0 (x 0..S, +x), left turns around (S, R) and (0, R).
+    open_outer_bend: no outer wall in the second bend (around (0, R)): only the inner wall is seen there.
     -> (segments, centreline offset function)."""
     segs = []
     for off in (-W / 2, W / 2):                    # outer (-), inner (+) relative to the centreline, left = inside
         Rr = R - off
-        pts = [(0.0, off), (S, off)] + arc(S, R, Rr, -math.pi / 2, math.pi / 2)[1:] + [(0.0, 2 * R - off)] + \
-            arc(0.0, R, Rr, math.pi / 2, 1.5 * math.pi)[1:]
+        pts = [(0.0, off), (S, off)] + arc(S, R, Rr, -math.pi / 2, math.pi / 2)[1:] + [(0.0, 2 * R - off)]
+        if not (open_outer_bend and off < 0):
+            pts += arc(0.0, R, Rr, math.pi / 2, 1.5 * math.pi)[1:]
         segs += poly(pts)
 
     def offset(x, y):
@@ -474,6 +507,7 @@ def self_test():
             assert stop is None and s >= lap - 0.05 and worst < 0.15, (v, mirror, stop, s, worst)
             rows.append('wall lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
+    rows += adaptive_lane_test()
     print('\n'.join('  ' + r for r in rows))
     print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad, side-wall limit 60 deg; bad values '
           'refused), side-wall limit as a parameter (62 deg wall refused at 60, fitted at 75), clamp, candidate '
@@ -482,7 +516,82 @@ def self_test():
           'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
           'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes; '
           'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
-          '(%.0f s). No ROS node started.' % (time.monotonic() - t0))
+          '(%.0f s); adaptive_lane (default off; lanes 1.2 / 1.8 / 2.5 m losing one wall, a bend with only the '
+          'inner wall, the estimate through both bends). No ROS node started.' % (time.monotonic() - t0))
+
+
+def adaptive_lane_test():
+    """adaptive_lane (5 Dec, A6): synthetic lanes 1.2 / 1.8 / 2.5 m whose right wall ends after 3 m (a 3.5 m wide
+    opening into the hall: the right wall is then out of the search), and an oval bend with no outer wall."""
+    rows = []
+    assert validate({}).adaptive_lane is False and Driver({}).lane_est is None
+    for bad in (dict(adaptive_lane='true'), dict(adaptive_lane=1), dict(adaptive_lane_alpha=0.0),
+                dict(adaptive_lane_alpha=1.5)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % bad)
+    assert parse_sets(['adaptive_lane=true', 'adaptive_lane_alpha=0.3']) == dict(adaptive_lane=True,
+                                                                                 adaptive_lane_alpha=0.3)
+    assert parse_sets(['adaptive_lane=false'])['adaptive_lane'] is False
+    try:
+        parse_sets(['adaptive_lane=yes'])
+        raise AssertionError('adaptive_lane=yes accepted')
+    except SystemExit:
+        pass
+
+    class Rec(Driver):
+        def decide(self, *a_, **k_):
+            o_ = super().decide(*a_, **k_)
+            self.seen.append(self.lane_est)
+            return o_
+
+    for W in (1.2, 1.8, 2.5):
+        segs = np.array(poly([(-2.0, W / 2), (14.0, W / 2)]) + poly([(-2.0, -W / 2), (3.0, -W / 2)]) +
+                        poly([(-2.0, -3.5), (14.0, -3.5)]) + poly([(14.0, -3.5), (14.0, W / 2)]))
+        side = lambda x, y: y if x >= 5.0 else 0.0                    # |y| = off the lane centre, one-wall part
+        res = {}
+        for adaptive in (False, True):
+            prm = dict(speed_mps=0.5, lane_width_m=1.5, adaptive_lane=adaptive)
+            d = Rec(prm)
+            d.seen = []
+            worst, s, stop, last = simulate(d, segs, side, (0.5, 0.0, 0.0), 8.0, dt=0.05, delay_steps=3)
+            assert stop is None and s >= 7.95, (W, adaptive, stop, s)
+            # the static target with the right wall gone: centre (adaptive) or wall_distance_m off the left wall
+            o = d.decide(raycast(segs, (8.0, 0.0, 0.0)), 1e3, 'AUTO_ACTIVE')
+            assert o['info']['reason'] == 'WALL_LEFT', (W, o['info'])
+            res[adaptive] = (worst, o['info']['target_y'], d.lane_est, d.seen)
+        (wf, yf, ef, _), (wa, ya, ea, seen) = res[False], res[True]
+        assert ef is None and abs(ea - W) < 0.03, (W, ea)               # estimate = the lane width
+        assert next(v for v in seen if v is not None) is not None and seen[0] is not None, seen[:3]
+        assert abs(ya) < 0.03 and abs(yf - (W / 2 - 0.55)) < 0.03, (W, ya, yf)
+        assert wa < 0.06, (W, wa)                                      # stays on the centre with one wall
+        assert W < 1.5 or wf > W / 2 - 0.55 - 0.08, (W, wf)            # fixed 0.55 m: hugs the left wall
+        rows.append('adaptive lane %.1f m, right wall gone after 3 m, 0.5 m/s, 0.15 s late: estimate %.3f m; max '
+                    '|off centre| %.3f m (fixed wall_distance 0.55: %.3f m, target %+.3f)' % (W, ea, wa, wf, yf))
+    # bend: oval lane 1.8 m, R 2.0, the second bend without its outer wall (inner wall only); default first
+    segs, off = oval(S=3.0, R=2.0, W=1.8, open_outer_bend=True)
+    lap = 2 * 3.0 + 2 * math.pi * 2.0
+    out = {}
+    for adaptive in (False, True):
+        d = Rec(dict(speed_mps=0.5, lane_width_m=1.5, adaptive_lane=adaptive))
+        d.seen = []
+        worst, s, stop, last = simulate(d, segs, off, (0.5, 0.0, 0.0), lap, dt=0.05, delay_steps=3)
+        assert stop is None and s >= lap - 0.05, (adaptive, stop, s)
+        out[adaptive] = (worst, [v for v in d.seen if v is not None])
+    (wf, _), (wa, seen) = out[False], out[True]
+    assert wa < 0.20 and wa < wf - 0.10, (wa, wf)
+    assert min(seen) > 1.8 - 0.15 and max(seen) < 1.8 + 0.15, (min(seen), max(seen))
+    rows.append('adaptive lane bend (oval 1.8 m, R 2.0, one bend without outer wall), 0.5 m/s, 0.15 s late: max '
+                '|offset| %.3f m (fixed 0.55: %.3f m); estimate %.3f .. %.3f m over the lap' % (
+                    wa, wf, min(seen), max(seen)))
+    # the default (off) is the old driver: same steering as before on the 3 Dec style corridor
+    W = 1.1
+    corr = np.array(poly([(-2.0, W / 2), (10.0, W / 2)]) + poly([(-2.0, -W / 2), (10.0, -W / 2)]))
+    o0 = Driver({}).decide(raycast(corr, (0.0, -0.1, 0.05)), 0.0, 'AUTO_ACTIVE')
+    assert 'lane_est' not in o0['info'] and 'offset_m' not in o0['info']
+    return rows
 
 
 # ---------------------------------------------------------------- replay on a recorded run
@@ -494,7 +603,12 @@ def parse_sets(items):
         k, _, v = it.partition('=')
         if k not in DEFAULTS:
             raise SystemExit('--set %s: unknown parameter (known: %s)' % (k, ', '.join(DEFAULTS)))
-        out[k] = type(DEFAULTS[k])(v)
+        if isinstance(DEFAULTS[k], bool):
+            if v.lower() not in ('true', 'false', '1', '0'):
+                raise SystemExit('--set %s: true or false, got %r' % (k, v))
+            out[k] = v.lower() in ('true', '1')
+        else:
+            out[k] = type(DEFAULTS[k])(v)
     return out
 
 
@@ -550,7 +664,9 @@ def replay_rows(data, params=None, every=1, counted_only=False):
                          counted=int(tv > 0.05 or mx['mode'] == 'AUTO_ACTIVE'),
                          left_y=lw['y_L'] if lw else '', left_angle=lw['angle_deg'] if lw else '',
                          right_y=rw['y_L'] if rw else '', right_angle=rw['angle_deg'] if rw else '',
-                         target_y=inf.get('target_y', '')))
+                         target_y=inf.get('target_y', ''),
+                         lane_sample=round(inf['width_sample'], 3) if inf.get('width_sample') is not None else '',
+                         lane_est=inf.get('lane_est', '') if inf.get('lane_est') is not None else ''))
     return rows, drv
 
 
@@ -684,11 +800,13 @@ def main_node():
             self.create_timer(1.0 / self.drv.p.publish_hz, self.tick)
             self.get_logger().warn(
                 'reactive_driver %s -> /exploration/drive at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
-                '%.3f / right %.3f rad, lane %.2f m, wall distance %.2f m, lookahead %.2f m, side-wall limit %.0f deg. '
+                '%.3f / right %.3f rad, lane %.2f m, wall distance %.2f m, lookahead %.2f m, side-wall limit %.0f deg, '
+                'adaptive lane %s. '
                 'Not a safety system: the mux gates, the PS4 hold and the physical cutoff stay in charge.' % (
                     self.drv.p.mode, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
                     self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.wall_distance_m,
-                    self.drv.p.lookahead_m, self.drv.p.side_wall_max_angle_deg))
+                    self.drv.p.lookahead_m, self.drv.p.side_wall_max_angle_deg,
+                    'ON (alpha %.2f)' % self.drv.p.adaptive_lane_alpha if self.drv.p.adaptive_lane else 'off'))
 
         def on_scan(self, msg):
             self.scan, self.scan_at = msg, time.monotonic()
