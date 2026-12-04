@@ -330,10 +330,12 @@ def oval(S=3.0, R=1.2, W=1.1):
     return np.array(segs), offset
 
 
-def simulate(drv, segs, offset, pose, laps_m, v=0.3, dt=0.05, mirror=False):
-    """Kinematic bicycle (rear axle), mux always AUTO_ACTIVE. -> (max |offset|, path m, stop or None, steps)."""
+def simulate(drv, segs, offset, pose, laps_m, v=0.3, dt=0.05, mirror=False, delay_steps=0):
+    """Kinematic bicycle (rear axle), mux always AUTO_ACTIVE; the steering acts delay_steps ticks late (scan age +
+    driver / mux / converter ticks + servo). -> (max |offset|, path m, stop or None, last output)."""
     x, y, th = pose
     s, worst, t = 0.0, 0.0, 0.0
+    pending = [0.0] * delay_steps
     while s < laps_m:
         sc = raycast(segs, (x, y, th))
         if mirror:                                  # mirrored world: reverse the beam order (left <-> right)
@@ -343,6 +345,9 @@ def simulate(drv, segs, offset, pose, laps_m, v=0.3, dt=0.05, mirror=False):
         if out['latch']:
             return worst, s, out['latch'], out
         d = -out['steer'] if mirror else out['steer']
+        if delay_steps:
+            pending.append(d)
+            d = pending.pop(0)
         vv = out['speed']
         x += vv * math.cos(th) * dt
         y += vv * math.sin(th) * dt
@@ -458,13 +463,25 @@ def self_test():
             assert worst < 0.25, (mode, mirror, worst)
             rows.append('%s lap %s: %.1f m, max |offset from centreline| %.3f m' % (
                 mode, 'clockwise (right turns)' if mirror else 'counter-clockwise (left turns)', s, worst))
+    # 5 Dec: 0.5 and 0.7 m/s (speed ramp 0.5 m/s^2 -> 0.7 after 1.4 s), steering 0.15 s late, lookahead 0.8
+    d = Driver(dict(speed_mps=0.7))
+    sp = [d.decide(raycast(corr, (0, 0, 0)), tt, 'AUTO_ACTIVE')['speed'] for tt in (0.0, 0.5, 1.0, 1.4, 2.0)]
+    assert [round(x, 3) for x in sp] == [0.0, 0.25, 0.5, 0.7, 0.7], sp
+    for v, mirrors in ((0.5, (False,)), (0.7, (False, True))):
+        for mirror in mirrors:
+            worst, s, stop, last = simulate(Driver(dict(speed_mps=v)), segs, off, (0.5, 0.0, 0.0), lap, dt=0.05,
+                                            mirror=mirror, delay_steps=3)
+            assert stop is None and s >= lap - 0.05 and worst < 0.15, (v, mirror, stop, s, worst)
+            rows.append('wall lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
+                v, 'clockwise' if mirror else 'counter-clockwise', worst))
     print('\n'.join('  ' + r for r in rows))
     print('PASS: parameters (defaults 0.3 m/s, left 0.349 / right 0.315 rad, side-wall limit 60 deg; bad values '
           'refused), side-wall limit as a parameter (62 deg wall refused at 60, fitted at 75), clamp, candidate '
           'order; straight corridor ~0 (wall, gap), offset / heading corrected, follow left; left and right '
           'corners R 1.2 steer the right way; dead end -> DEAD_END stop, latched until the mux leaves AUTO_ACTIVE, '
           'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
-          'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes '
+          'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes; '
+          'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
           '(%.0f s). No ROS node started.' % (time.monotonic() - t0))
 
 
