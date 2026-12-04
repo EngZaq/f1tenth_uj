@@ -22,6 +22,8 @@ Contents (each actuator topic has exactly one publisher and one subscriber):
   auto_low_visibility_test (3 Dec): false (default) | true = the mux's AUTO swept-path check does not stop on
     no-return rays (SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE / SWEEP_INSUFFICIENT_MEASURED_COVERAGE); a measured obstacle in the
     swept path and every other gate still stop. Needs safety_mode:=autonomy and max_speed_mps <= 0.3 (given).
+  auto_low_visibility_max_speed_mps (5 Dec): empty (default) = the mux cap 0.30 as before | a value in (0, 0.70]
+    (Moatasem's ceiling 5 Dec) = the mux parameter of the same name; then max_speed_mps <= that value is accepted.
 No explorer, lap watcher, joystick or trial adapter. Exactly one converter: an unknown
 `converter` value starts none, and the mux then refuses (ownership check fails closed).
 
@@ -147,10 +149,31 @@ def autonomy_flag(flag, safety_mode):
     return f
 
 
-def auto_low_visibility_flag(flag, safety_mode, max_speed_txt):
+AUTO_LOW_VISIBILITY_CAP = 0.30           # = mux AUTO_LOW_VISIBILITY_MAX_SPEED (default cap)
+AUTO_LOW_VISIBILITY_CAP_CEILING = 0.70   # = mux AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING (Moatasem 5 Dec)
+
+
+def auto_low_visibility_cap(cap_txt):
+    """5 Dec: launch auto_low_visibility_max_speed_mps. Empty = not passed (mux default 0.30) -> (0.30, []);
+    a value in (0, 0.70] -> (value, mux '-p' list, as a float: a ROS double parameter refuses an integer)."""
+    t = str(cap_txt).strip()
+    if not t:
+        return AUTO_LOW_VISIBILITY_CAP, []
+    try:
+        v = float(t)
+    except ValueError:
+        raise RuntimeError('auto_low_visibility_max_speed_mps must be a number, got %r' % cap_txt)
+    if not (math.isfinite(v) and 0.0 < v <= AUTO_LOW_VISIBILITY_CAP_CEILING):
+        raise RuntimeError('auto_low_visibility_max_speed_mps %r outside (0, %.2f]'
+                           % (cap_txt, AUTO_LOW_VISIBILITY_CAP_CEILING))
+    return v, ['-p', 'auto_low_visibility_max_speed_mps:=%.3f' % v]
+
+
+def auto_low_visibility_flag(flag, safety_mode, max_speed_txt, cap_txt=''):
     """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
-    max_speed_mps <= 0.3 (the mux refuses the same; refused here first with a clear message; the autonomy default cap
-    0.35 is refused)."""
+    max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 0.70). The mux
+    refuses the same; refused here first with a clear message; the autonomy default cap 0.35 is refused."""
+    cap = auto_low_visibility_cap(cap_txt)[0]
     f = str(flag).strip().lower()
     if f not in ('true', 'false'):
         raise RuntimeError('auto_low_visibility_test must be true or false, got %r' % flag)
@@ -161,9 +184,10 @@ def auto_low_visibility_flag(flag, safety_mode, max_speed_txt):
     try:
         v = float(max_speed_txt)
     except ValueError:
-        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= 0.3, got %r' % max_speed_txt)
-    if not (math.isfinite(v) and 0.0 < v <= 0.3):
-        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= 0.3, got %r' % max_speed_txt)
+        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= %.2f, got %r' % (cap, max_speed_txt))
+    if not (math.isfinite(v) and 0.0 < v <= cap):
+        raise RuntimeError('auto_low_visibility_test:=true needs max_speed_mps <= %.2f '
+                           '(auto_low_visibility_max_speed_mps), got %r' % (cap, max_speed_txt))
     return f
 
 
@@ -261,8 +285,28 @@ def self_test():
         except RuntimeError:
             pass
     assert mux_safety_params('autonomy', p0, ps4, std, '', 'ackermann_to_vesc', 'speed0')[1] == '0.35'  # -> refused
+    # 5 Dec cap: empty = 0.30 and nothing passed; 0.5 / 0.7 accepted only with the cap given; 0.71 refused
+    assert auto_low_visibility_cap('') == (0.30, []) and auto_low_visibility_cap('  ') == (0.30, [])
+    assert auto_low_visibility_cap('0.7') == (0.7, ['-p', 'auto_low_visibility_max_speed_mps:=0.700'])
+    assert auto_low_visibility_cap('1e-1')[1] == ['-p', 'auto_low_visibility_max_speed_mps:=0.100']
+    assert auto_low_visibility_flag('true', 'autonomy', '0.5', '0.5') == 'true'
+    assert auto_low_visibility_flag('true', 'autonomy', '0.7', '0.7') == 'true'
+    assert auto_low_visibility_flag('true', 'autonomy', '0.3', '0.7') == 'true'
+    assert auto_low_visibility_flag('false', 'autonomy', '1.0', '0.7') == 'false'
+    for args_ in (('true', 'autonomy', '0.5', ''), ('true', 'autonomy', '0.7', ''), ('true', 'autonomy', '0.71', '0.7'),
+                  ('true', 'autonomy', '0.7', '0.5'), ('true', 'autonomy', '0.3', '0.71'),
+                  ('true', 'autonomy', '0.3', '1'), ('true', 'autonomy', '0.3', '0'), ('true', 'autonomy', '0.3', 'x'),
+                  ('true', 'autonomy', '0.3', 'nan'), ('true', 'teleop', '0.5', '0.7'),
+                  ('false', 'autonomy', '0.3', '0.71')):
+        try:
+            auto_low_visibility_flag(*args_)
+            raise AssertionError('auto_low_visibility_test / cap accepted: %r' % (args_,))
+        except RuntimeError:
+            pass
     print('PASS: auto_low_visibility_test default false; true only with safety_mode autonomy and max_speed_mps <= 0.3')
     print('      (0.35 default / 0.31 / empty / teleop / bad value refused).')
+    print('PASS: auto_low_visibility_max_speed_mps empty = 0.30, not passed to the mux; 0.5 / 0.7 accepted only with')
+    print('      the cap given (passed as a float); 0.71 / cap above 0.70 / 0 / x / nan refused (also with the mode off).')
     assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
     assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
     assert autonomy_flag('false', 'teleop') == 'false' and autonomy_flag('True', 'autonomy') == 'true'
@@ -389,8 +433,10 @@ def generate_launch_description():
         safety, speed_txt, safety_log = mux_safety_params(
             LaunchConfiguration('safety_mode').perform(context), p, vp.load_ps4(), vis, max_speed.perform(context),
             converter.perform(context), LaunchConfiguration('stop_method').perform(context))
+        cap_txt = LaunchConfiguration('auto_low_visibility_max_speed_mps').perform(context)
         lowvis = auto_low_visibility_flag(LaunchConfiguration('auto_low_visibility_test').perform(context),
-                                          LaunchConfiguration('safety_mode').perform(context), speed_txt)
+                                          LaunchConfiguration('safety_mode').perform(context), speed_txt, cap_txt)
+        cap, cap_params = auto_low_visibility_cap(cap_txt)
         acts = [ExecuteProcess(
             cmd=['python3', '-u', os.path.join(bringup, 'python_nodes', 'physical_drive_mux.py'),
                  '--ros-args',
@@ -398,7 +444,7 @@ def generate_launch_description():
                  '-p', 'enable_autonomous_actuation:=%s' % autonomy_flag(
                      LaunchConfiguration('enable_autonomous_actuation').perform(context),
                      LaunchConfiguration('safety_mode').perform(context))] + vis + safety + [
-                 '-p', 'auto_low_visibility_test:=%s' % lowvis,
+                 '-p', 'auto_low_visibility_test:=%s' % lowvis] + cap_params + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
                      LaunchConfiguration('max_steer_left_rad').perform(context),
@@ -409,8 +455,8 @@ def generate_launch_description():
         if lowvis == 'true':
             acts.insert(0, LogInfo(msg='AUTO LOW-VISIBILITY TEST: mux AUTO swept-path check does not stop on no-return '
                                        'rays (unknown corridor / coverage); a MEASURED obstacle in the swept path, '
-                                       'the R1 hold, freshness, caps and KILL still stop. max_speed_mps %s. Spotter, '
-                                       'hand on the disconnect.' % speed_txt))
+                                       'the R1 hold, freshness, caps and KILL still stop. max_speed_mps %s (cap %.2f). '
+                                       'Spotter, hand on the disconnect.' % (speed_txt, cap)))
         if 'manual_allow_reduced_visibility:=true' in vis:
             acts.insert(0, LogInfo(msg='LOW-VISIBILITY MODE: mux MANUAL front threshold %s (AUTO and the 0.80 m '
                                        'obstacle gate unchanged). Runner: T3 (t3_low_visibility) or teleop <= 0.3 m/s '
@@ -429,6 +475,10 @@ def generate_launch_description():
                                           '(unknown corridor / coverage); measured obstacle and every other gate '
                                           'unchanged. Needs safety_mode:=autonomy and max_speed_mps <= 0.3. '
                                           'Default false.'),
+        DeclareLaunchArgument('auto_low_visibility_max_speed_mps', default_value='',
+                              description='5 Dec: speed cap of auto_low_visibility_test. Empty (default) = 0.30 as '
+                                          'before; a value in (0, 0.70] lets max_speed_mps go up to it (only after '
+                                          'the floor brake test at that speed).'),
         DeclareLaunchArgument('odom_source', default_value='rf2o',
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
