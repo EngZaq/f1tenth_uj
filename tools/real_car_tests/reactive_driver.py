@@ -28,6 +28,8 @@ wall fits, latch.
   python3 reactive_driver.py [--ros-args -p mode:=gap -p speed_mps:=0.3 ...]       node (with the AUTO stack)
   python3 reactive_driver.py --replay <run folder> [--out DIR] [--mode wall|gap]  what it would have commanded on a
                                                                                    recorded run (offline, no ROS graph)
+      counted scans = teleop moving (/manual/drive) or recorded AUTO_ACTIVE (/control/status); driver_replay_grid.py
+      runs many parameter sets on many runs and tabulates WALLS_LOST / far-wall fits per set
   python3 reactive_driver.py --self-test                                           synthetic scans + closed-loop laps
 """
 import argparse
@@ -479,55 +481,118 @@ def parse_sets(items):
     return out
 
 
-def replay(folder, out, mode=None, every=1, sets=None):
+def status_series(data):
+    """Recorded /control/status (JSON String) -> (times, [dict(mode, speed, steer)]); empty when not recorded."""
+    ts, vals = [], []
+    for t, m in data.get('/control/status') or []:
+        try:
+            d = json.loads(m.data)
+        except (ValueError, AttributeError):
+            continue
+        ts.append(t)
+        vals.append(dict(mode=d.get('mode'), speed=float(d.get('speed_mps') or 0.0),
+                         steer=float(d.get('steer_rad') or 0.0)))
+    return ts, vals
+
+
+def _pct(v, q):
+    return round(float(np.percentile(v, q)), 3) if len(v) else None
+
+
+def replay_rows(data, params=None, every=1, counted_only=False):
+    """Replay the driver on recorded scans (data = analyze.read_bag dict). -> (rows, Driver). A row is 'counted'
+    (= the car was being driven) while a recorded teleop command moved it (/manual/drive > 0.05 m/s) or while the
+    recorded mux mode was AUTO_ACTIVE (5 Dec: AUTO runs have no /manual/drive). counted_only: skip the other scans
+    (faster; the grid only uses counted scans)."""
     import bisect
-    import csv
-    import analyze as A
-    folder = Path(folder).expanduser()
-    bag = folder / 'bag' if (folder / 'bag' / 'metadata.yaml').exists() else folder
-    data = A.read_bag(bag)
     scans = data.get('/scan') or []
     if not scans:
-        raise SystemExit('no /scan in %s' % bag)
+        raise SystemExit('no /scan in the bag')
     man = data.get('/manual/drive') or []
     mt = [t for t, _ in man]
-    params = dict(sets or {})
-    if mode is not None:
-        params['mode'] = mode
-    drv = Driver(params)
-    out = Path(out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
+    st_t, st_v = status_series(data)
+    drv = Driver(dict(params or {}))
     rows, t0 = [], scans[0][0]
     for t, sc in scans[::every]:
         i = bisect.bisect_right(mt, t) - 1
         tv, ts = (man[i][1].drive.speed, man[i][1].drive.steering_angle) if i >= 0 else (0.0, 0.0)
+        j = bisect.bisect_right(st_t, t) - 1
+        mx = st_v[j] if j >= 0 and t - st_t[j] < 0.5 else dict(mode=None, speed=0.0, steer=0.0)
+        if counted_only and not (tv > 0.05 or mx['mode'] == 'AUTO_ACTIVE'):
+            continue
         o = drv.decide(sc, t, 'AUTO_ACTIVE')
         drv.latch = None                              # replay: show every decision, never latch
         tg = swept_path_guard(sc, max(0.0, tv), ts)['reason'] if tv > 0.05 else ''
+        inf = o['info']
+        lw, rw = inf.get('left'), inf.get('right')
         rows.append(dict(t=round(t - t0, 3), teleop_speed=round(tv, 3), teleop_steer=round(ts, 4),
                          driver_desired=round(o['desired'], 4), driver_steer=round(o['steer'], 4),
                          selection=o['selection'], driver_guard=o['guard'], stop=o['stop'] or '',
-                         teleop_guard=tg, reason=o['info'].get('reason'), checks=o['guard_checks']))
+                         teleop_guard=tg, reason=inf.get('reason'), checks=o['guard_checks'],
+                         mux_mode=mx['mode'] or '', mux_speed=round(mx['speed'], 3), mux_steer=round(mx['steer'], 4),
+                         counted=int(tv > 0.05 or mx['mode'] == 'AUTO_ACTIVE'),
+                         left_y=lw['y_L'] if lw else '', left_angle=lw['angle_deg'] if lw else '',
+                         right_y=rw['y_L'] if rw else '', right_angle=rw['angle_deg'] if rw else '',
+                         target_y=inf.get('target_y', '')))
+    return rows, drv
+
+
+def summarize(rows, drv, folder='', far_wall_m=1.5):
+    """Replay summary over the counted rows (teleop moving or recorded AUTO_ACTIVE). far_wall_m: a fitted wall
+    further than this from the car at lookahead_m counts as suspicious (hall wall, person, furniture)."""
+    moving = [r for r in rows if r['counted']]
+    tele = [r for r in moving if r['teleop_speed'] > 0.05]
+    auto = [r for r in moving if r['mux_mode'] == 'AUTO_ACTIVE']
+    auto_mv = [r for r in auto if r['mux_speed'] > 0.05]
+    err = [r['driver_steer'] - r['teleop_steer'] for r in tele]
+    count, tcount = {}, {}
+    for r in moving:
+        count[r['selection']] = count.get(r['selection'], 0) + 1
+    for r in tele:
+        tcount[r['teleop_guard']] = tcount.get(r['teleop_guard'], 0) + 1
+    ly = [abs(r['left_y']) for r in moving if r['left_y'] != '']
+    ry = [abs(r['right_y']) for r in moving if r['right_y'] != '']
+    ty = [abs(r['target_y']) for r in moving if r['target_y'] != '']
+    far = sum(1 for r in moving if (r['left_y'] != '' and abs(r['left_y']) > far_wall_m) or
+              (r['right_y'] != '' and abs(r['right_y']) > far_wall_m))
+    return dict(folder=str(folder), mode=drv.p.mode, params=vars(drv.p), scans=len(rows), moving_scans=len(moving),
+                counted_source=('auto' if auto else 'teleop' if tele else 'none'),
+                auto_active_scans=len(auto), teleop_moving_scans=len(tele),
+                steer_mae_vs_teleop_rad=round(float(np.mean(np.abs(err))), 4) if err else None,
+                steer_corr_vs_teleop=round(float(np.corrcoef([r['driver_steer'] for r in tele],
+                                                             [r['teleop_steer'] for r in tele])[0, 1]), 3)
+                if len(tele) > 2 and np.std([r['teleop_steer'] for r in tele]) > 0
+                and np.std([r['driver_steer'] for r in tele]) > 0 else None,
+                steer_mae_vs_recorded_auto_rad=round(float(np.mean([abs(r['driver_steer'] - r['mux_steer'])
+                                                                    for r in auto_mv])), 4) if auto_mv else None,
+                driver_selection_while_moving=count, teleop_command_guard_while_moving=tcount,
+                dead_end_while_moving=sum(1 for r in moving if r['stop'] == 'DEAD_END'),
+                walls_lost_while_moving=sum(1 for r in moving if r['stop'] in ('WALLS_LOST', 'NO_GAP')),
+                walls_lost_all_scans=sum(1 for r in rows if r['stop'] in ('WALLS_LOST', 'NO_GAP')),
+                both_walls_share=round(sum(1 for r in moving if r['reason'] == 'WALL_BOTH') / len(moving), 3)
+                if moving else None,
+                wall_left_abs_y_p05_p50_p95_max=[_pct(ly, 5), _pct(ly, 50), _pct(ly, 95), _pct(ly, 100)],
+                wall_right_abs_y_p05_p50_p95_max=[_pct(ry, 5), _pct(ry, 50), _pct(ry, 95), _pct(ry, 100)],
+                target_abs_y_p50_p95=[_pct(ty, 50), _pct(ty, 95)],
+                far_wall_m=far_wall_m, far_wall_scans=far)
+
+
+def replay(folder, out, mode=None, every=1, sets=None, far_wall_m=1.5):
+    import csv
+    import analyze as A
+    folder = Path(folder).expanduser()
+    bag = folder / 'bag' if (folder / 'bag' / 'metadata.yaml').exists() else folder
+    params = dict(sets or {})
+    if mode is not None:
+        params['mode'] = mode
+    rows, drv = replay_rows(A.read_bag(bag), params, every)
+    out = Path(out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
     with open(out / 'reactive_replay.csv', 'w', newline='') as fp:
         w = csv.DictWriter(fp, list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    moving = [r for r in rows if r['teleop_speed'] > 0.05]
-    err = [r['driver_steer'] - r['teleop_steer'] for r in moving]
-    count = {}
-    for r in moving:
-        count[r['selection']] = count.get(r['selection'], 0) + 1
-    tcount = {}
-    for r in moving:
-        tcount[r['teleop_guard']] = tcount.get(r['teleop_guard'], 0) + 1
-    summ = dict(folder=str(folder), mode=drv.p.mode, params=vars(drv.p), scans=len(rows), moving_scans=len(moving),
-                steer_mae_vs_teleop_rad=round(float(np.mean(np.abs(err))), 4) if err else None,
-                steer_corr_vs_teleop=round(float(np.corrcoef([r['driver_steer'] for r in moving],
-                                                             [r['teleop_steer'] for r in moving])[0, 1]), 3)
-                if len(moving) > 2 else None,
-                driver_selection_while_moving=count, teleop_command_guard_while_moving=tcount,
-                dead_end_while_moving=sum(1 for r in moving if r['stop'] == 'DEAD_END'),
-                walls_lost_while_moving=sum(1 for r in moving if r['stop'] in ('WALLS_LOST', 'NO_GAP')))
+    summ = summarize(rows, drv, folder, far_wall_m)
     (out / 'reactive_replay.json').write_text(json.dumps(summ, indent=1, default=str))
     try:
         import matplotlib
@@ -536,6 +601,9 @@ def replay(folder, out, mode=None, every=1, sets=None):
         fig, (ax, bx) = plt.subplots(2, 1, figsize=(13, 6.5), sharex=True, gridspec_kw=dict(height_ratios=[3, 1]))
         T = [r['t'] for r in rows]
         ax.plot(T, [r['teleop_steer'] for r in rows], '-', color='0.4', lw=1.2, label='teleop command (PS4, recorded)')
+        if summ['auto_active_scans']:
+            ax.plot(T, [r['mux_steer'] if r['mux_mode'] == 'AUTO_ACTIVE' else float('nan') for r in rows], '-',
+                    color='tab:green', lw=1.0, label='AUTO command (mux, recorded)')
         ax.plot(T, [r['driver_desired'] for r in rows], '-', color='tab:blue', lw=0.8, alpha=0.6,
                 label='driver desired (%s)' % drv.p.mode)
         ax.plot(T, [r['driver_steer'] for r in rows], '-', color='tab:orange', lw=1.2,
@@ -665,9 +733,11 @@ def main():
         ap.add_argument('--mode', choices=['wall', 'gap'])
         ap.add_argument('--every', type=int, default=1, help='use every Nth scan (default all)')
         ap.add_argument('--set', action='append', metavar='K=V', help='driver parameter for this replay (repeatable)')
+        ap.add_argument('--far-wall-m', type=float, default=1.5,
+                        help='count scans with a fitted wall further than this (suspect: hall wall / person)')
         a = ap.parse_args()
         out = a.out or str(Path(a.replay).expanduser().parent / ('reactive_replay_' + Path(a.replay).name[:15]))
-        s = replay(a.replay, out, a.mode, a.every, parse_sets(a.set))
+        s = replay(a.replay, out, a.mode, a.every, parse_sets(a.set), a.far_wall_m)
         print(json.dumps({k: v for k, v in s.items() if k != 'params'}, indent=1))
         print('-> %s/reactive_replay.png / .csv / .json' % out)
         return 0
