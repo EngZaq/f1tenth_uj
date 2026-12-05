@@ -14,7 +14,12 @@ the residual to slam stays < 0.15 m for 2 s.
 Proposed judgement (Moatasem decides): residual to slam RMS <= 0.10 m, max <= 0.25 m, yaw RMS <= 3 deg, no jump,
 converged within 5 s of motion start.
 
-  python3 amcl_compare.py <amcl record dir> [--out DIR]
+6 Dec: --same-mark / --expect-offset X Y YAW_DEG (default: off = unchanged). The rigid fit can hide a wrong AMCL
+frame (5 Dec 143551: seed 0.59 m / 175 deg off, residual looked small). When the live stack was started with the car on
+the tape mark that is the saved map's origin (6 Dec: final/clean/map_clean.yaml), the slam -> AMCL offset must be ~0:
+--same-mark expects (0, 0, 0); --expect-offset gives another expected offset. Beyond OFFSET_TOL_M / OFFSET_TOL_DEG:
+FRAME MISMATCH and the judgement FAILs.
+  python3 amcl_compare.py <amcl record dir> [--out DIR] [--same-mark | --expect-offset X Y YAW_DEG]
   python3 amcl_compare.py --self-test
 """
 import argparse
@@ -32,6 +37,7 @@ sys.path.insert(0, str(HERE))
 JUMP_M, JUMP_DEG = 0.30, 15.0
 CONVERGED_M, CONVERGED_HOLD_S = 0.15, 2.0
 JUDGE = dict(rms_m=0.10, max_m=0.25, yaw_rms_deg=3.0, converge_s=5.0)
+OFFSET_TOL_M, OFFSET_TOL_DEG = 0.15, 5.0     # 6 Dec --same-mark / --expect-offset: tape-mark placement tolerance
 
 
 def yaw_of(q):
@@ -155,7 +161,21 @@ def motion_start(odom, still_m=0.05):
     return None
 
 
-def analyse(amcl, slam, odom):
+def offset_problem(fit, expect):
+    """fit = compare() result; expect = (x, y, yaw_deg) or None. -> text or None."""
+    if expect is None or not fit:
+        return None
+    o = fit['offset']
+    d = math.hypot(o['x'] - expect[0], o['y'] - expect[1])
+    dy = abs(math.degrees(wrap(math.radians(o['yaw_deg'] - expect[2]))))
+    if d > OFFSET_TOL_M or dy > OFFSET_TOL_DEG:
+        return ('FRAME MISMATCH: slam -> AMCL offset (%.3f, %.3f, %.1f deg) is %.2f m / %.1f deg from the expected '
+                '(%.3f, %.3f, %.1f deg): AMCL is in a wrong frame (seed?) even if the residual is small'
+                % (o['x'], o['y'], o['yaw_deg'], d, dy, expect[0], expect[1], expect[2]))
+    return None
+
+
+def analyse(amcl, slam, odom, expect_offset=None):
     ms = motion_start(odom)
     res = dict(amcl_poses=len(amcl), motion_start_s=None if ms is None or not amcl else round(ms - amcl[0][0], 2),
                slam=compare(amcl, slam, ms), odom=compare(amcl, odom, ms), jumps=jumps(amcl),
@@ -167,6 +187,12 @@ def analyse(amcl, slam, odom):
                                    s['yaw_rms_deg'] <= JUDGE['yaw_rms_deg'] and not res['jumps'] and
                                    s['converged_s'] is not None and s['converged_s'] <= JUDGE['converge_s'])
         else 'FAIL (proposed rule): see the numbers')
+    if expect_offset is not None:
+        res['expected_offset'] = dict(x=expect_offset[0], y=expect_offset[1], yaw_deg=expect_offset[2])
+        res['frame_check'] = offset_problem(s, expect_offset) or 'OK (within %.2f m / %.0f deg)' % (
+            OFFSET_TOL_M, OFFSET_TOL_DEG)
+        if res['frame_check'].startswith('FRAME MISMATCH'):
+            res['judgement'] = 'FAIL (proposed rule): ' + res['frame_check']
     return res
 
 
@@ -199,12 +225,22 @@ def self_test():
     assert rl['slam']['converged_s'] is not None and rl['slam']['converged_s'] > 5.0, rl['slam']
     assert rl['judgement'].startswith('FAIL')
     assert analyse(amcl, [None] * len(amcl), odom)['judgement'] == 'NO DATA'
+    # 6 Dec frame check: the self-test slam frame is offset (0.1, -0.05, 2 deg) from AMCL's
+    assert 'frame_check' not in r
+    fit_off = r['slam']['offset']
+    ok = analyse(amcl, slam, odom, (fit_off['x'], fit_off['y'], fit_off['yaw_deg']))
+    assert ok['frame_check'].startswith('OK') and ok['judgement'].startswith('PASS'), ok
+    assert analyse(amcl, slam, odom, (0.0, 0.0, 0.0))['frame_check'].startswith('OK')      # 0.11 m / 2 deg
+    mis = analyse(amcl, slam, odom, (0.6, 0.0, 175.0))
+    assert mis['frame_check'].startswith('FRAME MISMATCH') and mis['judgement'].startswith('FAIL'), mis
     y, tx, ty = fit_rigid(np.array([[0, 0], [1, 0], [0, 1.0]]), np.array([[1, 1], [1, 2], [0, 1.0]]))
     assert abs(math.degrees(y) - 90) < 1e-6 and abs(tx - 1) < 1e-9 and abs(ty - 1) < 1e-9
     print('PASS: AMCL vs live SLAM / odom after a rigid fit (frame offset 2 deg / 0.1 m recovered), residual RMS / '
           'max / yaw, jumps (> %.2f m or > %.0f deg per update), convergence (< %.2f m for %.0f s), proposed '
           'judgement PASS on a clean lap, FAIL with a jump or late convergence, NO DATA without SLAM. No ROS.'
           % (JUMP_M, JUMP_DEG, CONVERGED_M, CONVERGED_HOLD_S))
+    print('PASS: 6 Dec frame check (--same-mark / --expect-offset): offset within %.2f m / %.0f deg OK; 0.6 m / 175 deg '
+          'off -> FRAME MISMATCH -> FAIL; not asked -> no check (unchanged).' % (OFFSET_TOL_M, OFFSET_TOL_DEG))
 
 
 def main():
@@ -214,11 +250,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('record')
     ap.add_argument('--out')
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--same-mark', action='store_true',
+                   help='live stack started on the saved map origin mark: expect offset (0, 0, 0)')
+    g.add_argument('--expect-offset', nargs=3, type=float, metavar=('X', 'Y', 'YAW_DEG'))
     a = ap.parse_args()
+    expect = (0.0, 0.0, 0.0) if a.same_mark else (tuple(a.expect_offset) if a.expect_offset else None)
     import analyze as A
     rec = Path(a.record).expanduser()
     amcl, slam, odom = tracks_from(A.read_bag(rec))
-    res = analyse(amcl, slam, odom)
+    res = analyse(amcl, slam, odom, expect)
     txt = json.dumps(res, indent=1)
     print(txt)
     out = Path(a.out).expanduser() if a.out else rec.parent / (rec.name + '_compare')
