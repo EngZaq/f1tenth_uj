@@ -180,6 +180,17 @@ def guard_speed_params(txt):
     raise RuntimeError('guard_speed_dependent must be true or false, got %r' % txt)
 
 
+def ekf_degeneracy_args(txt):
+    """6 Dec: launch ekf_degeneracy_mode (default false = ekf_shadow_inputs.py started exactly as before); true =
+    --degeneracy-mode (RF2O vx de-weighted while /scan is forward-degenerate). Only with odom_source:=ekf."""
+    t = str(txt).strip().lower()
+    if t in ('', 'false'):
+        return []
+    if t == 'true':
+        return ['--degeneracy-mode']
+    raise RuntimeError('ekf_degeneracy_mode must be true or false, got %r' % txt)
+
+
 def auto_low_visibility_flag(flag, safety_mode, max_speed_txt, cap_txt=''):
     """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
     max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 1.50). The mux
@@ -299,6 +310,13 @@ def self_test():
     # 5 Dec cap: empty = 0.30 and nothing passed; 0.5 / 0.7 accepted only with the cap given; 0.71 refused
     assert guard_speed_params('') == [] and guard_speed_params('false') == [] and guard_speed_params(' True ') == [
         '-p', 'guard_speed_dependent:=true']
+    assert ekf_degeneracy_args('false') == [] and ekf_degeneracy_args('') == [] and ekf_degeneracy_args(
+        'true') == ['--degeneracy-mode']
+    try:
+        ekf_degeneracy_args('1')
+        raise AssertionError('ekf_degeneracy_mode 1 accepted')
+    except RuntimeError:
+        pass
     try:
         guard_speed_params('yes')
         raise AssertionError('guard_speed_dependent yes accepted')
@@ -328,7 +346,8 @@ def self_test():
     print('PASS: auto_low_visibility_max_speed_mps empty = 0.30, not passed to the mux; 0.5 / 0.7 accepted only with')
     print('      the cap given (passed as a float); above the cap / cap above 1.50 / 0 / x / nan refused (also with the mode')
     print('      off); 1.0 / 1.5 accepted at their cap (6 Dec ceiling 1.50, = the mux); guard_speed_dependent false = not')
-    print('      passed, true = mux guard_speed_dependent:=true, other values refused.')
+    print('      passed, true = mux guard_speed_dependent:=true, other values refused; ekf_degeneracy_mode false = EKF inputs')
+    print('      started as before, true = --degeneracy-mode, other values refused.')
     assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
     assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
     assert autonomy_flag('false', 'teleop') == 'false' and autonomy_flag('True', 'autonomy') == 'true'
@@ -379,7 +398,8 @@ def generate_launch_description():
                 LogInfo(msg='ODOM SOURCE EKF (C1): odom -> base_link from ekf_node %s (VESC + gyro + RF2O vx); '
                             'RF2O publishes /odom_rf2o without TF. Keep the car STILL ~3 s after start (gyro '
                             'calibration in ekf_shadow_inputs.py).' % EKF_NODE),
-                ExecuteProcess(cmd=['python3', '-u', os.path.join(here, 'ekf_shadow_inputs.py')], output='screen'),
+                ExecuteProcess(cmd=['python3', '-u', os.path.join(here, 'ekf_shadow_inputs.py')] + ekf_degeneracy_args(
+                    LaunchConfiguration('ekf_degeneracy_mode').perform(context)), output='screen'),
                 Node(package='robot_localization', executable='ekf_node', name=EKF_NODE, output='screen',
                      parameters=[os.path.join(cfg, 'ekf_real_shadow.yaml'), {'publish_tf': True}],
                      remappings=[('odometry/filtered', '/ekf/odom')]),
@@ -505,6 +525,9 @@ def generate_launch_description():
         DeclareLaunchArgument('guard_speed_dependent', default_value='false',
                               description='6 Dec: mux speed-dependent swept-path travel (false = the 0.80 m guard, '
                                           'unchanged); true for the 1.0 / 1.5 m/s AUTO steps'),
+        DeclareLaunchArgument('ekf_degeneracy_mode', default_value='false',
+                              description='6 Dec: odom_source:=ekf only: true = ekf_shadow_inputs --degeneracy-mode '
+                                          '(RF2O vx de-weighted in corridors). Default false = unchanged.'),
         DeclareLaunchArgument('odom_source', default_value='rf2o',
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
