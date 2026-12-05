@@ -25,7 +25,11 @@ guard_speed_dependent:=true above 1.0 m/s, where that travel exceeds the fixed 0
 with the teleop joy_node parameters + the controller check. enable_real_actuation false = a DISARMED rehearsal (the
 mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>_erpmmax<N>_<armed|disarmed>/.
 
-  python3 auto_supervisor.py [--out-root DIR] [--note TEXT]
+6 Dec: --driver pure_pursuit (default reactive = everything above unchanged): the driver is pure_pursuit_driver.py;
+its /pure_pursuit/status carries the same speed_param / limits, so the same checks apply (speed_param = speed_mps, or
+v_max_mps with speed_profile). Evidence folder <stamp>_auto_pp_v<speed>_...; the bag adds /pure_pursuit/status,
+/pure_pursuit/xte and /amcl_shadow/pose.
+  python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
   python3 auto_supervisor.py --self-test
 """
 import argparse
@@ -52,6 +56,12 @@ REQUEST_TIMEOUT_S = 2.0
 KILL_STOP_S = 0.5
 DRIVER_STATUS_TTL_S = 1.0
 EXTRA_BAG_TOPICS = ['/exploration/drive', '/control/auto_hold', '/reactive_driver/status', '/ekf/odom']
+# 6 Dec: --driver pure_pursuit (default reactive): status topic, ROS node, evidence tag, extra bag topics
+DRIVERS = dict(reactive=dict(status='/reactive_driver/status', node='reactive_driver', module='reactive_driver',
+                             tag='auto_reactive', script='reactive_driver.py', bag=[]),
+               pure_pursuit=dict(status='/pure_pursuit/status', node='pure_pursuit_driver',
+                                 module='pure_pursuit_driver', tag='auto_pp', script='pure_pursuit_driver.py',
+                                 bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']))
 
 
 class AutoHold:
@@ -174,7 +184,8 @@ def auto_brake_gate(root, speed):
         len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, max(x[2] for x in stops), limit)
 
 
-def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, '')):
+def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, ''),
+                  driver='reactive'):
     """Refusals before anything can arm (list of texts; empty = OK). st = mux status, drv = driver status."""
     out = []
     if st is None:
@@ -184,9 +195,10 @@ def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_m
     if not st.get('autonomous_actuation_enabled'):
         out.append('mux enable_autonomous_actuation false: launch enable_autonomous_actuation:=true')
     if n_exploration != 1:
-        out.append('%d publishers on /exploration/drive (need exactly 1: reactive_driver.py)' % n_exploration)
+        out.append('%d publishers on /exploration/drive (need exactly 1: %s)' % (n_exploration,
+                                                                                 DRIVERS[driver]['script']))
     if drv is None:
-        out.append('no fresh /reactive_driver/status: start reactive_driver.py')
+        out.append('no fresh %s: start %s' % (DRIVERS[driver]['status'], DRIVERS[driver]['script']))
     else:
         v, cap = float(drv.get('speed_param', -1)), float(st.get('max_speed_mps', -1))
         if abs(v - cap) > 1e-6:
@@ -269,6 +281,11 @@ def self_test():
     drv = dict(speed_param=0.3, limits=[0.349, -0.315])
     ok = dict(method='brake')
     assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0) == []
+    assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0, driver='pure_pursuit') == []   # 6 Dec
+    assert 'start pure_pursuit_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0,
+                                                           driver='pure_pursuit')[0]
+    assert 'start reactive_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0)[0]
+    assert DRIVERS['reactive']['bag'] == [] and DRIVERS['reactive']['tag'] == 'auto_reactive'
     assert 'start the AUTO stack' in auto_problems(None, drv, 1, ok, None, True, None, 8414.0)[0]
     bad = auto_problems(dict(st, safety_mode='teleop', autonomous_actuation_enabled=False, max_speed_mps=0.5,
                              max_steer_left_rad=0.28), None, 2, dict(method='speed0'), 'cap issue', False, 2000.0,
@@ -352,7 +369,7 @@ def main_run(args):
                 self.hold_pub = self.create_publisher(Bool, '/control/auto_hold', 10)
                 self.req_pub = self.create_publisher(String, '/control/request_mode', 10)
                 self.create_subscription(String, '/control/status', self.on_status, 10)
-                self.create_subscription(String, '/reactive_driver/status', self.on_drv, 10)
+                self.create_subscription(String, DRIVERS[args.driver]['status'], self.on_drv, 10)
                 self.create_subscription(Joy, cfg['topic'], self.on_ps4, qos_profile_sensor_data)
 
             def on_status(self, msg):
@@ -407,7 +424,7 @@ def main_run(args):
         real = bool(st.get('real_actuation_enabled')) if st else False
         gate = auto_brake_gate(root, float(drv['speed_param'])) if (drv and real) else (True, 'disarmed')
         rt.say('floor brake gate: %s' % gate[1])
-        bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate)
+        bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate, args.driver)
         if bad:
             raise SystemExit('auto_supervisor REFUSED:\n  ' + '\n  '.join(bad))
         hold_pubs = node.get_publishers_info_by_topic('/control/auto_hold')
@@ -424,26 +441,28 @@ def main_run(args):
         real = bool(st.get('real_actuation_enabled'))
         method = 'brake%gA' % float(conv['brake_current_a'])
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        out = root / ('%s_auto_reactive_v%.2f_%s_erpmmax%s_%s' % (stamp, float(drv['speed_param']), method,
+        out = root / ('%s_%s_v%.2f_%s_erpmmax%s_%s' % (stamp, DRIVERS[args.driver]['tag'], float(drv['speed_param']),
+                                                       method,
                                                                   int(speed_max) if speed_max else 'NA',
                                                                   'armed' if real else 'disarmed'))
         out.mkdir(parents=True, exist_ok=False)
         commit = subprocess.run(['git', '-C', str(vp.REPO), 'rev-parse', '--short', 'HEAD'], capture_output=True,
                                 text=True).stdout.strip()
-        drv_params = node.get_params('reactive_driver', list(__import__('reactive_driver').DEFAULTS))
-        info = dict(test='auto_reactive', started=stamp, git_commit=commit, note=args.note, real=real,
+        dv = DRIVERS[args.driver]
+        drv_params = node.get_params(dv['node'], list(__import__(dv['module']).DEFAULTS))
+        info = dict(test=dv['tag'], driver=args.driver, started=stamp, git_commit=commit, note=args.note, real=real,
                     mux_status_at_start=st, driver_status_at_start=drv, driver_params=drv_params,
                     converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, brake_gate=gate[1],
                     ps4=dict(check, link=link),
-                    bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS)
+                    bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'])
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
-        (out / 'README.md').write_text('# auto_reactive (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
+        (out / 'README.md').write_text('# ' + dv['tag'] + ' (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
                                        '%.3f rad, %s, git %s\n- Note: %s\n\n## Operator notes\n\n(fill in)\n' % (
                                            stamp, 'ARMED' if real else 'DISARMED rehearsal', drv.get('mode'),
                                            float(drv['speed_param']), float(st['max_steer_left_rad']),
                                            float(st['max_steer_right_rad']), method, commit, args.note or '-'))
         bag_log = open(out / 'bag.log', 'w')
-        bag = subprocess.Popen(rt.bag_command(out / 'bag', rt.BAG_TOPICS + EXTRA_BAG_TOPICS), stdin=subprocess.DEVNULL,
+        bag = subprocess.Popen(rt.bag_command(out / 'bag', rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag']), stdin=subprocess.DEVNULL,
                                stdout=bag_log, stderr=subprocess.STDOUT, start_new_session=True)
         kb = rt.Keyboard(rt.Deadman(1.0, 1.0), {})
         m = AutoHold()
@@ -529,6 +548,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--out-root')
     ap.add_argument('--note', default='')
+    ap.add_argument('--driver', choices=sorted(DRIVERS), default='reactive',
+                    help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); default reactive')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
