@@ -31,6 +31,15 @@ first move; it flips only after u came back more than the threshold from its ext
 u + direction x k x gap / 2, clamped to the driving clip. Stand 2 Dec: straight at 0.72 approached rising (from the
 left), 0.65 falling (from the right) -> gap 0.07 around 0.685; the gap to use comes from a ground measurement.
 
+Speed-scheduled brake current (6 Dec, OFF by default): parameter brake_table = flat [v_mps, amps, v_mps, amps, ...]
+(speeds rising, amps in (0, BRAKE_TABLE_MAX_A]). Empty / unset (default) = brake_current_a at every stop, as before.
+When given, every stop (zero request, stale /drive = mux STOP / KILL / release) brakes with the table value at the
+speed COMMANDED just before the stop (linear between rows, the end values outside them; the commanded speed, not a
+measured one: the converter subscribes to /drive only), for brake_hold_s. A one-row table [0, A] = a constant A at
+every speed (the brake-table floor test at 12 / 15 A, which brake_current_a (<= 10 A) cannot express).
+Values above 10 A are clipped by the vesc_driver brake_max (10 in every VESC yaml before 6 Dec): use a yaml with
+brake_max >= the table maximum (vesc_teleop_erpm13880_brake15.yaml). 15 A = the VESC firmware ceiling.
+
   t1b_stop_converter.py --self-test
 """
 import argparse
@@ -45,6 +54,7 @@ import params as vp  # noqa: E402
 
 METHODS = ('speed0', 'brake', 'current0')
 BRAKE_MAX_A = 10.0      # never above the T1b yaml brake_max
+BRAKE_TABLE_MAX_A = 15.0   # brake_table only (6 Dec): the VESC firmware ceiling; needs a yaml with brake_max >= it
 HOLD_MAX_S = 5.0
 SERVO_OFFSET_MAX_DELTA = 0.05     # test override at most this far from the baseline offset
 SERVO_DRIVE_CLIP = (0.40, 0.98)   # NEW servo 2 Dec (Moatasem): left 0.40 (stop 0.38), right 0.98 (stop); = vehicle_params t2
@@ -161,27 +171,60 @@ class BacklashComp:
         return min(self.clip[1], max(self.clip[0], u + self.dir * self.half))
 
 
+def parse_brake_table(flat):
+    """flat [v, A, v, A, ...] -> [(v, A)] or None (empty). ValueError: odd length, speeds not rising from >= 0,
+    amps outside (0, BRAKE_TABLE_MAX_A], non-finite."""
+    flat = [float(x) for x in (flat or [])]
+    if not flat:
+        return None
+    if len(flat) % 2:
+        raise ValueError('brake_table needs pairs [v_mps, amps, ...], got %d values' % len(flat))
+    rows = list(zip(flat[0::2], flat[1::2]))
+    for i, (v, a) in enumerate(rows):
+        if not (math.isfinite(v) and math.isfinite(a) and v >= 0.0 and 0.0 < a <= BRAKE_TABLE_MAX_A):
+            raise ValueError('brake_table row %d (%r, %r): speed >= 0 and amps in (0, %.0f] needed'
+                             % (i, v, a, BRAKE_TABLE_MAX_A))
+        if i and v <= rows[i - 1][0]:
+            raise ValueError('brake_table speeds must rise, got %r after %r' % (v, rows[i - 1][0]))
+    return rows
+
+
+def brake_from_table(rows, v):
+    """linear interpolation of the table at speed v; the end values outside"""
+    v = abs(v) if math.isfinite(v) else 0.0
+    if v <= rows[0][0]:
+        return rows[0][1]
+    for (v0, a0), (v1, a1) in zip(rows, rows[1:]):
+        if v <= v1:
+            return a0 + (a1 - a0) * (v - v0) / (v1 - v0)
+    return rows[-1][1]
+
+
 class StopLogic:
     """Pure output selection. step() -> ('speed'|'brake'|'current', value, phase)."""
 
-    def __init__(self, method, brake_a, hold_s, erpm_gain, erpm_offset):
+    def __init__(self, method, brake_a, hold_s, erpm_gain, erpm_offset, brake_table=None):
         validate(method, brake_a, hold_s)
         self.method, self.brake_a, self.hold_s = method, brake_a, hold_s
         self.gain, self.offset = erpm_gain, erpm_offset
+        self.table = parse_brake_table(brake_table)     # None = brake_a at every stop (default)
         self.moving = False
         self.t_zero = None
+        self.v_last = 0.0                               # last commanded speed while driving
+        self.stop_a = brake_a                           # current of the stop in progress
 
     def step(self, now, speed, drive_age):
         fresh = drive_age is not None and drive_age < STALE_S
         if fresh and math.isfinite(speed) and speed > 1e-6:
-            self.moving, self.t_zero = True, None
+            self.moving, self.t_zero, self.v_last = True, None, speed
             return 'speed', self.gain * speed + self.offset, 'DRIVE'
         if self.moving:  # falling edge (zero request or stale /drive)
             self.moving, self.t_zero = False, now
+            self.stop_a = self.brake_a if self.table is None else brake_from_table(self.table, self.v_last)
         if self.method == 'speed0':
             return 'speed', 0.0, 'STOP_SPEED0'
         if self.method == 'brake' and self.t_zero is not None and now - self.t_zero < self.hold_s:
-            return 'brake', self.brake_a, 'STOP_BRAKE'
+            return 'brake', self.stop_a, 'STOP_BRAKE'
         return 'current', 0.0, 'RELEASED'  # brake after hold, current0, or idle before any motion
 
 
@@ -204,6 +247,30 @@ def self_test():
     assert s.step(3.1, 0.5, 0.01)[0] == 'speed'                          # next repeat
     assert s.step(3.2, 0.5, 0.25) == ('brake', 5.0, 'STOP_BRAKE')        # stale /drive = stop
     assert s.step(3.3, float('nan'), 0.01)[0] == 'brake'                 # non-finite = stop
+    # 6 Dec brake_table: default (none) = brake_a; table by the commanded speed before the stop; one row = constant
+    assert parse_brake_table([]) is None and parse_brake_table(None) is None
+    for bad in ([0.5], [0.5, 0.0], [0.5, 15.5], [1.0, 5.0, 0.5, 8.0], [-0.1, 5.0], [0.5, float('nan')]):
+        try:
+            parse_brake_table(bad)
+            raise AssertionError('brake_table accepted %r' % (bad,))
+        except ValueError:
+            pass
+    tab = [0.5, 5.0, 1.0, 8.0, 1.5, 12.0]
+    t = StopLogic('brake', 5.0, 2.0, g, 0.0, tab)
+    t.step(0.0, 1.0, 0.01)
+    assert t.step(0.1, 0.0, 0.01) == ('brake', 8.0, 'STOP_BRAKE')
+    t.step(3.0, 1.25, 0.01)
+    assert t.step(3.1, 1.25, 0.3) == ('brake', 10.0, 'STOP_BRAKE')     # stale /drive: table at 1.25 m/s
+    t.step(6.0, 0.3, 0.01)
+    assert t.step(6.1, 0.0, 0.01)[1] == 5.0                             # below the first row: its value
+    t.step(9.0, 1.6, 0.01)
+    assert t.step(9.1, 0.0, 0.01)[1] == 12.0                            # above the last row: its value
+    one = StopLogic('brake', 5.0, 2.0, g, 0.0, [0.0, 15.0])
+    one.step(0.0, 0.7, 0.01)
+    assert one.step(0.1, 0.0, 0.01) == ('brake', 15.0, 'STOP_BRAKE')
+    d = StopLogic('brake', 5.0, 2.0, g, 0.0)
+    d.step(0.0, 1.5, 0.01)
+    assert d.step(0.1, 0.0, 0.01) == ('brake', 5.0, 'STOP_BRAKE')      # default unchanged at any speed
     c = StopLogic('current0', 5.0, 2.0, g, 0.0)
     c.step(0.0, 0.5, 0.01)
     assert c.step(0.1, 0.0, 0.01) == ('current', 0.0, 'RELEASED')
@@ -407,7 +474,8 @@ def self_test():
     half = BacklashComp(0.07, 0.5, 0.005)
     half.step(0.685)
     assert abs(half.step(0.70) - 0.7175) < 1e-12                                  # k scales the offset
-    print('PASS: method/limit validation, drive pass-through, brake hold then release,')
+    print('PASS: method/limit validation, drive pass-through, brake hold then release, brake_table (6 Dec, default off):')
+    print('      table by the commanded speed before the stop, ends held, one row = constant, bad tables refused,')
     print('      current0, speed0, stale and non-finite /drive stop, servo_offset override limits,')
     print('      per-side servo gains (limits, T3 values), output clamp (old-servo logic on 0.10-0.68);')
     print('      steering table (T3 yaml points, interpolation, clamp to +/-0.28, monotonic, 10 bad tables refused);')
@@ -452,13 +520,22 @@ def main():
             self.declare_parameter('servo_gain_right', s_gain)
             self.declare_parameter('steer_table_left', Parameter.Type.DOUBLE_ARRAY)    # unset = per-side gains
             self.declare_parameter('steer_table_right', Parameter.Type.DOUBLE_ARRAY)
+            self.declare_parameter('brake_table', Parameter.Type.DOUBLE_ARRAY)       # unset = brake_current_a
             self.declare_parameter('backlash_gap_servo', 0.0)                  # 0 = compensation OFF (default)
             self.declare_parameter('backlash_k', 1.0)
             self.declare_parameter('backlash_reversal_threshold_servo', 0.005)
             method = str(self.get_parameter('method').value)
             brake_a = float(self.get_parameter('brake_current_a').value)
             hold_s = float(self.get_parameter('brake_hold_s').value)
-            self.logic = StopLogic(method, brake_a, hold_s, gain, offset)  # raises -> node exits
+            try:
+                table = list(self.get_parameter('brake_table').value or [])
+            except ParameterUninitializedException:
+                table = []
+            self.logic = StopLogic(method, brake_a, hold_s, gain, offset, table)  # raises -> node exits
+            if self.logic.table:
+                self.get_logger().warn('TEST speed-scheduled brake table (v m/s -> A, commanded speed before the stop):'
+                                       ' %s. Above 10 A the vesc_driver yaml needs brake_max >= %.1f.' % (
+                                           self.logic.table, max(a for _, a in self.logic.table)))
             self.servo_offset = float(self.get_parameter('servo_offset').value)
             validate_servo_offset(self.servo_offset, s_offset)              # raises -> node exits
             if abs(self.servo_offset - s_offset) > 1e-9:
@@ -524,7 +601,8 @@ def main():
                 servo_gain_right=self.gain_right, steer_mode='table' if self.tables else 'gain',
                 steer_limits=[self.tables[1][-1][0], self.tables[0][-1][0]] if self.tables else None,
                 servo_raw=round(servo_raw, 4), backlash_dir=self.backlash.dir,
-                backlash_half=round(self.backlash.half, 4)),
+                backlash_half=round(self.backlash.half, 4),
+                brake_table=self.logic.table, v_before_stop=round(self.logic.v_last, 3)),
                 separators=(',', ':'))))
 
     rclpy.init()
