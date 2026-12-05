@@ -21,10 +21,14 @@ Inputs (all already in base_link, so the EKF needs no TF; header stamp = sensor 
            (21 Nov: IMU x points BACKWARD - forward accel reads negative on +x - and the mount is
            tilted ~9-10 deg; 23 Nov eve TF in vehicle_params: pitch pi + tilt). Gravity is removed by the projection.
 - rf2o     /odom_rf2o twist vx, vyaw (its covariance fields are 0).
+           6 Dec, degeneracy_mode (default OFF = unchanged): vx variance x DEWEIGHT while the latest /scan is
+           forward-degenerate (scan_degeneracy.py: corridor, normals all lateral; RF2O vx then reads ~0 while the car
+           moves - hall_loop_20261123_172534). The verdict ages out after DEGENERACY_MAX_AGE_S (then trusted again).
 Still calibration (gyro bias + gravity): replay = the 1 s before each drive command; live = at start-up,
 StillCalib.SECONDS of samples with gyro std <= GYRO_STILL_STD; retried with a log line until the car is
 still (F-18 lesson: never exit on motion).
-  ekf_shadow_inputs.py [--no-rf2o]            live node (stack running; shadow only)
+  ekf_shadow_inputs.py [--no-rf2o] [--degeneracy-mode]   live node (stack running; shadow only); also
+                                              --ros-args -p degeneracy_mode:=true (default false)
   ekf_shadow_inputs.py --self-test
 """
 import argparse
@@ -50,6 +54,7 @@ YAW_MODE = 'tilt'          # 'tilt' (23 Nov eve): gyro . gravity direction; 'gz'
 BIG = 1.0e6
 GYRO_STILL_STD = math.radians(0.5)    # rad/s, same limit as the bmi160 driver's own calibration
 RF2O_STALE_S = 0.2         # = EKF sensor_timeout: older than this, the EKF stops fusing RF2O (C1 -> C0)
+DEGENERACY_MAX_AGE_S = 0.3  # scan verdict older than this: not degenerate (scans arrive at ~30 Hz)
 TOPICS = dict(vesc='/ekf_shadow/in/vesc', vesc_dw='/ekf_shadow/in/vesc_dw', imu='/ekf_shadow/in/imu',
               rf2o='/ekf_shadow/in/rf2o')
 
@@ -200,7 +205,11 @@ def imu_msg(header_stamp, gyro, accel, cal):
     return o
 
 
-def rf2o_msg(src):
+def rf2o_vx_variance(degenerate):
+    return R_RF_VX * DEWEIGHT if degenerate else R_RF_VX
+
+
+def rf2o_msg(src, degenerate=False):
     from nav_msgs.msg import Odometry
     o = Odometry()
     o.header.stamp, o.header.frame_id, o.child_frame_id = src.header.stamp, 'odom', 'base_link'
@@ -208,7 +217,7 @@ def rf2o_msg(src):
     o.twist.twist.angular.z = src.twist.twist.angular.z
     _diag(o.pose.covariance, 6)
     _diag(o.twist.covariance, 6)
-    o.twist.covariance[0], o.twist.covariance[35] = R_RF_VX, R_RF_WZ
+    o.twist.covariance[0], o.twist.covariance[35] = rf2o_vx_variance(degenerate), R_RF_WZ
     return o
 
 
@@ -265,6 +274,19 @@ def self_test():
     r = fr.report(2.5)
     assert fr.stale_events == 1 and abs(r['max_gap_s'] - 0.55) < 1e-9 and abs(r['lat_med_ms'] - 50) < 1e-6
     assert 13.0 < r['hz'] < 15.0, r
+    assert rf2o_vx_variance(False) == R_RF_VX and rf2o_vx_variance(True) == R_RF_VX * DEWEIGHT
+    try:
+        from nav_msgs.msg import Odometry
+        src = Odometry()
+        src.twist.twist.linear.x = 0.7
+        assert rf2o_msg(src).twist.covariance[0] == R_RF_VX                        # default: unchanged
+        assert rf2o_msg(src, True).twist.covariance[0] == R_RF_VX * DEWEIGHT
+        assert rf2o_msg(src, True).twist.covariance[35] == R_RF_WZ                 # yaw rate untouched
+        msg_note = 'message checked'
+    except ImportError:
+        msg_note = 'nav_msgs not sourced: message not checked'
+    print('PASS: degeneracy_mode: RF2O vx variance x %.0f while degenerate, default unchanged (%s).'
+          % (DEWEIGHT, msg_note))
     print('PASS: RF2O freshness: stale after %.1f s (once per gap), max gap, latency, rate.' % RF2O_STALE_S)
     print('PASS: VESC vx/gain, brake phase parse, de-weight rule (brake, 0 < |ERPM| < %.0f, 0 trusted),'
           % SENSORLESS_ERPM)
@@ -279,6 +301,8 @@ def self_test():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--no-rf2o', action='store_true', help='do not forward /odom_rf2o')
+    ap.add_argument('--degeneracy-mode', action='store_true',
+                    help='RF2O vx variance x DEWEIGHT while /scan is forward-degenerate (= -p degeneracy_mode:=true)')
     ap.add_argument('--self-test', action='store_true')
     args, _ = ap.parse_known_args()
     if args.self_test:
@@ -307,6 +331,19 @@ def main():
             self.t_start = self.get_clock().now()
             self.create_timer(5.0, self.check_status)
             self.fresh = Rf2oFreshness()
+            self.degeneracy_mode = bool(self.declare_parameter('degeneracy_mode', False).value) or args.degeneracy_mode
+            self.degenerate = None
+            self.deg_counts = [0, 0]
+            if self.degeneracy_mode and not args.no_rf2o:
+                import scan_degeneracy as sd
+                from sensor_msgs.msg import LaserScan
+                self.sd = sd
+                self.degenerate = sd.DegeneracyState(DEGENERACY_MAX_AGE_S)
+                self.laser_yaw = float(vp.get(vp.load(), 'lidar.yaw_rad'))
+                self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
+                self.create_timer(10.0, self.report_degeneracy)
+                self.get_logger().warning('degeneracy_mode ON: RF2O vx variance x %.0f while /scan is forward-'
+                                          'degenerate (fx < %.2f)' % (DEWEIGHT, sd.FX_DEGENERATE))
             if not args.no_rf2o:
                 self.create_timer(0.1, self.check_rf2o)
                 self.create_timer(10.0, self.report_rf2o)
@@ -343,9 +380,22 @@ def main():
                 return
             self.pub['imu'].publish(imu_msg(m.header.stamp, (g.x, g.y, g.z), (a.x, a.y, a.z), self.cal))
 
+        def on_scan(self, m):
+            info = self.sd.scan_msg_info(m, self.laser_yaw)
+            self.degenerate.update(self.now_s(), info['degenerate'])
+
+        def report_degeneracy(self):
+            n, d = self.deg_counts
+            self.get_logger().info('degeneracy_mode: %d of %d RF2O messages (10 s) de-weighted' % (d, n))
+            self.deg_counts = [0, 0]
+
         def on_rf2o(self, m):
             self.fresh.add(self.now_s(), m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
-            self.pub['rf2o'].publish(rf2o_msg(m))
+            deg = self.degenerate.at(self.now_s()) if self.degenerate else False
+            if self.degenerate:
+                self.deg_counts[0] += 1
+                self.deg_counts[1] += int(deg)
+            self.pub['rf2o'].publish(rf2o_msg(m, deg))
 
         def now_s(self):
             return self.get_clock().now().nanoseconds * 1e-9

@@ -200,7 +200,18 @@ def calib_startup(imu):
     return None, None
 
 
-def build_inputs(data, w0, w1, cal, gain, out_dir):
+def degeneracy_flags(data, laser_yaw=0.0):
+    """(times, flags) of the bag's /scan verdicts (scan_degeneracy), receive time = when the live node has them."""
+    import scan_degeneracy as sd
+    ts, fl = [], []
+    for t, m in data.get('/scan', []):
+        ts.append(t)
+        fl.append(sd.scan_msg_info(m, laser_yaw)['degenerate'])
+    return ts, fl
+
+
+def build_inputs(data, w0, w1, cal, gain, out_dir, degeneracy=None):
+    """degeneracy: None (default, unchanged) or degeneracy_flags(data) = ekf_shadow_inputs degeneracy_mode."""
     import rosbag2_py
     from rclpy.serialization import serialize_message
     st_t, st_b = [], []
@@ -217,9 +228,17 @@ def build_inputs(data, w0, w1, cal, gain, out_dir):
         if w0 <= t <= w1:
             a = m.linear_acceleration
             msgs.append((t, inp.TOPICS['imu'], inp.imu_msg(m.header.stamp, gyro_of(m), (a.x, a.y, a.z), cal)))
+    state = inp_degeneracy_state() if degeneracy else None
+    k = 0
     for t, m in data['/odom_rf2o']:
         if w0 <= t <= w1:
-            msgs.append((t, inp.TOPICS['rf2o'], inp.rf2o_msg(m)))
+            deg = False
+            if state:
+                while k < len(degeneracy[0]) and degeneracy[0][k] <= t:
+                    state.update(degeneracy[0][k], degeneracy[1][k])
+                    k += 1
+                deg = state.at(t)
+            msgs.append((t, inp.TOPICS['rf2o'], inp.rf2o_msg(m, deg)))
     msgs.sort(key=lambda x: x[0])
     w = rosbag2_py.SequentialWriter()
     w.open(rosbag2_py.StorageOptions(uri=str(out_dir), storage_id='sqlite3'),
@@ -231,6 +250,11 @@ def build_inputs(data, w0, w1, cal, gain, out_dir):
         w.write(topic, serialize_message(m), int(t * 1e9))
     del w
     return len(msgs)
+
+
+def inp_degeneracy_state():
+    import scan_degeneracy as sd
+    return sd.DegeneracyState(inp.DEGENERACY_MAX_AGE_S)
 
 
 class Recorder:

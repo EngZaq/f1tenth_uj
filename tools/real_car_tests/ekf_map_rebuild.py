@@ -13,6 +13,8 @@
    EKF off / on, each with its driven path and the lap closure at the start mark; <out>/map_compare.json.
 Reads bags only; publishes only in its own isolated ROS domain; refuses while a car stack runs.
   ekf_map_rebuild.py <run folder> --rf2o <hall_loop_map out dir> [--out DIR] [--domain 89] [--variants off on]
+                     [--degeneracy-mode]   (6 Dec) inputs as ekf_shadow_inputs degeneracy_mode: RF2O vx de-weighted
+                                           while /scan is forward-degenerate (default off = unchanged)
   ekf_map_rebuild.py --self-test
 """
 import argparse
@@ -43,7 +45,7 @@ def closure_text(c):
     return 'n/a' if not c else '%.2f m / %+.1f deg' % (c['distance_m'], c['heading_deg'])
 
 
-def ekf_track(data, work, env):
+def ekf_track(data, work, env, degeneracy_mode=False):
     """C1 EKF on the whole bag -> [(t, x, y, yaw, vx, vy, wz)] (odom frame, sim time = bag time)."""
     import ekf_shadow_replay as R
     imu = data['/imu/data_raw']
@@ -55,7 +57,12 @@ def ekf_track(data, work, env):
     if not in_bag.exists():
         t_first = min(data['/sensors/core'][0][0], imu[0][0])
         t_last = max(data['/sensors/core'][-1][0], imu[-1][0])
-        R.build_inputs(data, t_first, t_last, cal, gain, in_bag)
+        deg = None
+        if degeneracy_mode:
+            import params as vp
+            deg = R.degeneracy_flags(data, float(vp.get(vp.load(), 'lidar.yaw_rad')))
+            print('degeneracy_mode: %d of %d scans forward-degenerate' % (sum(deg[1]), len(deg[1])))
+        R.build_inputs(data, t_first, t_last, cal, gain, in_bag, deg)
     rec = R.Recorder()
     try:
         samples, cpu, wall = R.run_node(R.ekf_cmd(EKF_NODE), in_bag, env, work / 'ekf_node.log', rec)
@@ -63,7 +70,8 @@ def ekf_track(data, work, env):
         rec.close()
     print('EKF %s: %d outputs, gyro bias from the still block at %.1f s, gain %.0f, ekf_node cpu %.1f s / %.1f s'
           % (EKF_NODE, len(samples), t_cal - imu[0][0], gain, cpu, wall))
-    return samples, dict(calib_at_s=t_cal - imu[0][0], gain=gain, outputs=len(samples), bias_gz=cal.get('bias_gz'))
+    return samples, dict(calib_at_s=t_cal - imu[0][0], gain=gain, outputs=len(samples), bias_gz=cal.get('bias_gz'),
+                         degeneracy_mode=degeneracy_mode)
 
 
 def write_ekf_bag(data, samples, out_bag):
@@ -133,7 +141,7 @@ def map_panels(d, label, summary):
     return out
 
 
-def run(folder, rf2o_dir, out, domain, variants, rate):
+def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False):
     import analyze as A
     import map_render as mr
     busy = hlm.stack_running()
@@ -152,7 +160,7 @@ def run(folder, rf2o_dir, out, domain, variants, rate):
     for need in ('/scan', '/tf', '/odom_rf2o', '/sensors/core', '/imu/data_raw'):
         if not data.get(need):
             raise SystemExit('bag has no %s' % need)
-    samples, info = ekf_track(data, work, env)
+    samples, info = ekf_track(data, work, env, degeneracy_mode)
     rf = sorted(((m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, m.pose.pose.position.x,
                   m.pose.pose.position.y, hlm.yaw_of(m.pose.pose.orientation)) for _, m in data['/odom_rf2o']))
     bounds = hlm.still_bounds(rf)
@@ -236,6 +244,8 @@ def main():
     ap.add_argument('--domain', type=int, default=hlm.DOMAIN)
     ap.add_argument('--variants', nargs='+', default=['off', 'on'], choices=['off', 'on'])
     ap.add_argument('--rate', type=float, default=1.0)
+    ap.add_argument('--degeneracy-mode', action='store_true',
+                    help='RF2O vx de-weighted while /scan is forward-degenerate (ekf_shadow_inputs degeneracy_mode)')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -245,7 +255,7 @@ def main():
         ap.error('folder or --self-test')
     f = Path(a.folder).expanduser().resolve()
     out = Path(a.out).expanduser() if a.out else f.parent / ('map_rebuild_' + f.name[:15])
-    return run(f, a.rf2o, out, a.domain, a.variants, a.rate)
+    return run(f, a.rf2o, out, a.domain, a.variants, a.rate, a.degeneracy_mode)
 
 
 if __name__ == '__main__':
