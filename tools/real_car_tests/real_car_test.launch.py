@@ -169,6 +169,17 @@ def auto_low_visibility_cap(cap_txt):
     return v, ['-p', 'auto_low_visibility_max_speed_mps:=%.3f' % v]
 
 
+def guard_speed_params(txt):
+    """6 Dec: launch guard_speed_dependent (default false = nothing passed, the mux's 0.80 m guard unchanged); true =
+    mux guard_speed_dependent:=true (swept travel max(0.80, v 0.1 + v^2/2 + 0.15)). -> mux '-p' list"""
+    t = str(txt).strip().lower()
+    if t in ('', 'false'):
+        return []
+    if t == 'true':
+        return ['-p', 'guard_speed_dependent:=true']
+    raise RuntimeError('guard_speed_dependent must be true or false, got %r' % txt)
+
+
 def auto_low_visibility_flag(flag, safety_mode, max_speed_txt, cap_txt=''):
     """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
     max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 1.50). The mux
@@ -286,6 +297,13 @@ def self_test():
             pass
     assert mux_safety_params('autonomy', p0, ps4, std, '', 'ackermann_to_vesc', 'speed0')[1] == '0.35'  # -> refused
     # 5 Dec cap: empty = 0.30 and nothing passed; 0.5 / 0.7 accepted only with the cap given; 0.71 refused
+    assert guard_speed_params('') == [] and guard_speed_params('false') == [] and guard_speed_params(' True ') == [
+        '-p', 'guard_speed_dependent:=true']
+    try:
+        guard_speed_params('yes')
+        raise AssertionError('guard_speed_dependent yes accepted')
+    except RuntimeError:
+        pass
     assert auto_low_visibility_cap('') == (0.30, []) and auto_low_visibility_cap('  ') == (0.30, [])
     assert auto_low_visibility_cap('0.7') == (0.7, ['-p', 'auto_low_visibility_max_speed_mps:=0.700'])
     assert auto_low_visibility_cap('1e-1')[1] == ['-p', 'auto_low_visibility_max_speed_mps:=0.100']
@@ -309,7 +327,8 @@ def self_test():
     print('      (0.35 default / 0.31 / empty / teleop / bad value refused).')
     print('PASS: auto_low_visibility_max_speed_mps empty = 0.30, not passed to the mux; 0.5 / 0.7 accepted only with')
     print('      the cap given (passed as a float); above the cap / cap above 1.50 / 0 / x / nan refused (also with the mode')
-    print('      off); 1.0 / 1.5 accepted at their cap (6 Dec ceiling 1.50, = the mux).')
+    print('      off); 1.0 / 1.5 accepted at their cap (6 Dec ceiling 1.50, = the mux); guard_speed_dependent false = not')
+    print('      passed, true = mux guard_speed_dependent:=true, other values refused.')
     assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
     assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
     assert autonomy_flag('false', 'teleop') == 'false' and autonomy_flag('True', 'autonomy') == 'true'
@@ -447,7 +466,8 @@ def generate_launch_description():
                  '-p', 'enable_autonomous_actuation:=%s' % autonomy_flag(
                      LaunchConfiguration('enable_autonomous_actuation').perform(context),
                      LaunchConfiguration('safety_mode').perform(context))] + vis + safety + [
-                 '-p', 'auto_low_visibility_test:=%s' % lowvis] + cap_params + [
+                 '-p', 'auto_low_visibility_test:=%s' % lowvis] + cap_params + guard_speed_params(
+                     LaunchConfiguration('guard_speed_dependent').perform(context)) + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
                      LaunchConfiguration('max_steer_left_rad').perform(context),
@@ -482,6 +502,9 @@ def generate_launch_description():
                               description='5 Dec: speed cap of auto_low_visibility_test. Empty (default) = 0.30 as '
                                           'before; a value in (0, 1.50] lets max_speed_mps go up to it (only after '
                                           'the floor brake test at that speed).'),
+        DeclareLaunchArgument('guard_speed_dependent', default_value='false',
+                              description='6 Dec: mux speed-dependent swept-path travel (false = the 0.80 m guard, '
+                                          'unchanged); true for the 1.0 / 1.5 m/s AUTO steps'),
         DeclareLaunchArgument('odom_source', default_value='rf2o',
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
