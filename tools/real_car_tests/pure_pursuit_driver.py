@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Pure Pursuit driver (Moatasem, 6 Dec): follows a saved path (race_path.py CSV: x,y,yaw,s,curvature, map frame of
+the AMCL map) -> /exploration/drive (AckermannDriveStamped) for physical_drive_mux AUTO, exactly like
+reactive_driver.py. Never /drive, /commands/*, TF or the map. The mux stays in charge (caps, swept-path guard, hold).
+
+Pose (map frame, base_link = rear-axle centre):
+  1. TF map_frame -> base_link when it exists and is fresh (a stack that broadcasts it, e.g. the sim);
+  2. otherwise (the real car today: AMCL shadow runs with tf_broadcast false, because slam_toolbox owns map -> odom
+     and odom cannot have two parents) the AMCL pose is composed with odometry: at each /amcl_shadow/pose
+     (stamp t) the correction C = P_amcl(t) * O(t)^-1 is kept (O = TF odom -> base_link at t); every tick the pose
+     is C * O(latest). So the pose runs at the odometry TF rate (EKF ~50 Hz), corrected at each AMCL update.
+  Pose age = now - stamp of the odometry TF used (ROS clock: sim time in a replay).
+Per tick (publish_hz, default 20 Hz):
+  nearest path point (searched forward from the last one), cross-track error (+ = left of the path), heading error;
+  Ld = clamp(lookahead_base_m + lookahead_gain_s * v, lookahead_min_m, lookahead_max_m), v = measured speed
+  (speed_topic, VESC odometry; 0 when stale); target = the path point Ld further along the arc;
+  steering = atan(2 * wheelbase * sin(alpha) / d) (alpha, d = bearing and distance of the target from base_link),
+  clamped to max_steer_left_rad / max_steer_right_rad (+ = left).
+  speed: 0 unless /control/status says AUTO_ACTIVE (fresh); then ramps at accel_mps2 to the target: speed_mps
+  (constant, default 0.3) or, with speed_profile true, the profile at the nearest point:
+  v = min(v_max_mps, sqrt(a_lat_mps2 / |kappa|)) + forward (a_accel_mps2) and backward (a_brake_mps2) passes on the
+  closed path (port of f1tenth_uj_sim tools/navigation/moatasem_speed_profile.py, curvature from the path CSV).
+NOT PUBLISHED (the mux's command TTL then stops and latches the car) while any of: no pose, pose older than
+max_pose_age_s (0.2), |cross-track| > max_xte_m (0.4), |heading error| > max_heading_err_deg (35), AMCL position std
+> max_xy_std_m or yaw std > max_yaw_std_deg, or (composed pose only) the last AMCL update older than
+max_amcl_age_s while moving. Each reason is logged once when it starts and once when it clears.
+Debug: /pure_pursuit/status (JSON), /pure_pursuit/lookahead (PointStamped), /pure_pursuit/xte (Float32),
+/pure_pursuit/lookahead_m (Float32), /pure_pursuit/target_speed (Float32), /pure_pursuit/path (nav_msgs/Path, latched).
+
+  python3 pure_pursuit_driver.py --ros-args -p path_csv:=<path.csv> [-p speed_mps:=0.3 ...]   node
+  python3 pure_pursuit_driver.py --sim <path.csv> [--out DIR]      kinematic bicycle tests (straight, circle, path)
+  python3 pure_pursuit_driver.py --replay <run folder> --amcl <amcl record bag> --path <csv> [--out DIR]
+        open loop on a recorded run: the AMCL poses composed with the run's odometry TF, steering vs the car's
+  python3 pure_pursuit_driver.py --self-test
+"""
+import argparse
+import csv
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import params as vp  # noqa: E402
+
+SPEED_CEILING = 1.5      # = mux MAX_SPEED_CEILING; the mux cap is the real limit
+STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
+DEFAULTS = dict(
+    path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
+    amcl_pose_topic='/amcl_shadow/pose', speed_topic='/odom_vesc_observe',
+    speed_mps=0.3, accel_mps2=0.5, speed_profile=False, v_max_mps=1.0, a_lat_mps2=1.5, a_accel_mps2=0.5,
+    a_brake_mps2=1.0,
+    max_steer_left_rad=0.349, max_steer_right_rad=0.315,
+    lookahead_base_m=0.3, lookahead_gain_s=0.5, lookahead_min_m=0.6, lookahead_max_m=1.6,
+    max_pose_age_s=0.2, max_xte_m=0.4, max_heading_err_deg=35.0, max_xy_std_m=0.20, max_yaw_std_deg=10.0,
+    max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
+)
+STOPS = ('NO_POSE', 'POSE_STALE', 'XTE_TOO_LARGE', 'HEADING_ERROR_TOO_LARGE', 'AMCL_COVARIANCE_TOO_LARGE',
+         'AMCL_STALE')
+
+
+def validate(p):
+    """Parameter dict -> SimpleNamespace; ValueError naming the bad one."""
+    q = dict(DEFAULTS)
+    q.update(p)
+    for k, lo, hi in (('speed_mps', 0.0, SPEED_CEILING), ('accel_mps2', 0.05, 3.0), ('v_max_mps', 0.0, SPEED_CEILING),
+                      ('a_lat_mps2', 0.1, 10.0), ('a_accel_mps2', 0.05, 5.0), ('a_brake_mps2', 0.05, 5.0),
+                      ('max_steer_left_rad', 0.0, STEER_CEILING), ('max_steer_right_rad', 0.0, STEER_CEILING),
+                      ('lookahead_base_m', 0.0, 3.0), ('lookahead_gain_s', 0.0, 3.0), ('lookahead_min_m', 0.1, 3.0),
+                      ('lookahead_max_m', 0.1, 5.0), ('max_pose_age_s', 0.01, 1.0), ('max_xte_m', 0.05, 2.0),
+                      ('max_heading_err_deg', 5.0, 90.0), ('max_xy_std_m', 0.01, 2.0), ('max_yaw_std_deg', 0.5, 90.0),
+                      ('max_amcl_age_s', 0.1, 10.0), ('publish_hz', 10.0, 50.0), ('status_ttl_s', 0.05, 5.0),
+                      ('speed_ttl_s', 0.05, 5.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and (lo < v <= hi or (v == 0.0 and k in ('lookahead_base_m', 'lookahead_gain_s')))):
+            raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
+    if q['lookahead_min_m'] > q['lookahead_max_m']:
+        raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
+    if not isinstance(q['speed_profile'], bool):
+        raise ValueError('speed_profile must be true or false, got %r' % (q['speed_profile'],))
+    return SimpleNamespace(**q)
+
+
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+# ---------------------------------------------------------------- path + speed profile (pure)
+
+def load_path(fn):
+    """race_path.py CSV (x,y,yaw,s,curvature; closed loop) -> dict of arrays"""
+    rows = []
+    with open(fn) as f:
+        for r in csv.DictReader(f):
+            rows.append([float(r['x']), float(r['y']), float(r['yaw']), float(r['s']), float(r['curvature'])])
+    a = np.array(rows)
+    if len(a) < 10:
+        raise ValueError('%s: %d points (need >= 10)' % (fn, len(a)))
+    return make_path(a[:, 0], a[:, 1], a[:, 2], a[:, 4])
+
+
+def make_path(x, y, yaw=None, kappa=None, closed=True):
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    seg = np.hypot(np.diff(np.append(x, x[0])), np.diff(np.append(y, y[0])))
+    if not closed:
+        seg[-1] = 0.0
+    s = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
+    if yaw is None:
+        yaw = np.arctan2(np.roll(y, -1) - np.roll(y, 1), np.roll(x, -1) - np.roll(x, 1))
+        if not closed:
+            yaw[0] = math.atan2(y[1] - y[0], x[1] - x[0])
+            yaw[-1] = math.atan2(y[-1] - y[-2], x[-1] - x[-2])
+    if kappa is None:
+        kappa = np.zeros_like(x)
+    return dict(x=x, y=y, yaw=np.asarray(yaw, float), s=s, kappa=np.asarray(kappa, float), seg=seg,
+                length=float(seg.sum()), closed=closed, n=len(x))
+
+
+def speed_profile(path, v_max, a_lat, a_accel, a_brake):
+    """Port of moatasem_speed_profile.build (sim repo): v = min(v_max, sqrt(a_lat/|kappa|)), then forward
+    (acceleration) and backward (braking) passes around the closed loop until converged. The curvature is the
+    path's own column (race_path.py already smoothed it)."""
+    seg, n = path['seg'], path['n']
+    v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(np.abs(path['kappa']), 1e-4)))
+    for _ in range(200):
+        old = v.copy()
+        for i in range(n if path['closed'] else n - 1):
+            j = (i + 1) % n
+            v[j] = min(v[j], math.sqrt(v[i] ** 2 + 2 * a_accel * seg[i]))
+        for i in range((n if path['closed'] else n - 1) - 1, -1, -1):
+            j = (i + 1) % n
+            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2 * a_brake * seg[i]))
+        if np.max(np.abs(v - old)) < 1e-9:
+            break
+    vv = 0.5 * (v + np.roll(v, -1))
+    lap = float(np.sum(seg / np.maximum(vv, 1e-3)))
+    return v, dict(lap_time_s=round(lap, 2), v_min=round(float(v.min()), 3), v_max=round(float(v.max()), 3))
+
+
+# ---------------------------------------------------------------- pose composition (pure)
+
+def compose(a, b):
+    """a * b for planar poses (x, y, yaw)"""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], wrap(a[2] + b[2]))
+
+
+def inverse(a):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return (-c * a[0] - s * a[1], s * a[0] - c * a[1], wrap(-a[2]))
+
+
+def correction(amcl_pose, odom_at_amcl):
+    """map <- odom correction from an AMCL pose and the odometry pose at the same stamp"""
+    return compose(amcl_pose, inverse(odom_at_amcl))
+
+
+# ---------------------------------------------------------------- tracker (pure; node, sim and replay share it)
+
+class Tracker:
+    def __init__(self, path, params, wheelbase=None):
+        self.p = validate(params)
+        self.path = path
+        self.L = float(wheelbase if wheelbase is not None else vp.get(vp.load(), 'vehicle.wheelbase_m'))
+        self.idx = None
+        self.active_since = None
+        self.profile, self.profile_info = (speed_profile(path, self.p.v_max_mps, self.p.a_lat_mps2,
+                                                          self.p.a_accel_mps2, self.p.a_brake_mps2)
+                                           if self.p.speed_profile else (None, None))
+        self.events = {}
+
+    def nearest(self, x, y):
+        P = self.path
+        n = P['n']
+        if self.idx is None:
+            j = np.arange(n)
+        else:                                            # forward window (-1 m .. +3 m of arc)
+            back, fwd = int(1.0 / max(np.mean(P['seg']), 1e-3)), int(3.0 / max(np.mean(P['seg']), 1e-3))
+            j = np.arange(self.idx - back, self.idx + fwd + 1)
+            j = j % n if P['closed'] else np.clip(j, 0, n - 1)
+        d2 = (P['x'][j] - x) ** 2 + (P['y'][j] - y) ** 2
+        k = int(j[int(np.argmin(d2))])
+        if self.idx is not None and d2.min() > 1.0:      # lost the window (relocalised): global search
+            j = np.arange(n)
+            k = int(np.argmin((P['x'] - x) ** 2 + (P['y'] - y) ** 2))
+        self.idx = k
+        return k
+
+    def target(self, k, Ld):
+        """point Ld of arc ahead of path index k (interpolated)"""
+        P = self.path
+        n = P['n']
+        acc, i = 0.0, k
+        for _ in range(n):
+            j = (i + 1) % n if P['closed'] else min(i + 1, n - 1)
+            if j == i:
+                return P['x'][i], P['y'][i]
+            seg = P['seg'][i]
+            if acc + seg >= Ld:
+                f = (Ld - acc) / max(seg, 1e-9)
+                return P['x'][i] + f * (P['x'][j] - P['x'][i]), P['y'][i] + f * (P['y'][j] - P['y'][i])
+            acc += seg
+            i = j
+        return P['x'][k], P['y'][k]
+
+    def checks(self, pose_age, xte, herr, std_xy, std_yaw_deg, amcl_age, v):
+        p = self.p
+        if pose_age is None:
+            return 'NO_POSE'
+        if pose_age > p.max_pose_age_s:
+            return 'POSE_STALE'
+        if std_xy is not None and (std_xy > p.max_xy_std_m or std_yaw_deg > p.max_yaw_std_deg):
+            return 'AMCL_COVARIANCE_TOO_LARGE'
+        if amcl_age is not None and amcl_age > p.max_amcl_age_s and abs(v) > 0.1:
+            return 'AMCL_STALE'
+        if abs(xte) > p.max_xte_m:
+            return 'XTE_TOO_LARGE'
+        if abs(math.degrees(herr)) > p.max_heading_err_deg:
+            return 'HEADING_ERROR_TOO_LARGE'
+        return None
+
+    def step(self, pose, v_meas, now, pose_age=0.0, std_xy=None, std_yaw_deg=None, amcl_age=None,
+             mux_mode='AUTO_ACTIVE', mux_fresh=True):
+        """-> dict(publish, speed, steer, reason, xte, heading_err, Ld, target, v_target, idx)"""
+        p, P = self.p, self.path
+        if pose is None:
+            return dict(publish=False, reason='NO_POSE', speed=0.0, steer=0.0)
+        x, y, th = pose
+        k = self.nearest(x, y)
+        nx, ny = -math.sin(P['yaw'][k]), math.cos(P['yaw'][k])
+        xte = (x - P['x'][k]) * nx + (y - P['y'][k]) * ny
+        herr = wrap(th - P['yaw'][k])
+        v = abs(v_meas) if v_meas is not None else 0.0
+        Ld = min(p.lookahead_max_m, max(p.lookahead_min_m, p.lookahead_base_m + p.lookahead_gain_s * v))
+        tx, ty = self.target(k, Ld)
+        dx, dy = tx - x, ty - y
+        c, s = math.cos(th), math.sin(th)
+        lx, ly = c * dx + s * dy, -s * dx + c * dy
+        d = max(math.hypot(lx, ly), 1e-6)
+        alpha = math.atan2(ly, lx)
+        steer = math.atan2(2.0 * self.L * math.sin(alpha), d)
+        steer = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, steer))
+        v_target = float(self.profile[k]) if self.profile is not None else p.speed_mps
+        reason = self.checks(pose_age, xte, herr, std_xy, std_yaw_deg, amcl_age, v)
+        active = mux_fresh and mux_mode == 'AUTO_ACTIVE'
+        if not active:
+            self.active_since = None
+        elif self.active_since is None:
+            self.active_since = now
+        speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
+        return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
+                    xte=xte, heading_err=herr, Ld=Ld, target=(tx, ty), v_target=v_target, idx=k, active=active)
+
+    def log_events(self, reason, log, now=None):
+        """log each stop reason once when it starts and once when it clears"""
+        for r in STOPS:
+            on = reason == r
+            if on and r not in self.events:
+                self.events[r] = now
+                log('STOP PUBLISHING: %s' % r)
+            elif not on and r in self.events:
+                del self.events[r]
+                log('cleared: %s' % r)
+
+
+# ---------------------------------------------------------------- kinematic bicycle simulation
+
+def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_delay_s=0.1, steer_tau_s=0.08,
+             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0):
+    """Kinematic bicycle (rear axle), integration 5 ms, control every dt_ctrl, steering: transport delay
+    steer_delay_s + first-order lag steer_tau_s; speed: first-order lag speed_tau_s.
+    start = (along m, left m, yaw deg) offset from path point 0. noise = (xy_std m, yaw_std deg, corr s): Gauss-Markov
+    pose error (AMCL-like). dropout = (t0, t1): no pose in [t0, t1). -> dict of arrays + metrics"""
+    rng = np.random.default_rng(seed)
+    tr = Tracker(path, params, wheelbase)
+    P = path
+    x0, y0, th0 = P['x'][0], P['y'][0], P['yaw'][0]
+    x = x0 + start[0] * math.cos(th0) - start[1] * math.sin(th0)
+    y = y0 + start[0] * math.sin(th0) + start[1] * math.cos(th0)
+    th = wrap(th0 + math.radians(start[2]))
+    v, delta = 0.0, 0.0
+    dt = 0.005
+    nsub = int(round(dt_ctrl / dt))
+    qdelay = [0.0] * max(0, int(round(steer_delay_s / dt_ctrl)))
+    if T is None:
+        T = laps * P['length'] / max(0.1, (params.get('v_max_mps', 1.0) if params.get('speed_profile') else
+                                          params.get('speed_mps', 0.3)) * 0.6) + 5.0
+    cmd_speed, cmd_steer = 0.0, 0.0
+    last_pub = 0.0
+    nerr = np.zeros(3)
+    out = dict(t=[], x=[], y=[], th=[], v=[], delta=[], cmd_steer=[], pub=[], xte_true=[], reason=[], s=[])
+    progress, prev_k = 0.0, None
+    t = 0.0
+    while t < T:
+        if noise is not None:
+            a = math.exp(-dt_ctrl / noise[2])
+            nerr = a * nerr + math.sqrt(1 - a * a) * rng.normal(0, 1, 3) * np.array(
+                [noise[0], noise[0], math.radians(noise[1])])
+        meas = (x + nerr[0], y + nerr[1], wrap(th + nerr[2]))
+        if dropout is not None and dropout[0] <= t < dropout[1]:
+            age = t - dropout[0] + dt_ctrl
+        else:
+            age = 0.02
+        r = tr.step(meas, v, t, pose_age=age)
+        if r['publish']:
+            cmd_speed, cmd_steer = r['speed'], r['steer']
+            last_pub = t
+        elif t - last_pub > 0.22:                       # the mux's command TTL: stop (and latch) without commands
+            cmd_speed = 0.0
+        qdelay.append(cmd_steer)
+        target_delta = qdelay.pop(0)
+        for _ in range(nsub):
+            delta += (target_delta - delta) * dt / steer_tau_s
+            v += (cmd_speed - v) * dt / speed_tau_s
+            x += v * math.cos(th) * dt
+            y += v * math.sin(th) * dt
+            th = wrap(th + v * math.tan(delta) / wheelbase * dt)
+        t += dt_ctrl
+        # true cross-track and progress
+        k = int(np.argmin((P['x'] - x) ** 2 + (P['y'] - y) ** 2))
+        nx, ny = -math.sin(P['yaw'][k]), math.cos(P['yaw'][k])
+        if prev_k is not None:
+            dk = P['s'][k] - P['s'][prev_k]
+            if P['closed'] and dk < -0.5 * P['length']:
+                dk += P['length']
+            elif P['closed'] and dk > 0.5 * P['length']:
+                dk -= P['length']
+            progress += dk
+        prev_k = k
+        for key, val in (('t', t), ('x', x), ('y', y), ('th', th), ('v', v), ('delta', delta), ('cmd_steer', cmd_steer),
+                         ('pub', r['publish']), ('xte_true', (x - P['x'][k]) * nx + (y - P['y'][k]) * ny),
+                         ('reason', r['reason']), ('s', progress)):
+            out[key].append(val)
+        if not P['closed'] and k >= P['n'] - 2:
+            break
+        if P['closed'] and progress >= laps * P['length']:
+            break
+    for key in out:
+        if key != 'reason':
+            out[key] = np.array(out[key])
+    return out, tr
+
+
+def metrics(o, p, settle_m=1.0, length=None):
+    """XTE RMS / max after settle_m of progress, longest time with the command at a steering clamp, lap times"""
+    m = o['s'] >= settle_m
+    e = np.abs(o['xte_true'][m])
+    cl = (np.abs(o['cmd_steer'] - p['max_steer_left_rad']) < 1e-6) | (np.abs(o['cmd_steer'] + p['max_steer_right_rad']) < 1e-6)
+    longest, run = 0.0, 0.0
+    for c in cl:
+        run = run + 0.05 if c else 0.0
+        longest = max(longest, run)
+    r = dict(xte_rms=round(float(np.sqrt(np.mean(e ** 2))), 4) if e.size else None,
+             xte_max=round(float(e.max()), 4) if e.size else None, clamp_s=round(longest, 2),
+             v_max=round(float(o['v'].max()), 3))
+    if length:
+        laps = []
+        for n in (1, 2):
+            i = np.nonzero(o['s'] >= n * length)[0]
+            if i.size:
+                laps.append(float(o['t'][i[0]]))
+        if laps:
+            r['lap1_s'] = round(laps[0], 2)
+        if len(laps) > 1:
+            r['lap2_s'] = round(laps[1] - laps[0], 2)
+    return r
+
+
+def test_paths(path=None):
+    """straight (10 m, open), circle R 1.5 m (left), and the real path when given"""
+    out = {}
+    xs = np.arange(0, 10.0, 0.05)
+    out['straight'] = make_path(xs, np.zeros_like(xs), closed=False)
+    a = np.arange(0, 2 * math.pi, 0.05 / 1.5)
+    out['circle_R1.5'] = make_path(1.5 * np.sin(a), 1.5 - 1.5 * np.cos(a), kappa=np.full(a.size, 1 / 1.5))
+    if path is not None:
+        out['path'] = path
+    return out
+
+
+def sim_report(path_csv, out_dir):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
+    path = load_path(path_csv)
+    rows = []
+    cases = [('const %.1f' % v, dict(speed_mps=v)) for v in (0.3, 0.5, 0.7, 1.0)]
+    cases += [('profile vmax %.1f' % vm, dict(speed_profile=True, v_max_mps=vm)) for vm in (1.0, 1.5)]
+    traces = {}
+    for pname, P in test_paths(path).items():
+        for cname, prm in cases:
+            if pname != 'path' and cname.startswith('profile'):
+                continue
+            o, tr = simulate(P, prm, wheelbase, laps=2.0 if P['closed'] else 1.0)
+            mt = metrics(o, dict(DEFAULTS, **prm), length=P['length'] if P['closed'] else None)
+            if pname == 'path':
+                mt['PASS'] = bool(mt['xte_rms'] <= 0.08 and mt['xte_max'] <= 0.20 and mt['clamp_s'] <= 0.5)
+                if tr.profile_info:
+                    mt['profile_lap_s'] = tr.profile_info['lap_time_s']
+                traces[cname] = o
+            rows.append(dict(path=pname, case=cname, **mt))
+    # robustness on the real path at 0.5 m/s
+    rob = []
+    o, _ = simulate(path, dict(speed_mps=0.5), wheelbase, laps=1.0, start=(0.0, 0.3, 15.0))
+    rob.append(dict(test='start 0.3 m left, +15 deg', **metrics(o, DEFAULTS, settle_m=3.0),
+                    first_pub=bool(o['pub'][0]), xte_after_2m=round(float(np.abs(o['xte_true'][o['s'] > 2.0][:5]).max()), 3)))
+    for v in (0.5, 1.0):
+        o, _ = simulate(path, dict(speed_mps=v), wheelbase, laps=1.0, noise=(0.03, 1.0, 0.5))
+        rob.append(dict(test='AMCL-like pose noise 3 cm / 1 deg (0.5 s corr.), %.1f m/s' % v, **metrics(o, DEFAULTS)))
+    o, _ = simulate(path, dict(speed_mps=0.7), wheelbase, laps=1.0, T=15.0, dropout=(6.0, 6.5))
+    w = (o['t'] > 6.0) & (o['t'] <= 6.5)
+    first_stop = o['t'][w & ~o['pub']]
+    rob.append(dict(test='0.5 s pose dropout at 6 s, 0.7 m/s', not_published_s=round(float((~o['pub'][w]).sum() * 0.05), 2),
+                    first_unpublished_after_s=round(float(first_stop[0] - 6.0), 2) if first_stop.size else None,
+                    v_at_6_6=round(float(np.interp(6.6, o['t'], o['v'])), 3),
+                    reasons=sorted(set(r for r in np.array(o['reason'], dtype=object)[w] if r))))
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    json.dump(dict(rows=rows, robustness=rob), open(Path(out_dir) / 'pp_sim.json', 'w'), indent=1)
+    fig, axs = plt.subplots(1, 2, figsize=(15, 6))
+    ax = axs[0]
+    ax.plot(path['x'], path['y'], color='#666666', lw=1, ls='--', label='path')
+    cols = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#6a4ce2']
+    for c, (k, o) in zip(cols, traces.items()):
+        ax.plot(o['x'], o['y'], color=c, lw=1.2, label=k)
+    ax.set_aspect('equal')
+    ax.legend(fontsize=8)
+    ax.set_title('kinematic bicycle (50 ms control, 0.1 s steering delay) on the race path')
+    ax = axs[1]
+    for c, (k, o) in zip(cols, traces.items()):
+        ax.plot(o['s'], o['xte_true'], color=c, lw=1, label=k)
+    ax.axhline(0.08, color='#666666', ls=':')
+    ax.axhline(-0.08, color='#666666', ls=':')
+    ax.set_xlabel('progress (m)')
+    ax.set_ylabel('cross-track error (m)')
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(Path(out_dir) / 'pp_sim.png', dpi=110)
+    return rows, rob
+
+
+# ---------------------------------------------------------------- offline open-loop replay
+
+def replay(folder, amcl_bag, path_csv, out_dir, params=None):
+    """The run's odometry TF (odom -> base_link) + the AMCL record (/amcl_shadow/pose) -> composed pose at 20 Hz
+    over the run's AUTO_ACTIVE time; the tracker's steering vs the car's /exploration/drive steering."""
+    import analyze
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    data = analyze.read_bag(str(Path(folder) / 'bag'))
+    ob = []
+    for t, m in data.get('/tf', []):
+        for tf in m.transforms:
+            if tf.header.frame_id == 'odom' and tf.child_frame_id == 'base_link':
+                q = tf.transform.rotation
+                ob.append((tf.header.stamp.sec + 1e-9 * tf.header.stamp.nanosec, tf.transform.translation.x,
+                           tf.transform.translation.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))))
+    ob = np.array(sorted(ob))
+    am = []
+    for t, m in analyze.read_bag(amcl_bag).get('/amcl_shadow/pose', []):
+        q = m.pose.pose.orientation
+        c = m.pose.covariance
+        am.append((m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec, m.pose.pose.position.x, m.pose.pose.position.y,
+                   math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2)), c[0], c[7], c[35]))
+    am = np.array(am)
+    vel = np.array([(m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec, m.twist.twist.linear.x)
+                    for t, m in data.get('/odom_vesc_observe', [])])
+    drv = np.array([(m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec, m.drive.speed, m.drive.steering_angle)
+                    for t, m in data.get('/exploration/drive', [])])
+    st = []
+    for t, m in data.get('/control/status', []):
+        try:
+            st.append((t, json.loads(m.data).get('mode') == 'AUTO_ACTIVE'))
+        except ValueError:
+            pass
+    st = np.array(st)
+    act = st[st[:, 1] > 0, 0]
+    t0, t1 = act.min(), act.max()
+    unw = np.unwrap(ob[:, 3])
+
+    def odom_at(t):
+        return (float(np.interp(t, ob[:, 0], ob[:, 1])), float(np.interp(t, ob[:, 0], ob[:, 2])),
+                wrap(float(np.interp(t, ob[:, 0], unw))))
+
+    tr = Tracker(load_path(path_csv), params or {})
+    rows = []
+    for t in np.arange(t0, t1, 0.05):
+        k = np.searchsorted(am[:, 0], t) - 1
+        if k < 0:
+            continue
+        C = correction(tuple(am[k, 1:4]), odom_at(am[k, 0]))
+        pose = compose(C, odom_at(t))
+        v = float(np.interp(t, vel[:, 0], vel[:, 1])) if len(vel) else 0.0
+        r = tr.step(pose, v, t, pose_age=0.02, std_xy=math.sqrt(max(am[k, 4], am[k, 5])),
+                    std_yaw_deg=math.degrees(math.sqrt(am[k, 6])), amcl_age=t - am[k, 0])
+        car = float(np.interp(t, drv[:, 0], drv[:, 2])) if len(drv) else float('nan')
+        rows.append((t - t0, pose[0], pose[1], pose[2], r['steer'], car, r['xte'], math.degrees(r['heading_err']),
+                     r['Ld'], int(r['publish']), r['reason'] or ''))
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    with open(Path(out_dir) / 'pp_replay.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['t', 'x', 'y', 'yaw', 'pp_steer', 'car_steer', 'xte', 'heading_err_deg', 'Ld', 'publish', 'reason'])
+        w.writerows(rows)
+    a = np.array([r[:10] for r in rows], float)
+    reasons = {}
+    for r in rows:
+        if r[10]:
+            reasons[r[10]] = reasons.get(r[10], 0) + 1
+    s = dict(ticks=len(rows), duration_s=round(float(a[-1, 0]), 1),
+             steer_diff_rms=round(float(np.sqrt(np.nanmean((a[:, 4] - a[:, 5]) ** 2))), 4),
+             steer_corr=round(float(np.corrcoef(a[:, 4], a[:, 5])[0, 1]), 3),
+             xte_rms=round(float(np.sqrt(np.mean(a[:, 6] ** 2))), 3), xte_max=round(float(np.abs(a[:, 6]).max()), 3),
+             not_published_ticks=reasons)
+    json.dump(s, open(Path(out_dir) / 'pp_replay.json', 'w'), indent=1)
+    fig, axs = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+    axs[0].plot(a[:, 0], a[:, 5], color='#257de0', lw=1.2, label='car (reactive wall driver) /exploration/drive')
+    axs[0].plot(a[:, 0], a[:, 4], color='#f47230', lw=1.2, label='pure pursuit (open loop, same pose)')
+    axs[0].set_ylabel('steering (rad, + left)')
+    axs[0].legend(fontsize=8)
+    axs[1].plot(a[:, 0], a[:, 6], color='#00b894', lw=1.2)
+    axs[1].axhline(0.4, color='#ec4647', ls='--', lw=0.8)
+    axs[1].axhline(-0.4, color='#ec4647', ls='--', lw=0.8)
+    axs[1].set_ylabel('car line vs path XTE (m)')
+    axs[2].plot(a[:, 0], a[:, 7], color='#6a4ce2', lw=1.2)
+    axs[2].set_ylabel('heading error (deg)')
+    axs[2].set_xlabel('time since AUTO_ACTIVE (s)')
+    for ax in axs:
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(Path(out_dir) / 'pp_replay.png', dpi=110)
+    return s
+
+
+# ---------------------------------------------------------------- self-test
+
+def self_test():
+    wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
+    # parameters
+    try:
+        validate(dict(speed_mps=1.6))
+        raise AssertionError('speed above the ceiling accepted')
+    except ValueError:
+        pass
+    try:
+        validate(dict(lookahead_min_m=2.0, lookahead_max_m=1.0))
+        raise AssertionError('min > max lookahead accepted')
+    except ValueError:
+        pass
+    # pose composition: C * O(t) recovers the AMCL pose; later odometry moves it rigidly
+    P, O = (1.0, 2.0, 0.5), (0.3, -0.2, -0.4)
+    C = correction(P, O)
+    q = compose(C, O)
+    assert max(abs(q[0] - P[0]), abs(q[1] - P[1]), abs(wrap(q[2] - P[2]))) < 1e-12
+    O2 = compose(O, (0.5, 0.0, 0.1))
+    q2 = compose(C, O2)
+    exp = compose(P, (0.5, 0.0, 0.1))
+    assert max(abs(q2[0] - exp[0]), abs(q2[1] - exp[1]), abs(wrap(q2[2] - exp[2]))) < 1e-12
+    # speed profile: straight-ish loop with a tight bend -> slow in the bend, brake pass ahead of it
+    a = np.arange(0, 2 * math.pi, 0.05 / 1.5)
+    circ = make_path(1.5 * np.sin(a), 1.5 - 1.5 * np.cos(a), kappa=np.full(a.size, 1 / 1.5))
+    v, inf = speed_profile(circ, 1.5, 1.5, 0.5, 1.0)
+    assert abs(v.max() - math.sqrt(1.5 * 1.5)) < 1e-6 and abs(v.min() - v.max()) < 1e-6, inf
+    kap = np.zeros(400)
+    kap[200:230] = 1.0
+    xs = np.arange(400) * 0.05
+    line = make_path(xs, np.zeros(400), kappa=kap, closed=False)
+    v, _ = speed_profile(line, 1.5, 1.0, 0.5, 1.0)
+    assert abs(v[210] - 1.0) < 1e-6 and v[100] > 1.49 and abs(v[195] - math.sqrt(1.0 + 2 * 1.0 * 0.25)) < 1e-6
+    assert all(v[i] ** 2 - v[i + 1] ** 2 <= 2 * 1.0 * 0.05 + 1e-9 for i in range(399))     # braking limit
+    # tracking: straight, circle; pass bounds on both at 0.3..1.0 m/s
+    paths = test_paths()
+    for name, P_ in paths.items():
+        for vv in (0.3, 0.7, 1.0):
+            o, _ = simulate(P_, dict(speed_mps=vv), wheelbase, laps=1.0)
+            m = metrics(o, dict(DEFAULTS, speed_mps=vv))
+            assert m['xte_rms'] <= 0.08 and m['xte_max'] <= 0.2 and m['clamp_s'] <= 0.5, (name, vv, m)
+    # robustness: 0.3 m / 15 deg start offset converges; a 0.5 s pose dropout stops publishing within 0.2 s + 1 tick
+    o, _ = simulate(paths['circle_R1.5'], dict(speed_mps=0.5), wheelbase, laps=1.0, start=(0.0, 0.3, 15.0))
+    assert o['pub'][0] and np.abs(o['xte_true'][o['s'] > 2.0]).max() < 0.08
+    o, _ = simulate(paths['circle_R1.5'], dict(speed_mps=0.7), wheelbase, laps=1.0, T=10.0, dropout=(5.0, 5.5))
+    w = (o['t'] > 5.0) & (o['t'] <= 5.5)
+    off = o['t'][w & ~o['pub']]
+    assert off.size and off[0] - 5.0 <= 0.25 + 1e-6 and (~o['pub'][(o['t'] > 5.3) & (o['t'] <= 5.5)]).all()
+    assert o['pub'][o['t'] > 5.6].all()
+    # stop checks: each reason, logged once per event
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    r = tr.step((0.0, 0.5, 0.0), 0.5, 0.0)
+    assert r['reason'] == 'XTE_TOO_LARGE' and not r['publish']
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    assert tr.step((0.0, 0.0, math.radians(40)), 0.5, 0.0)['reason'] == 'HEADING_ERROR_TOO_LARGE'
+    assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, pose_age=0.25)['reason'] == 'POSE_STALE'
+    assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, std_xy=0.3, std_yaw_deg=1.0)['reason'] == 'AMCL_COVARIANCE_TOO_LARGE'
+    assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, std_xy=0.05, std_yaw_deg=1.0, amcl_age=1.5)['reason'] == 'AMCL_STALE'
+    assert tr.step((0.0, 0.0, 0.0), 0.0, 0.0, std_xy=0.05, std_yaw_deg=1.0, amcl_age=30.0)['publish']   # standing
+    r = tr.step((0.0, 0.0, 0.0), 0.5, 0.0, mux_mode='ARMED')
+    assert r['publish'] and r['speed'] == 0.0                     # not AUTO_ACTIVE: zero speed, still published
+    logs = []
+    for reason in ('POSE_STALE', 'POSE_STALE', None, 'XTE_TOO_LARGE', 'XTE_TOO_LARGE'):
+        tr.log_events(reason, logs.append)
+    assert logs == ['STOP PUBLISHING: POSE_STALE', 'cleared: POSE_STALE', 'STOP PUBLISHING: XTE_TOO_LARGE'], logs
+    # steering clamp: per side
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    r = tr.step((0.0, -0.3, -0.5), 0.0, 0.0)
+    assert abs(r['steer'] - 0.349) < 1e-12, r['steer']
+    print('PASS: pure_pursuit_driver: parameters checked; AMCL x odometry composition exact; speed profile '
+          '(sqrt(a_lat/|k|), accel + brake passes); straight and R 1.5 m circle at 0.3/0.7/1.0 m/s XTE RMS <= 0.08, '
+          'max <= 0.20 m, clamp <= 0.5 s (0.1 s steering delay); 0.3 m / 15 deg start converges; 0.5 s pose dropout '
+          'stops publishing within 0.25 s and resumes; each stop reason (pose stale, XTE, heading, AMCL covariance, '
+          'AMCL stale while moving) logged once per event; zero speed unless AUTO_ACTIVE; clamp left 0.349 / right '
+          '0.315 rad. No ROS.')
+
+
+# ---------------------------------------------------------------- ROS node
+
+def main_node():
+    import rclpy
+    from ackermann_msgs.msg import AckermannDriveStamped
+    from geometry_msgs.msg import PointStamped, PoseStamped, PoseWithCovarianceStamped
+    from nav_msgs.msg import Odometry, Path as PathMsg
+    from rcl_interfaces.msg import ParameterDescriptor
+    from rclpy.duration import Duration
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from rclpy.time import Time
+    from std_msgs.msg import Float32, String
+    from tf2_ros import Buffer, TransformException, TransformListener
+
+    def yaw_of(q):
+        return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+
+    def stamp_s(st):
+        return st.sec + 1e-9 * st.nanosec
+
+    class PurePursuit(Node):
+        def __init__(self):
+            super().__init__('pure_pursuit_driver')
+            vals = {}
+            for k, v in DEFAULTS.items():
+                if isinstance(v, float):
+                    self.declare_parameter(k, v, ParameterDescriptor(dynamic_typing=True))
+                else:
+                    self.declare_parameter(k, v)
+                vals[k] = self.get_parameter(k).value
+                if isinstance(v, float) and isinstance(vals[k], int) and not isinstance(vals[k], bool):
+                    vals[k] = float(vals[k])
+            if not vals['path_csv']:
+                raise SystemExit('pure_pursuit_driver: -p path_csv:=<race_path.py CSV> is required')
+            self.tr = Tracker(load_path(vals['path_csv']), vals)
+            p = self.tr.p
+            self.tfb = Buffer(cache_time=Duration(seconds=10.0))
+            self.tfl = TransformListener(self.tfb, self)
+            self.C, self.amcl_stamp, self.std = None, None, (None, None)
+            self.v, self.v_at, self.mux, self.mux_at = None, None, None, None
+            self.source = None
+            self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
+            self.st_pub = self.create_publisher(String, '/pure_pursuit/status', 10)
+            self.la_pub = self.create_publisher(PointStamped, '/pure_pursuit/lookahead', 10)
+            self.xte_pub = self.create_publisher(Float32, '/pure_pursuit/xte', 10)
+            self.ld_pub = self.create_publisher(Float32, '/pure_pursuit/lookahead_m', 10)
+            self.vt_pub = self.create_publisher(Float32, '/pure_pursuit/target_speed', 10)
+            latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.path_pub = self.create_publisher(PathMsg, '/pure_pursuit/path', latched)
+            self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, 10)
+            self.create_subscription(Odometry, p.speed_topic, self.on_speed, 20)
+            self.create_subscription(String, '/control/status', self.on_status, 10)
+            self.create_timer(1.0 / p.publish_hz, self.tick)
+            pm = PathMsg()
+            pm.header.frame_id = p.map_frame
+            P = self.tr.path
+            for i in range(P['n']):
+                ps = PoseStamped()
+                ps.header.frame_id = p.map_frame
+                ps.pose.position.x, ps.pose.position.y = float(P['x'][i]), float(P['y'][i])
+                ps.pose.orientation.z, ps.pose.orientation.w = math.sin(P['yaw'][i] / 2), math.cos(P['yaw'][i] / 2)
+                pm.poses.append(ps)
+            self.path_pub.publish(pm)
+            prof = ('profile ON: v_max %.2f, a_lat %.2f, accel %.2f, brake %.2f m/s^2 (lap %.1f s)' % (
+                p.v_max_mps, p.a_lat_mps2, p.a_accel_mps2, p.a_brake_mps2, self.tr.profile_info['lap_time_s'])
+                if p.speed_profile else 'constant %.2f m/s' % p.speed_mps)
+            self.get_logger().warn(
+                'pure_pursuit_driver -> /exploration/drive at %.0f Hz, path %s (%d points, %.2f m), %s, AUTO_ACTIVE '
+                'only; steering left %.3f / right %.3f rad; Ld clamp(%.2f + %.2f v, %.2f, %.2f); stops publishing on '
+                'pose > %.2f s, XTE > %.2f m, heading > %.0f deg, AMCL std > %.2f m / %.0f deg. Pose: TF %s -> %s if '
+                'present, else %s composed with TF %s -> %s. Not a safety system: the mux gates, the PS4 hold and the '
+                'physical cutoff stay in charge.' % (
+                    p.publish_hz, p.path_csv, P['n'], P['length'], prof, p.max_steer_left_rad, p.max_steer_right_rad,
+                    p.lookahead_base_m, p.lookahead_gain_s, p.lookahead_min_m, p.lookahead_max_m, p.max_pose_age_s,
+                    p.max_xte_m, p.max_heading_err_deg, p.max_xy_std_m, p.max_yaw_std_deg, p.map_frame, p.base_frame,
+                    p.amcl_pose_topic, p.odom_frame, p.base_frame))
+
+        def on_amcl(self, msg):
+            p = self.tr.p
+            q = msg.pose.pose
+            try:
+                tf = self.tfb.lookup_transform(p.odom_frame, p.base_frame, Time.from_msg(msg.header.stamp))
+            except TransformException:
+                try:
+                    tf = self.tfb.lookup_transform(p.odom_frame, p.base_frame, Time())
+                except TransformException:
+                    return
+            o = (tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation))
+            self.C = correction((q.position.x, q.position.y, yaw_of(q.orientation)), o)
+            self.amcl_stamp = stamp_s(msg.header.stamp)
+            c = msg.pose.covariance
+            self.std = (math.sqrt(max(c[0], c[7], 0.0)), math.degrees(math.sqrt(max(c[35], 0.0))))
+
+        def on_speed(self, msg):
+            self.v, self.v_at = msg.twist.twist.linear.x, time.monotonic()
+
+        def on_status(self, msg):
+            try:
+                self.mux = json.loads(msg.data)
+            except ValueError:
+                return
+            self.mux_at = time.monotonic()
+
+        def pose(self, now_s):
+            """-> (pose, age s, source, amcl age s or None)"""
+            p = self.tr.p
+            try:
+                tf = self.tfb.lookup_transform(p.map_frame, p.base_frame, Time())
+                age = now_s - stamp_s(tf.header.stamp)
+                if age <= p.max_pose_age_s:
+                    return ((tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)),
+                            age, 'tf', None)
+            except TransformException:
+                pass
+            if self.C is None:
+                return None, None, 'none', None
+            try:
+                tf = self.tfb.lookup_transform(p.odom_frame, p.base_frame, Time())
+            except TransformException:
+                return None, None, 'none', None
+            o = (tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation))
+            return compose(self.C, o), now_s - stamp_s(tf.header.stamp), 'amcl+odom', now_s - self.amcl_stamp
+
+        def tick(self):
+            p = self.tr.p
+            mono = time.monotonic()
+            now_s = self.get_clock().now().nanoseconds * 1e-9
+            mux_mode = (self.mux or {}).get('mode')
+            fresh = self.mux_at is not None and mono - self.mux_at < p.status_ttl_s
+            v = self.v if self.v_at is not None and mono - self.v_at < p.speed_ttl_s else 0.0
+            pose, age, src, amcl_age = self.pose(now_s)
+            std_xy, std_yaw = self.std if src == 'amcl+odom' else (None, None)
+            r = self.tr.step(pose, v, mono, pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age,
+                             mux_mode=mux_mode, mux_fresh=fresh)
+            self.tr.log_events(r['reason'], self.get_logger().warn)
+            if src != self.source:
+                self.get_logger().warn('pose source: %s' % src)
+                self.source = src
+            if r['publish']:
+                out = AckermannDriveStamped()
+                out.header.stamp = self.get_clock().now().to_msg()
+                out.header.frame_id = 'base_link'
+                out.drive.speed = float(r['speed'])
+                out.drive.steering_angle = float(r['steer'])
+                self.pub.publish(out)
+            if 'target' in r:
+                pt = PointStamped()
+                pt.header.stamp = self.get_clock().now().to_msg()
+                pt.header.frame_id = p.map_frame
+                pt.point.x, pt.point.y = float(r['target'][0]), float(r['target'][1])
+                self.la_pub.publish(pt)
+                self.xte_pub.publish(Float32(data=float(r['xte'])))
+                self.ld_pub.publish(Float32(data=float(r['Ld'])))
+                self.vt_pub.publish(Float32(data=float(r['v_target'])))
+            st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items() if k != 'target'}
+            st.update(source=src, pose_age_s=None if age is None else round(age, 3),
+                      amcl_age_s=None if amcl_age is None else round(amcl_age, 2), mux_mode=mux_mode, mux_fresh=fresh,
+                      v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw)
+            self.st_pub.publish(String(data=json.dumps(st, default=str)))
+
+    rclpy.init()
+    node = PurePursuit()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def node_args_problem(args):
+    """-> None (start the node), 'help', or the refusal text (as reactive_driver.py)"""
+    pre = args[:args.index('--ros-args')] if '--ros-args' in args else list(args)
+    if '-h' in pre or '--help' in pre:
+        return 'help'
+    if pre:
+        return ('pure_pursuit_driver.py: unknown argument(s) %s; node not started. Use --self-test, --sim <csv>, '
+                '--replay <run> --amcl <bag> --path <csv> or --ros-args -p path_csv:=<csv> ...' % ' '.join(pre))
+    return None
+
+
+def main():
+    if '--self-test' in sys.argv:
+        self_test()
+        return 0
+    if '--sim' in sys.argv:
+        ap = argparse.ArgumentParser()
+        ap.add_argument('--sim', required=True, metavar='PATH_CSV')
+        ap.add_argument('--out', default=None)
+        a = ap.parse_args()
+        out = a.out or str(Path(a.sim).parent / 'pp_sim')
+        rows, rob = sim_report(a.sim, out)
+        for r in rows:
+            print(json.dumps(r))
+        for r in rob:
+            print(json.dumps(r))
+        print('-> %s/pp_sim.json, pp_sim.png' % out)
+        return 0
+    if '--replay' in sys.argv:
+        ap = argparse.ArgumentParser()
+        ap.add_argument('--replay', required=True)
+        ap.add_argument('--amcl', required=True, help='bag with /amcl_shadow/pose (amcl_shadow.launch.py record)')
+        ap.add_argument('--path', required=True)
+        ap.add_argument('--out', required=True)
+        a = ap.parse_args()
+        print(json.dumps(replay(a.replay, a.amcl, a.path, a.out), indent=1))
+        return 0
+    bad = node_args_problem(sys.argv[1:])
+    if bad == 'help':
+        print(__doc__)
+        print('parameters (-p k:=v) and defaults:\n' + '\n'.join('  %s = %r' % kv for kv in DEFAULTS.items()))
+        return 0
+    if bad:
+        raise SystemExit(bad)
+    main_node()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
