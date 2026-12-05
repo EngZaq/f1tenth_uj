@@ -17,7 +17,8 @@ import argparse
 import json
 import math
 import time
-from physical_path_guard import swept_path_guard
+from physical_path_guard import (swept_path_guard, speed_dependent_travel, LOOKAHEAD_TRAVEL_M, UNKNOWN_END_M,
+                                 SPEED_TRAVEL_ZONE_EXTRA_M)
 from physical_stop_evidence import make_snapshot, save_snapshot
 
 MAX_SPEED = 0.35
@@ -63,6 +64,20 @@ TELEOP_JOY_TTL = 0.25
 AUTO_LOW_VISIBILITY_MAX_SPEED = 0.30
 AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 1.50
 AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE')
+# guard_speed_dependent (6 Dec, Moatasem overnight, FOR ZAID'S REVIEW; start-up parameter, default false = unchanged):
+#   the AUTO swept-path guard checks travel = physical_path_guard.speed_dependent_travel(requested speed)
+#   (max(0.80, v x 0.10 + v^2 / 2.0 + 0.15): 0.80 m up to ~1.0 m/s, 1.43 m at 1.5 m/s) instead of the fixed 0.80 m,
+#   and the unknown-ray zone ends at travel + 0.40 (1.20 m by default). Needed above ~1.0 m/s, where the measured stop
+#   no longer fits inside 0.80 m.
+
+
+def guard_travel_args(speed_dependent, speed):
+    """-> keyword arguments of swept_path_guard: {} (default, unchanged) or the speed-dependent travel and zone"""
+    if not speed_dependent:
+        return {}
+    travel = speed_dependent_travel(speed)
+    return {'lookahead_travel_m': travel,
+            'unknown_end_m': max(UNKNOWN_END_M, travel + SPEED_TRAVEL_ZONE_EXTRA_M)}
 
 
 def evaluate_request(mode, allow_real, allow_auto, deadman, deadman_fresh,
@@ -405,6 +420,27 @@ def self_test_auto_low_visibility():
     # still stops with the mode on: measured obstacle, nothing measured, bad scan, deadline, no fresh scan
     assert auto_path_gate(paths['obstacle'], True) == (False, None, 'MEASURED_OBSTACLE_IN_SWEPT_PATH')
     assert auto_path_gate(paths['nothing'], True) == (False, None, 'NO_MEASURED_FORWARD_RANGES')
+    # 6 Dec guard_speed_dependent: off = the default call; on = longer travel only above ~1 m/s; a wall at 1.1 m
+    # ahead of the rear axle at 1.5 m (the default swept body reaches 1.185 m) passes the default guard at 1.5 m/s
+    # but stops the speed-dependent one (1.43 m travel)
+    assert guard_travel_args(False, 1.5) == {}
+    g07 = guard_travel_args(True, 0.7)
+    assert g07['lookahead_travel_m'] == LOOKAHEAD_TRAVEL_M and abs(g07['unknown_end_m'] - UNKNOWN_END_M) < 1e-9, g07
+    g15 = guard_travel_args(True, 1.5)
+    assert abs(g15['lookahead_travel_m'] - (1.5 * .1 + 1.5 ** 2 / 2. + .15)) < 1e-9, g15
+    assert abs(g15['unknown_end_m'] - g15['lookahead_travel_m'] - .4) < 1e-9
+    assert abs(speed_dependent_travel(1.0) - LOOKAHEAD_TRAVEL_M) < 1e-9
+    wall = [3.0] * 1440
+    for i in range(1440):
+        a = -math.pi + 2*math.pi/1440*i
+        if abs(a) < math.radians(60):
+            wall[i] = (1.5 - .215) / math.cos(a)
+    d = swept_path_guard(Scan(wall), 1.5, 0.)
+    sd = swept_path_guard(Scan(wall), 1.5, 0., **g15)
+    assert d['ready'], d['reason']
+    assert sd['reason'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH', sd['reason']
+    a3, b3 = swept_path_guard(Scan(wall), .3, 0., **guard_travel_args(True, .3)), swept_path_guard(Scan(wall), .3, 0.)
+    assert (a3['ready'], a3['reason'], a3['nearest_obstacle_m']) == (b3['ready'], b3['reason'], b3['nearest_obstacle_m'])
     bad = swept_path_guard(Scan([3.0]*500), .3, 0.)
     assert bad['reason'] == 'BAD_SCAN_GEOMETRY' and auto_path_gate(bad, True)[0] is False
     for p in (paths['obstacle'], paths['nothing'], bad,
@@ -437,6 +473,8 @@ def self_test_auto_low_visibility():
     print('PASS: auto_low_visibility_max_speed_mps default 0.30 (0.5 / 0.7 refused); 0.5 / 0.7 accepted only with')
     print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 at their cap); above the cap refused; cap outside (0, 1.50]')
     print('      refused, also with the mode off (6 Dec ceiling 1.50, was 0.70).')
+    print('PASS: guard_speed_dependent (6 Dec, default off = the 0.80 m guard): travel max(0.80, v 0.1 + v^2/2 + 0.15),')
+    print('      identical result <= 1.0 m/s, a wall 1.5 m ahead stops it at 1.5 m/s and passes the default guard.')
 
 
 def self_test():
@@ -550,6 +588,13 @@ def run_ros():
             self.declare_parameter('auto_low_visibility_test', False)
             # Start-up only (5 Dec): its speed cap, default 0.30 = unchanged, refused above 1.50 (6 Dec, was 0.70).
             self.declare_parameter('auto_low_visibility_max_speed_mps', AUTO_LOW_VISIBILITY_MAX_SPEED)
+            # Start-up only (6 Dec): speed-dependent swept-path travel, default false = unchanged (0.80 m).
+            self.declare_parameter('guard_speed_dependent', False)
+            self.guard_speed_dependent = bool(self.get_parameter('guard_speed_dependent').value)
+            if self.guard_speed_dependent:
+                self.get_logger().warn('GUARD SPEED-DEPENDENT (6 Dec test option): swept travel max(%.2f, v x 0.10 + '
+                                       'v^2 / 2.0 + 0.15) m: 0.80 m at 1.0 m/s, %.2f m at 1.5 m/s'
+                                       % (LOOKAHEAD_TRAVEL_M, speed_dependent_travel(1.5)))
             self.allow_real = bool(self.get_parameter('enable_real_actuation').value)
             self.allow_auto = bool(self.get_parameter('enable_autonomous_actuation').value)
             self.safety_mode = validate_safety_mode(
@@ -833,7 +878,8 @@ def run_ros():
             if self.auto_cmd is not None and scan_fresh:
                 guard_started = time.perf_counter()
                 path = swept_path_guard(
-                    self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1])
+                    self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1],
+                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0])))
                 guard_ms = (time.perf_counter()-guard_started)*1000.
                 path['compute_ms'] = round(guard_ms,2)
                 if guard_ms >= 40.:

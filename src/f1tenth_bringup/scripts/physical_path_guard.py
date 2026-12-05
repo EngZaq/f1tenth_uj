@@ -21,6 +21,20 @@ MIN_SWEPT_KNOWN_FRACTION=.72
 MAX_UNKNOWN_INTERSECTION_WIDTH_M=.020  # experimental software precondition, not safety standard
 UNKNOWN_START_M=.18
 UNKNOWN_END_M=1.20
+# 6 Dec (Moatasem overnight, FOR ZAID'S REVIEW; used only when the mux runs guard_speed_dependent:=true, default
+# false): swept travel that grows with speed so the checked arc covers the stop. Floor measurements 5 Dec (brake
+# command -> rest, 5 A): 0.45 m at 1.0 m/s, mean deceleration 1.1-1.2 m/s^2; brake onset 0.03-0.07 s.
+SPEED_TRAVEL_REACTION_S=.10   # brake onset + one mux tick
+SPEED_TRAVEL_DECEL_MPS2=1.0   # conservative (measured 1.08-1.23 at 1.0 m/s)
+SPEED_TRAVEL_MARGIN_M=.15
+SPEED_TRAVEL_ZONE_EXTRA_M=.40 # unknown-ray zone end = travel + this (the default zone 1.20 m = 0.80 + 0.40)
+
+
+def speed_dependent_travel(speed_mps,reaction_s=SPEED_TRAVEL_REACTION_S,decel_mps2=SPEED_TRAVEL_DECEL_MPS2,
+                           margin_m=SPEED_TRAVEL_MARGIN_M,floor_m=LOOKAHEAD_TRAVEL_M):
+    """max(floor, v t_react + v^2 / (2 a) + margin): 0.80 m up to ~1.0 m/s, 1.43 m at 1.5 m/s"""
+    v=abs(float(speed_mps)) if math.isfinite(float(speed_mps)) else 0.
+    return max(floor_m,v*reaction_s+v*v/(2.*decel_mps2)+margin_m)
 
 
 def _trajectory(steer, travel, spacing=.04):
@@ -55,7 +69,8 @@ def swept_path_guard(scan,speed_mps,steer_rad,
                      lookahead_travel_m=LOOKAHEAD_TRAVEL_M,
                      margin_m=EXTRA_MARGIN_M,
                      max_unknown_run_deg=MAX_UNKNOWN_RUN_DEG,
-                     min_known_fraction=MIN_SWEPT_KNOWN_FRACTION):
+                     min_known_fraction=MIN_SWEPT_KNOWN_FRACTION,
+                     unknown_end_m=UNKNOWN_END_M):
     bad={'ready':False,'reason':'BAD_SCAN_GEOMETRY','nearest_obstacle_m':None,
          'swept_known_fraction':0.,'max_unknown_run_deg':None}
     try:
@@ -69,7 +84,8 @@ def swept_path_guard(scan,speed_mps,steer_rad,
         if (rr.ndim!=1 or rr.size<1000 or not all(math.isfinite(v) for v in nums)
             or da<=0 or rmin<0 or rmax<=rmin or speed_mps<0
             or abs(steer_rad)>.5 or lookahead_travel_m<=0 or margin_m<0
-            or max_unknown_run_deg<=0 or not 0<min_known_fraction<=1):
+            or max_unknown_run_deg<=0 or not 0<min_known_fraction<=1
+            or not (math.isfinite(unknown_end_m) and unknown_end_m>UNKNOWN_START_M)):
             return bad
     except (AttributeError,ValueError,TypeError):
         return bad
@@ -98,8 +114,8 @@ def swept_path_guard(scan,speed_mps,steer_rad,
 
     # A ray can intersect the swept body while remaining UNKNOWN (+inf).
     # Track its farthest possible path intersection, not a fake max-range.
-    possible=intersect & (ray_exit>=UNKNOWN_START_M) & (entry<=UNKNOWN_END_M)
-    farthest=np.max(np.where(possible,np.minimum(ray_exit,UNKNOWN_END_M),0.),axis=0)
+    possible=intersect & (ray_exit>=UNKNOWN_START_M) & (entry<=unknown_end_m)
+    farthest=np.max(np.where(possible,np.minimum(ray_exit,unknown_end_m),0.),axis=0)
     relevant=farthest>0
     used=int(np.count_nonzero(relevant))
     if used<30:
