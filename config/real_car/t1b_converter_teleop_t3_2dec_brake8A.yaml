@@ -1,0 +1,45 @@
+# 6 Dec (overnight, NOT yet approved): BRAKE TABLE FLOOR TEST ONLY. = t1b_converter_teleop_t3_2dec.yaml (steering table
+# unchanged, copied below) + brake_table [0.0, 8.0] = 8 A at every stop. brake_current_a stays 5.0 on the launch line
+# (the PS4 runner requires brake5A; the run folder is therefore named ..._brake5A_...: the converter status shows the
+# table). Above 10 A the vesc_driver clips at brake_max: use vesc_teleop_erpm13880_brake15.yaml (brake_max 15).
+# Plan: docs/real_car/BRAKE_TABLE_TEST_PLAN.md. Abort the series at the first wheel lock.
+# T3 steering table for tools/real_car_tests/t1b_stop_converter.py (Moatasem, 2 Dec), NEW SERVO + TPU links (31.3 mm).
+# Replaces t1b_converter_teleop_provisional_2dec.yaml. From T3 ground circles on the floor, 0.3 m/s, git b80cf6c,
+# --deadman ps4, provisional table (results doc row 2026-12-02 T3). Real angle = atan(wheelbase 0.260 / R), R from the
+# RF2O circle fit (rms 5-11 mm); R = v / yaw rate agrees within 0.1 deg. Servo held constant, reached from the centre
+# (so the table already includes the backlash for a turn-in from straight).
+#   servo   run (2 Dec)           real angle         provisional table said
+#   0.380   163505 full lock L    +20.3 deg  +0.354  -           (R 0.703 m; outer front corner 0.857 m; NOT in the table)
+#   0.400   INTERPOLATED          +20.0 deg  +0.349  -           (left end: 0.410 / 0.380 points, below)
+#   0.410   152207 full lock L    +19.9 deg  +0.347  +17.2 deg
+#   0.456   152558 r1             +16.5 deg  +0.288  +14.3 deg   (r0: 16.6 deg, CONTROLLER_LOST mid-run, not counted)
+#   0.502   153028                +12.6 deg  +0.220  +11.5 deg
+#   0.862   154019                -10.9 deg  -0.190  -11.5 deg   (153146, controller switched off: -10.8 deg, not counted)
+#   0.906   152902                -13.3 deg  -0.232  -14.3 deg
+#   0.950   152349 full lock R    -15.8 deg  -0.276  -17.2 deg
+#   0.980   163927 full lock R    -18.1 deg  -0.315  -           (R 0.797 m; outer front corner 0.946 m)
+# Left steers MORE than the provisional table, right LESS (ground gain left ~-0.81, right ~-0.94 servo/rad).
+# Ends = the clip 0.40 / 0.98 (Moatasem 2 Dec; earlier 0.38 / 0.98, first ~90 % of full lock: +0.31 / -0.25).
+# The two END points are MEASURED (T3 full lock 2 Dec, 0.3 m/s, 2 turns each, fit rms 8 / 6 mm, v / yaw rate within
+# 0.07 deg): left 0.38 -> +20.3 deg = +0.354 rad (163505), right 0.98 -> -18.1 deg = -0.315 rad (163927). They replace
+# the ESTIMATED +0.384 / -0.308. Left: 0.410 -> 0.380 adds only +0.4 deg (19.9 -> 20.3): near the steering's own end.
+# LEFT END at the clip 0.40 is INTERPOLATED (not driven): 19.88 + (0.410 - 0.400) / (0.410 - 0.380) x (20.31 - 19.88)
+#   = 20.02 deg = +0.349 rad.
+# NOT measured: below ~11 deg (centre to the first point is linear, assumed), the centre 0.685 itself (stand by eye),
+# a turn-in from the other side (backlash ~0.07 servo). T4 straight checks the centre.
+# Steering limits PER SIDE (2 Dec): left = the left end +0.349, right = the right end -0.315. Mux caps per side:
+# launch max_steer_left_rad:=0.349 max_steer_right_rad:=0.315 (T3); teleop_ps4 steers +/-0.28 (its profile
+# maximum, Moatasem: for now): launch max_steer_rad:=0.28. The runner refuses a side's cap above that side's end.
+# vesc_teleop_erpm12620.yaml / vesc_t3_erpm<N>.yaml clip the servo at 0.40-0.98, so both ends pass unchanged.
+# Backlash compensation OFF (gap 0).
+# Flat [delta_rad, servo, delta_rad, servo, ...]; floats only (written with a decimal point).
+# Use: real_car_test.launch.py converter:=t1b ... max_steer_rad:=<above> converter_params_file:=<this file>
+t1b_stop_converter:
+  ros__parameters:
+    servo_offset: 0.685
+    steer_table_left: [0.0, 0.685, 0.220, 0.502, 0.288, 0.456, 0.347, 0.410, 0.349, 0.40]
+    steer_table_right: [0.0, 0.685, -0.190, 0.862, -0.232, 0.906, -0.276, 0.950, -0.315, 0.98]
+    backlash_gap_servo: 0.0
+    backlash_k: 1.0
+    backlash_reversal_threshold_servo: 0.005
+    brake_table: [0.0, 8.0]
