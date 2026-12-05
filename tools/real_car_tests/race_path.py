@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""Racing path from a saved map + a recorded driving lap (Moatasem, 6 Dec; racing phase). Offline, no ROS graph.
+
+Track-independent, one command:
+  race_path.py <map.yaml> <run folder or bag dir> --out DIR
+
+1. Poses IN THE SAVED MAP: every /scan of the run is matched against the map (likelihood field = distance to the
+   nearest occupied cell, truncated; Gauss-Newton) with a motion prior from the VESC speed (ERPM / gain,
+   vehicle_params) and the gyro (yaw rate on the still gravity direction, ekf_shadow_inputs). The start is found by
+   a global search of the first moving scan over the map's free cells; along a corridor (two parallel walls) the
+   scan cannot fix the position along the walls, so the motion prior carries it until a corner fixes it, and a
+   backward pass from the first well-fixed pose re-does the start.
+   Why not the SLAM trajectory CSV (hall_loop_map.py): it is sampled live during the SLAM run, before later loop
+   closures move the map; on 5 Dec it is 0.3-0.8 m off the final map along the straights.
+2. One full lap: from 2 s after the car first drives (the hand placement / turn before it is skipped) until the
+   heading has turned by one full turn and the car is back within LAP_CLOSE_M of the lap start.
+3. Path: resampled every --ds m (0.05) along the arc, the lap's closure gap spread linearly over the lap, smoothed
+   as a periodic smoothing spline (--smooth-m). Points closer than --clear-m to an occupied cell are pushed away
+   (at most 0.3 m off the lap). Closed loop: the last point joins the first with the same smoothness. The curvature
+   is checked against --steer-margin x the car's limit (left 0.349 / right 0.315 rad, wheelbase from
+   vehicle_params: kappa = tan(d) / L) and REPORTED (feasible, kappa_max): the lap was driven by the car, so it is
+   feasible by construction; forcing the limit by stiffening shrinks the loop and tightens the corners (6 Dec).
+4. Clearance of every path point to the nearest occupied map cell (min / mean; points under --flag-m are listed).
+Outputs in DIR: path_<tag>.csv (x,y,yaw,s,curvature; map frame, closed: the first point is not repeated),
+track_poses.csv (every matched scan pose of the run), path_<tag>.json (summary, start pose = an AMCL seed for a lap
+from the same mark), path_<tag>.png (path on the map, curvature, clearance).
+  race_path.py --self-test
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import params as vp  # noqa: E402
+
+STEER_LEFT, STEER_RIGHT = 0.349, 0.315        # Moatasem's per-side limits (rad), never changed here
+LAP_CLOSE_M = 0.6
+MOVE_MPS = 0.2
+TRUNC_M = 0.25                                # scan residual truncation (outliers: people, doors, glass)
+SIGMA_BEAM_M = 0.05
+
+
+# ---------------------------------------------------------------- map
+
+def read_pgm(path):
+    data = Path(path).read_bytes()
+    parts, i = [], 0
+    while len(parts) < 4:
+        while data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b'#':
+            while data[i:i + 1] not in (b'\n', b''):
+                i += 1
+            continue
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        parts.append(data[i:j])
+        i = j
+    if parts[0] != b'P5':
+        raise ValueError('%s: only binary PGM (P5)' % path)
+    w, h, mx = int(parts[1]), int(parts[2]), int(parts[3])
+    raw = np.frombuffer(data[i + 1:i + 1 + w * h * (2 if mx > 255 else 1)], dtype='>u2' if mx > 255 else np.uint8)
+    return raw.reshape(h, w).astype(np.float64)
+
+
+class GridMap:
+    """map_saver map (trinary). Row 0 of the arrays = the map's lowest y. dt = distance to the nearest occupied cell."""
+
+    def __init__(self, yaml_path=None, occ=None, res=0.05, origin=(0.0, 0.0)):
+        from scipy import ndimage
+        if yaml_path is not None:
+            import yaml
+            y = yaml.safe_load(open(yaml_path))
+            img = read_pgm(Path(yaml_path).parent / y['image'])
+            p = img / 255.0 if y.get('negate') else (255.0 - img) / 255.0
+            occ = (p > float(y['occupied_thresh']))[::-1]
+            self.free = (p < float(y['free_thresh']))[::-1]
+            res, origin = float(y['resolution']), (float(y['origin'][0]), float(y['origin'][1]))
+        else:
+            self.free = ~occ
+        self.occ = np.asarray(occ, bool)
+        self.res, self.ox, self.oy = float(res), float(origin[0]), float(origin[1])
+        self.h, self.w = self.occ.shape
+        self.dt = ndimage.distance_transform_edt(~self.occ) * self.res
+        self.gy, self.gx = np.gradient(self.dt, self.res)
+
+    def lookup(self, x, y, cap=1.0):
+        fx = (x - self.ox) / self.res - 0.5
+        fy = (y - self.oy) / self.res - 0.5
+        i0, j0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+        ax, ay = fx - i0, fy - j0
+        inside = (i0 >= 0) & (j0 >= 0) & (i0 < self.w - 1) & (j0 < self.h - 1)
+        i0, j0 = np.clip(i0, 0, self.w - 2), np.clip(j0, 0, self.h - 2)
+
+        def bil(A):
+            return (A[j0, i0] * (1 - ax) * (1 - ay) + A[j0, i0 + 1] * ax * (1 - ay) + A[j0 + 1, i0] * (1 - ax) * ay
+                    + A[j0 + 1, i0 + 1] * ax * ay)
+        d = np.where(inside, np.minimum(bil(self.dt), cap), cap)
+        near = inside & (d < cap)
+        return d, np.where(near, bil(self.gx), 0.0), np.where(near, bil(self.gy), 0.0)
+
+    def cells(self, mask):
+        j, i = np.nonzero(mask)
+        return self.ox + (i + 0.5) * self.res, self.oy + (j + 0.5) * self.res
+
+
+# ---------------------------------------------------------------- scan matching
+
+def scan_points(ranges, angle_min, angle_inc, laser_x, laser_yaw=0.0, rmin=0.35, rmax=12.0):
+    """Valid returns as base_link points (laser at (laser_x, 0, laser_yaw)); returns closer than rmin (the car
+    itself, battery leads) and beyond rmax are dropped."""
+    r = np.asarray(ranges, dtype=np.float64)
+    a = angle_min + angle_inc * np.arange(r.size) + laser_yaw
+    ok = np.isfinite(r) & (r > rmin) & (r < rmax)
+    return np.column_stack([laser_x + r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])])
+
+
+def _transform(pts, pose):
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    return pose[0] + c * pts[:, 0] - s * pts[:, 1], pose[1] + s * pts[:, 0] + c * pts[:, 1]
+
+
+def match(gm, pts, pred, prior_inv, iters=12):
+    """MAP pose: truncated distance residuals (SIGMA_BEAM_M per beam) + Gaussian prior around pred.
+    -> (pose, scan information matrix 3x3, inlier rms m, inlier fraction)"""
+    x, y, th = pred
+    Hs = np.zeros((3, 3))
+    for _ in range(iters):
+        c, s = math.cos(th), math.sin(th)
+        X, Y = x + c * pts[:, 0] - s * pts[:, 1], y + s * pts[:, 0] + c * pts[:, 1]
+        d, gx, gy = gm.lookup(X, Y)
+        w = (d < TRUNC_M) / SIGMA_BEAM_M ** 2
+        J = np.column_stack([gx, gy, gx * (-s * pts[:, 0] - c * pts[:, 1]) + gy * (c * pts[:, 0] - s * pts[:, 1])])
+        e = np.array([x - pred[0], y - pred[1], math.remainder(th - pred[2], 2 * math.pi)])
+        Hs = (J * w[:, None]).T @ J
+        step = -np.linalg.solve(Hs + prior_inv + 1e-9 * np.eye(3), (J * w[:, None]).T @ d + prior_inv @ e)
+        step[:2] = np.clip(step[:2], -0.1, 0.1)
+        step[2] = max(-0.05, min(0.05, step[2]))
+        x, y, th = x + step[0], y + step[1], th + step[2]
+        if np.abs(step).max() < 1e-4:
+            break
+    d, _, _ = gm.lookup(*_transform(pts, (x, y, th)))
+    inl = d < TRUNC_M
+    return ((x, y, math.atan2(math.sin(th), math.cos(th))), Hs,
+            float(np.sqrt(np.mean(d[inl] ** 2))) if inl.any() else float('inf'), float(inl.mean()) if d.size else 0.0)
+
+
+def global_search(gm, pts, region=None, xy_step=0.15, yaw_step_deg=4.0, sigma=0.1, top=5):
+    """Exhaustive search over the map's free cells (region = (x0, x1, y0, y1) or the bounding box of the occupied
+    cells + 0.5 m) -> [(score, pose)] best first, each refined."""
+    fx, fy = gm.cells(gm.free & (gm.dt > 0.1))
+    if region is None:
+        ox, oy = gm.cells(gm.occ)
+        region = (np.percentile(ox, 1) - 0.5, np.percentile(ox, 99) + 0.5,
+                  np.percentile(oy, 1) - 0.5, np.percentile(oy, 99) + 0.5)
+    k = (fx >= region[0]) & (fx <= region[1]) & (fy >= region[2]) & (fy <= region[3])
+    fx, fy = fx[k], fy[k]
+    _, u = np.unique(np.round(fx / xy_step).astype(np.int64) * 1000003 + np.round(fy / xy_step).astype(np.int64),
+                     return_index=True)
+    cx, cy = fx[u], fy[u]
+    sub = pts[::max(1, len(pts) // 120)]
+    cand = []
+    for th in np.radians(np.arange(-180.0, 180.0, yaw_step_deg)):
+        c, s = math.cos(th), math.sin(th)
+        rx, ry = c * sub[:, 0] - s * sub[:, 1], s * sub[:, 0] + c * sub[:, 1]
+        for k0 in range(0, len(cx), 2000):
+            X, Y = cx[k0:k0 + 2000, None] + rx[None, :], cy[k0:k0 + 2000, None] + ry[None, :]
+            d, _, _ = gm.lookup(X.ravel(), Y.ravel())
+            sc = np.exp(-0.5 * (d.reshape(X.shape) / sigma) ** 2).mean(axis=1)
+            for i in np.argsort(sc)[-3:]:
+                cand.append((float(sc[i]), (float(cx[k0 + i]), float(cy[k0 + i]), float(th))))
+    cand.sort(key=lambda r: -r[0])
+    out = []
+    for _, p in cand[:60]:
+        q, _, rms, inl = match(gm, pts, p, np.zeros((3, 3)))
+        sc = float(np.mean(np.exp(-0.5 * (gm.lookup(*_transform(pts, q))[0] / 0.05) ** 2)))
+        if all(math.hypot(q[0] - o[0], q[1] - o[1]) > 0.2 or abs(math.remainder(q[2] - o[2], 2 * math.pi)) > 0.2
+               for _, o in out):
+            out.append((sc, q))
+    out.sort(key=lambda r: -r[0])
+    return out[:top]
+
+
+def odometry(core, imu, gain):
+    """-> (t, v, wz): VESC speed and the gyro yaw rate (bias + still gravity from the first still 2 s, as the live
+    EKF input node). core rows (stamp, erpm), imu rows (stamp, gx, gy, gz, ax, ay, az)."""
+    import ekf_shadow_inputs as inp
+    cal = None
+    for k0 in range(0, max(1, len(imu) - 200), 50):
+        c = inp.StillCalib()
+        for r in imu[k0:k0 + 200]:
+            c.add(tuple(r[1:4]), tuple(r[4:7]))
+        cc = c.result()
+        if cc and not cc['moving']:
+            cal = cc
+            break
+    if cal is None:
+        raise SystemExit('no still 2 s in /imu/data_raw: cannot calibrate the gyro')
+    wz = (imu[:, 1:4] - np.array(cal['bias'])) @ np.array(cal['up'])
+    return imu[:, 0], np.interp(imu[:, 0], core[:, 0], core[:, 1] / gain), wz
+
+
+def track(gm, scans, odo, pose0, i_from, i_to, laser_x, step_beams=3, q_xy=0.01, q_frac=0.03,
+          q_th=math.radians(0.7), p0=(0.3, 0.3, math.radians(5.0))):
+    """Sequential tracking over scans[i_from..i_to] (backward if i_to < i_from). scans = (stamps, ranges, meta).
+    -> array rows (t, x, y, yaw, rms, inlier, info_min_xy, info_max_xy)"""
+    st, R, meta = scans
+    T, V, W = odo
+    dt = np.diff(T, prepend=T[0])
+    step = 1 if i_to >= i_from else -1
+    pose, prior = pose0, np.diag(1.0 / np.array(p0) ** 2)
+    out, prev = [], None
+    for i in range(i_from, i_to + step, step):
+        if prev is not None:
+            a, b = sorted((st[prev], st[i]))
+            k = (T >= a) & (T < b)
+            th = np.cumsum(W[k] * dt[k])
+            ds = V[k] * dt[k]
+            dx, dy, dth = float(np.sum(ds * np.cos(th))), float(np.sum(ds * np.sin(th))), float(th[-1]) if th.size else 0.0
+            if step < 0:
+                c0, s0 = math.cos(-dth), math.sin(-dth)
+                dx, dy, dth = -(c0 * dx - s0 * dy), -(s0 * dx + c0 * dy), -dth
+            c, s = math.cos(pose[2]), math.sin(pose[2])
+            pred = (pose[0] + c * dx - s * dy, pose[1] + s * dx + c * dy, pose[2] + dth)
+            sx = q_xy + q_frac * math.hypot(dx, dy)
+            prior = np.diag([sx ** -2, sx ** -2, (q_th + 0.05 * abs(dth)) ** -2])
+        else:
+            pred = pose
+        pts = scan_points(R[i], meta['angle_min'], meta['angle_increment'], laser_x)[::step_beams]
+        pose, Hs, rms, inl = match(gm, pts, pred, prior)
+        ev = np.linalg.eigvalsh(Hs[:2, :2])
+        out.append((st[i], pose[0], pose[1], pose[2], rms, inl, ev[0], ev[1]))
+        prev = i
+    out = np.array(out)
+    return out if step > 0 else out[::-1]
+
+
+def locate_run(gm, scans, odo, laser_x, t_move, start=None):
+    """Track the whole run from the first moving scan (global search, or the known start pose (x, y, yaw) refined by
+    one scan match) and re-do the start backward from the first well-fixed pose after a corner. -> track array"""
+    st, R, meta = scans
+    i0 = int(np.searchsorted(st, t_move))
+    pts = scan_points(R[i0], meta['angle_min'], meta['angle_increment'], laser_x)
+    if start is not None:
+        q, _, rms, inl = match(gm, pts, tuple(start), np.diag([1 / 0.3 ** 2, 1 / 0.3 ** 2, 1 / math.radians(10) ** 2]))
+        best = [(inl, q)]
+    else:
+        best = global_search(gm, pts)
+    if not best:
+        raise SystemExit('global search found no pose for the first moving scan')
+    fw = track(gm, scans, odo, best[0][1], i0, len(st) - 1, laser_x)
+    # first well-fixed pose: both xy information eigenvalues high and the heading changed (a corner) by > 45 deg
+    yaw = np.unwrap(fw[:, 3])
+    thr = np.percentile(fw[:, 6], 60)
+    j = next((k for k in range(len(fw)) if abs(yaw[k] - yaw[0]) > math.radians(45) and fw[k, 6] >= thr), None)
+    if j is None or j == 0:
+        return fw, best
+    bw = track(gm, scans, odo, tuple(fw[j, 1:4]), i0 + j, i0, laser_x)
+    fw[:j + 1] = bw
+    return fw, best
+
+
+# ---------------------------------------------------------------- lap and path
+
+def find_lap(tr, t_start):
+    """One full lap: from t_start until the heading has turned by 2 pi (- 0.5 rad) and the pose is back within
+    LAP_CLOSE_M of the lap start (nearest sample within the following 15 s). -> (i0, i1) or None"""
+    i0 = int(np.searchsorted(tr[:, 0], t_start))
+    yaw = np.unwrap(tr[:, 3])
+    for k in range(i0 + 1, len(tr)):
+        if abs(yaw[k] - yaw[i0]) >= 2 * math.pi - 0.5:
+            win = tr[:, 0] <= tr[k, 0] + 15.0                       # the start point comes within the next 15 s
+            win[:k] = False
+            d = np.hypot(tr[win, 1] - tr[i0, 1], tr[win, 2] - tr[i0, 2])
+            m = int(np.nonzero(win)[0][np.argmin(d)])
+            return (i0, m) if np.hypot(tr[m, 1] - tr[i0, 1], tr[m, 2] - tr[i0, 2]) <= LAP_CLOSE_M else None
+    return None
+
+
+def resample_closed(x, y, ds):
+    """Closed polyline -> points every ds along the arc (the closing segment included). Ends of the lap are joined
+    by spreading the gap between the last and first point linearly over the lap."""
+    gapx, gapy = x[0] - x[-1], y[0] - y[-1]
+    seg = np.hypot(np.diff(x), np.diff(y))
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    f = s / s[-1]
+    x2, y2 = x + f * gapx, y + f * gapy                     # last point = first point
+    seg = np.hypot(np.diff(x2), np.diff(y2))
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    n = max(8, int(round(s[-1] / ds)))
+    su = np.linspace(0.0, s[-1], n, endpoint=False)
+    return np.interp(su, s, x2), np.interp(su, s, y2), math.hypot(gapx, gapy)
+
+
+def geometry(x, y):
+    """Closed path -> (yaw, s, curvature) with periodic central differences (uniform spacing assumed)."""
+    xp, yp = np.roll(x, -1), np.roll(y, -1)
+    xm, ym = np.roll(x, 1), np.roll(y, 1)
+    dx, dy = (xp - xm) / 2.0, (yp - ym) / 2.0
+    ddx, ddy = xp - 2 * x + xm, yp - 2 * y + ym
+    yaw = np.arctan2(dy, dx)
+    seg = np.hypot(np.diff(np.append(x, x[0])), np.diff(np.append(y, y[0])))
+    s = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
+    kappa = (dx * ddy - dy * ddx) / np.maximum(np.hypot(dx, dy) ** 3, 1e-12)
+    return yaw, s, kappa
+
+
+def kappa_limits(wheelbase, margin):
+    return margin * math.tan(STEER_LEFT) / wheelbase, margin * math.tan(STEER_RIGHT) / wheelbase
+
+
+def _d2(n):
+    """periodic second-difference operator (n x n, sparse)"""
+    from scipy import sparse
+    i = np.arange(n)
+    return sparse.csr_matrix((np.concatenate([np.ones(n), -2 * np.ones(n), np.ones(n)]),
+                              (np.concatenate([i, i, i]), np.concatenate([(i - 1) % n, i, (i + 1) % n]))), shape=(n, n))
+
+
+def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, max_shift_m=0.3, max_iter=500,
+               widen=True, widen_max_m=0.6):
+    """Lap poses -> closed smooth path: periodic smoothing spline, min |p - t|^2 + lam |D2 p|^2, lam = (smooth_m/ds)^4,
+    of the resampled lap (closure gap spread). With gm: the target t of every point closer than clear_des to an
+    occupied cell is moved 2 cm per iteration down the distance gradient (at most max_shift_m from the lap), and
+    the spline solved again, until nothing moves. widen: where |kappa| needs more than margin x the per-side
+    steering limit, the targets (+/- 0.4 m, tapered) move 1 cm per iteration AWAY from the centre of curvature
+    (at most widen_max_m from the lap, never closer than clear_des to a wall): the corner gets a larger radius
+    (stiffening instead shrinks a hairpin and tightens it). feasible = the limit is met in the end.
+    -> dict(x, y, yaw, s, kappa, gap, iters, feasible, kappa limits, length, max_dev_from_lap_m)"""
+    from scipy.sparse import diags
+    from scipy.sparse.linalg import splu
+    x0, y0, gap = resample_closed(np.asarray(px, float), np.asarray(py, float), ds)
+    n = x0.size
+    D2 = _d2(n)
+    lu = splu((diags(np.ones(n)) + (smooth_m / ds) ** 4 * (D2.T @ D2)).tocsc())
+    tx, ty = x0.copy(), y0.copy()
+    x, y = lu.solve(tx), lu.solve(ty)
+    kl, kr = kappa_limits(wheelbase, margin)
+    half = max(1, int(round(0.4 / ds)))
+    taper = 1.0 - np.abs(np.arange(-half, half + 1)) / (half + 1.0)
+    it = 0
+    for it in range(1, max_iter + 1):
+        moved = False
+        if gm is not None:                       # clearance: move the target down the distance gradient
+            c, gx, gy = gm.lookup(x, y, cap=50.0)
+            g = np.hypot(gx, gy)
+            k = (c < clear_des) & (g > 1e-6)
+            if k.any():
+                step = np.minimum(0.02, clear_des - c[k])
+                nx_, ny_ = tx[k] + step * gx[k] / g[k], ty[k] + step * gy[k] / g[k]
+                ok = np.hypot(nx_ - x0[k], ny_ - y0[k]) <= max_shift_m
+                idx = np.nonzero(k)[0][ok]
+                if idx.size:
+                    tx[idx], ty[idx] = nx_[ok], ny_[ok]
+                    moved = True
+        if widen:                                # too tight: move the target (+/- 0.4 m, tapered) away from the
+            yaw_, _, kap_ = geometry(x, y)       # centre of curvature, 1 cm per iteration, never into clear_des
+            bad = np.nonzero((kap_ > kl) | (kap_ < -kr))[0]
+            if bad.size:
+                w = np.zeros(n)
+                sg = np.zeros(n)
+                for b in bad:
+                    j = np.arange(b - half, b + half + 1) % n
+                    upd = taper > w[j]
+                    w[j[upd]] = taper[upd]
+                    sg[j[upd]] = -np.sign(kap_[b])
+                cx_, cy_ = tx - 0.01 * w * sg * np.sin(yaw_), ty + 0.01 * w * sg * np.cos(yaw_)
+                ok = (w > 0) & (np.hypot(cx_ - x0, cy_ - y0) <= widen_max_m)
+                if gm is not None:
+                    ok &= gm.lookup(cx_, cy_, cap=50.0)[0] >= clear_des
+                if ok.any():
+                    tx[ok], ty[ok] = cx_[ok], cy_[ok]
+                    moved = True
+        if not moved:
+            break
+        x, y = lu.solve(tx), lu.solve(ty)
+    x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
+    yaw, s, kap = geometry(x, y)
+    return dict(x=x, y=y, yaw=yaw, s=s, kappa=kap, gap=gap, iters=it, kappa_left_max=kl, kappa_right_max=kr,
+                feasible=bool(kap.max() <= kl + 1e-6 and -kap.min() <= kr + 1e-6),
+                length=float(s[-1] + math.hypot(x[0] - x[-1], y[0] - y[-1])),
+                max_dev_from_lap_m=float(np.max(np.hypot(*(np.array(_nearest(x, y, x0, y0)))))))
+
+
+def _nearest(x, y, x0, y0):
+    """per path point: offset to the nearest resampled lap point"""
+    d = np.hypot(x[:, None] - x0[None, :], y[:, None] - y0[None, :])
+    j = np.argmin(d, axis=1)
+    return x - x0[j], y - y0[j]
+
+
+def clearance(gm, x, y):
+    return gm.lookup(np.asarray(x), np.asarray(y), cap=50.0)[0]
+
+
+# ---------------------------------------------------------------- run folder I/O
+
+def load_run(path):
+    """run folder or bag dir -> (scans (stamps, ranges, meta), core (stamp, erpm), imu rows, laser x)"""
+    import analyze as A
+    p = Path(path).expanduser()
+    bag = p / 'bag' if (p / 'bag' / 'metadata.yaml').exists() else p
+    data = A.read_bag(bag)
+
+    def st(h):
+        return h.stamp.sec + h.stamp.nanosec * 1e-9
+    sc = data.get('/scan') or []
+    if not sc:
+        raise SystemExit('no /scan in %s' % bag)
+    m0 = sc[0][1]
+    meta = dict(angle_min=float(m0.angle_min), angle_increment=float(m0.angle_increment))
+    stamps = np.array([st(m.header) for _, m in sc])
+    R = np.array([np.asarray(m.ranges, dtype=np.float32) for _, m in sc])
+    core = np.array([(st(m.header), float(m.state.speed)) for _, m in data.get('/sensors/core') or []])
+    imu = np.array([(st(m.header), m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z,
+                     m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z)
+                    for _, m in data.get('/imu/data_raw') or []])
+    if len(core) < 10 or len(imu) < 300:
+        raise SystemExit('need /sensors/core and /imu/data_raw in the bag (motion prior)')
+    lx = float(vp.get(vp.load(), 'lidar.x_m'))
+    for _, m in data.get('/tf_static') or []:
+        for tr in m.transforms:
+            if tr.child_frame_id.lstrip('/') == 'laser':
+                lx = float(tr.transform.translation.x)
+    return (stamps, R, meta), core, imu, lx
+
+
+def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / ('path_%s.csv' % tag), 'w', newline='') as fp:
+        w = csv.writer(fp)
+        w.writerow(['x', 'y', 'yaw', 's', 'curvature'])
+        for i in range(len(path['x'])):
+            w.writerow(['%.4f' % path['x'][i], '%.4f' % path['y'][i], '%.5f' % path['yaw'][i], '%.4f' % path['s'][i],
+                        '%.5f' % path['kappa'][i]])
+    with open(out / 'track_poses.csv', 'w', newline='') as fp:
+        w = csv.writer(fp)
+        w.writerow(['t', 'x', 'y', 'yaw', 'rms_m', 'inlier', 'info_min', 'info_max'])
+        for r in tr:
+            w.writerow(['%.4f' % r[0]] + ['%.4f' % v for v in r[1:4]] + ['%.4f' % r[4], '%.3f' % r[5],
+                                                                          '%.1f' % r[6], '%.1f' % r[7]])
+    (out / ('path_%s.json' % tag)).write_text(json.dumps(summary, indent=1))
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        fig, (ax, bx) = plt.subplots(1, 2, figsize=(16, 6.5), gridspec_kw=dict(width_ratios=[2.2, 1]))
+        img = np.where(gm.occ, 0.0, np.where(gm.free, 1.0, 0.82))
+        ax.imshow(img, origin='lower', cmap='gray', vmin=0, vmax=1,
+                  extent=[gm.ox, gm.ox + gm.w * gm.res, gm.oy, gm.oy + gm.h * gm.res])
+        i0, i1 = lap
+        ax.plot(tr[i0:i1 + 1, 1], tr[i0:i1 + 1, 2], '-', color='#9c9c9c', lw=1.0, label='lap (matched scan poses)')
+        sc = ax.scatter(path['x'], path['y'], c=path['kappa'], s=4, cmap='coolwarm',
+                        vmin=-path['kappa_right_max'] / summary['steer_margin'],
+                        vmax=path['kappa_left_max'] / summary['steer_margin'])
+        fig.colorbar(sc, ax=ax, shrink=0.7, label='curvature 1/m (+ = left)')
+        low = clear < summary['flag_m']
+        ax.plot(path['x'][low], path['y'][low], 'o', mfc='none', color='#ec4647', ms=6,
+                label='clearance < %.2f m (%d points)' % (summary['flag_m'], int(low.sum())))
+        ax.plot(path['x'][0], path['y'][0], '^', color='#008a17', ms=10, label='s = 0')
+        pad = 1.0
+        ax.set_xlim(path['x'].min() - pad, path['x'].max() + pad)
+        ax.set_ylim(path['y'].min() - pad, path['y'].max() + pad)
+        ax.set_aspect('equal')
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8, loc='best')
+        ax.set_title('%s: %.2f m, clearance min %.2f / mean %.2f m, |kappa| max %.2f 1/m' % (
+            tag, path['length'], summary['clearance_min_m'], summary['clearance_mean_m'],
+            float(np.abs(path['kappa']).max())), fontsize=9)
+        bx.plot(path['s'], path['kappa'], color='#257de0', lw=1.2, label='curvature 1/m')
+        bx.axhline(path['kappa_left_max'], ls=':', color='#666666')
+        bx.axhline(-path['kappa_right_max'], ls=':', color='#666666')
+        bx.plot(path['s'], clear, color='#f47230', lw=1.2, label='clearance m')
+        bx.axhline(summary['flag_m'], ls='--', color='#ec4647', lw=0.8)
+        bx.set_xlabel('s (m)')
+        bx.grid(alpha=0.3)
+        bx.legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(out / ('path_%s.png' % tag), dpi=110)
+        plt.close(fig)
+    except ImportError:
+        pass
+
+
+def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0.35, clear_des=0.45, start=None):
+    gm = GridMap(map_yaml)
+    scans, core, imu, lx = load_run(folder)
+    gain = float(vp.get(vp.load(), 'drivetrain.speed_to_erpm_gain'))
+    wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
+    odo = odometry(core, imu, gain)
+    mv = np.nonzero(np.abs(core[:, 1]) / gain > MOVE_MPS)[0]
+    if not mv.size:
+        raise SystemExit('the car never drove faster than %.1f m/s' % MOVE_MPS)
+    t_move = core[mv[0], 0]
+    tr, cands = locate_run(gm, scans, odo, lx, t_move - 0.5, start)
+    lap = find_lap(tr, t_move + 2.0)
+    if lap is None:
+        raise SystemExit('no full lap closing within %.1f m found after the car started driving' % LAP_CLOSE_M)
+    i0, i1 = lap
+    path = build_path(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m, wheelbase, margin, gm, clear_des)
+    clear = clearance(gm, path['x'], path['y'])
+    k0 = int(np.searchsorted(tr[:, 0], t_move))
+    summary = dict(map=str(map_yaml), run=str(folder), tag=tag, ds_m=ds, smooth_m=smooth_m, steer_margin=margin,
+                   steer_limits_rad=dict(left=STEER_LEFT, right=STEER_RIGHT), wheelbase_m=wheelbase,
+                   kappa_limit=dict(left=round(path['kappa_left_max'], 4), right=round(path['kappa_right_max'], 4)),
+                   kappa_max=dict(left=round(float(path['kappa'].max()), 4),
+                                  right=round(float(-path['kappa'].min()), 4)),
+                   length_m=round(path['length'], 3), points=len(path['x']), lap_closure_gap_m=round(path['gap'], 3),
+                   lap=dict(t_start=round(tr[i0, 0] - scans[0][0], 2), t_end=round(tr[i1, 0] - scans[0][0], 2)),
+                   start_pose_at_motion=[round(float(v), 4) for v in tr[k0, 1:4]],
+                   global_candidates=[[round(sc, 3)] + [round(v, 3) for v in p] for sc, p in cands],
+                   match_rms_m=dict(median=round(float(np.median(tr[:, 4])), 4), p99=round(float(np.percentile(tr[:, 4], 99)), 4)),
+                   clearance_min_m=round(float(clear.min()), 3), clearance_mean_m=round(float(clear.mean()), 3),
+                   flag_m=flag_m, flagged=[dict(s=round(float(path['s'][i]), 2), x=round(float(path['x'][i]), 3),
+                                                y=round(float(path['y'][i]), 3), clearance_m=round(float(clear[i]), 3))
+                                           for i in np.nonzero(clear < flag_m)[0]],
+                   feasible=path['feasible'], clearance_iterations=path['iters'], clearance_target_m=clear_des,
+                   max_deviation_from_lap_m=round(path['max_dev_from_lap_m'], 3))
+    write_outputs(Path(out), tag, gm, tr, lap, path, clear, summary)
+    return summary
+
+
+# ---------------------------------------------------------------- self-test
+
+def _synthetic_track():
+    """Oval room 9 x 5 m with an island (outer walls + island walls) as an occupancy grid; centre line = stadium
+    with straights 4 m and radius 1.25 m."""
+    res = 0.05
+    W, H = int(12 / res), int(8 / res)
+    occ = np.zeros((H, W), bool)
+    ox, oy = -6.0, -4.0
+    X, Y = np.meshgrid(ox + (np.arange(W) + 0.5) * res, oy + (np.arange(H) + 0.5) * res)
+
+    def stadium(hx, r):        # distance-like field: <= 0 inside a stadium with half-straight hx and radius r
+        dx = np.maximum(np.abs(X) - hx, 0.0)
+        return np.hypot(dx, Y) - r
+    occ |= np.abs(stadium(2.0, 2.0)) < 0.05          # outer wall (r 2.0)
+    occ |= np.abs(stadium(2.0, 0.5)) < 0.05          # island (r 0.5)
+    occ[:, :3] = occ[:, -3:] = True
+    return GridMap(occ=occ, res=res, origin=(ox, oy))
+
+
+def _stadium_pose(s, hx=2.0, r=1.25):
+    """centreline of the synthetic track (counter-clockwise), s along it from (-hx, -r)"""
+    L = 4 * hx + 2 * math.pi * r
+    s = s % L
+    if s < 2 * hx:
+        return -hx + s, -r, 0.0
+    s -= 2 * hx
+    if s < math.pi * r:
+        a = -math.pi / 2 + s / r
+        return hx + r * math.cos(a), r * math.sin(a), a + math.pi / 2
+    s -= math.pi * r
+    if s < 2 * hx:
+        return hx - s, r, math.pi
+    s -= 2 * hx
+    a = math.pi / 2 + s / r
+    return -hx + r * math.cos(a), r * math.sin(a), a + math.pi / 2
+
+
+def _raycast(gm, pose, laser_x, n=1440, rmax=12.0):
+    x, y, th = pose
+    lx, ly = x + laser_x * math.cos(th), y + laser_x * math.sin(th)
+    ang = -math.pi + 2 * math.pi / n * np.arange(n)
+    r = np.full(n, np.inf)
+    steps = np.arange(0.02, rmax, 0.02)
+    for k, a in enumerate(ang):
+        if not (-135.75 <= math.degrees(a) <= 134.25):
+            continue
+        px, py = lx + steps * math.cos(th + a), ly + steps * math.sin(th + a)
+        i = ((px - gm.ox) / gm.res).astype(int)
+        j = ((py - gm.oy) / gm.res).astype(int)
+        ok = (i >= 0) & (j >= 0) & (i < gm.w) & (j < gm.h)
+        hit = np.nonzero(ok & gm.occ[np.clip(j, 0, gm.h - 1), np.clip(i, 0, gm.w - 1)])[0]
+        if hit.size:
+            r[k] = steps[hit[0]]
+    return r
+
+
+def self_test():
+    rng = np.random.default_rng(1)
+    wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
+    kl, kr = kappa_limits(wheelbase, 1.0)
+    assert abs(kl - math.tan(0.349) / wheelbase) < 1e-12 and abs(kr - math.tan(0.315) / wheelbase) < 1e-12
+    # 1. path builder on a noisy lap of a stadium with a tight (R 0.6 m < R_min ~0.71 m) bump: closed, smooth,
+    #    within the limits, resampled at ds, closure gap spread
+    s = np.arange(0.0, 4 * 2.0 + 2 * math.pi * 1.25, 0.02)
+    P = np.array([_stadium_pose(v) for v in s])
+    px = P[:, 0] + rng.normal(0, 0.01, len(s))
+    py = P[:, 1] + rng.normal(0, 0.01, len(s)) + 0.15 * np.exp(-0.5 * ((P[:, 0] - 0.5) / 0.12) ** 2) * (P[:, 1] < 0)
+    px[-20:] += 0.15                                        # the lap ends 0.15 m off its start
+    path = build_path(px, py, 0.05, 0.4, wheelbase, 0.85)
+    assert abs(np.diff(path['s']).mean() - 0.05) < 0.002, np.diff(path['s']).mean()
+    assert path['kappa'].max() <= path['kappa_left_max'] + 1e-6 and -path['kappa'].min() <= path['kappa_right_max'] + 1e-6
+    L = 4 * 2.0 + 2 * math.pi * 1.25
+    assert abs(path['length'] - L) < 0.25, (path['length'], L)
+    assert abs(path['kappa'][np.abs(path['x']) < 1.5].mean()) < 0.1                 # straights ~0
+    turns = path['kappa'][(np.abs(path['x']) > 2.3)]
+    assert abs(np.median(turns) - 1 / 1.25) < 0.08, np.median(turns)                 # bends ~1/R
+    dclose = math.hypot(path['x'][0] - path['x'][-1], path['y'][0] - path['y'][-1])
+    assert dclose < 0.06 and path['gap'] > 0.1, (dclose, path['gap'])
+    yaw_jump = np.abs(np.angle(np.exp(1j * (path['yaw'][0] - path['yaw'][-1]))))
+    assert yaw_jump < 0.02, yaw_jump
+    # 2. a square (sharp corners) is reported as not feasible; with a map the path keeps clear_des from the walls
+    sq = build_path(*_square(2.4), 0.05, 0.1, wheelbase, 0.85)
+    assert not sq['feasible']
+    gm0 = _synthetic_track()
+    lap = np.array([_stadium_pose(v) for v in np.arange(0.0, 4 * 2.0 + 2 * math.pi * 1.25, 0.02)])
+    wall = build_path(lap[:, 0], lap[:, 1] - 0.25 * (lap[:, 1] < 0), 0.05, 0.4, wheelbase, 0.85, gm0, 0.45)
+    cl = clearance(gm0, wall['x'], wall['y'])
+    assert cl.min() > 0.4 and wall['max_dev_from_lap_m'] <= 0.3 + 0.03, (cl.min(), wall['max_dev_from_lap_m'])
+    # 3. scan matching on the synthetic room: global search finds the pose, tracking follows a lap within 3 cm
+    gm = _synthetic_track()
+    lx = 0.215
+    truth = (-1.0, -1.25, 0.0)
+    r = _raycast(gm, truth, lx)
+    pts = scan_points(r, -math.pi, 2 * math.pi / 1440, lx)
+    best = global_search(gm, pts)
+    q = best[0][1]
+    # the stadium is symmetric under a 180 deg rotation: either pose is a correct match
+    ok = [math.hypot(q[0] - t[0], q[1] - t[1]) < 0.05 and abs(math.remainder(q[2] - t[2], 2 * math.pi)) < 0.03
+          for t in (truth, (1.0, 1.25, math.pi))]
+    assert any(ok), best[:2]
+    stamps, R, poses = [], [], []
+    for k, sv in enumerate(np.arange(1.0, 7.0, 0.1)):
+        p = _stadium_pose(sv)
+        poses.append(p)
+        stamps.append(k * 0.1)
+        R.append(_raycast(gm, p, lx))
+    stamps = np.array(stamps)
+    T = np.arange(0.0, stamps[-1] + 0.1, 0.01)
+    Vv = np.full_like(T, 1.0) * 1.02                       # odometry 2 % long
+    th = np.unwrap([poses[min(int(t / 0.1), len(poses) - 1)][2] for t in T])
+    Wz = np.gradient(th, T)
+    tr = track(gm, (stamps, np.array(R), dict(angle_min=-math.pi, angle_increment=2 * math.pi / 1440)),
+               (T, Vv, Wz), (poses[0][0] + 0.1, poses[0][1], poses[0][2]), 0, len(stamps) - 1, lx)
+    err = np.hypot(tr[:, 1] - np.array(poses)[:, 0], tr[:, 2] - np.array(poses)[:, 1])
+    assert np.median(err[10:]) < 0.03 and err[10:].max() < 0.08, (np.median(err), err.max())  # straights = corridor
+    half = P[:len(P) // 2]
+    assert find_lap(np.column_stack([np.arange(len(half)) * 0.02, half, np.zeros((len(half), 4))]), 0.0) is None
+    lapped = find_lap(np.column_stack([np.arange(len(P)) * 0.02, P, np.zeros((len(P), 4))]), 0.0)
+    assert lapped is not None and lapped[1] > 0.9 * len(P), lapped
+    print('PASS: race_path: closed path resampled at 0.05 m, closure gap spread, |kappa| checked against %.0f %% '
+          'of the steering limits (left %.3f / right %.3f 1/m at 0.349 / 0.315 rad, wheelbase %.3f m), sharp corners '
+          'reported not feasible, clearance push keeps > 0.4 m, straights ~0 and bends ~1/R; scan-to-map global search and tracking (2 %% odometry scale error) '
+          'median < 3 cm, max < 8 cm (the straights are a corridor); an open trajectory has no lap. No ROS.' % (85, 0.85 * kl, 0.85 * kr, wheelbase))
+
+
+def _square(side):
+    """closed square of points (4 sharp corners), counter-clockwise"""
+    n = 40
+    t = np.linspace(0, 1, n, endpoint=False)
+    xs = np.concatenate([t * side, np.full(n, side), side - t * side, np.zeros(n)])
+    ys = np.concatenate([np.zeros(n), t * side, np.full(n, side), side - t * side])
+    return xs, ys
+
+
+def main():
+    if '--self-test' in sys.argv:
+        self_test()
+        return 0
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('map_yaml')
+    ap.add_argument('run', help='run folder (with bag/) or bag dir of a driving lap on that map')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--tag', default=None, help='output name (default: the run date, e.g. 20261205)')
+    ap.add_argument('--ds', type=float, default=0.05)
+    ap.add_argument('--smooth-m', type=float, default=0.6, help='smoothing length (m)')
+    ap.add_argument('--clear-m', type=float, default=0.45,
+                    help='push the path away from occupied cells closer than this (at most 0.5 m off the lap)')
+    ap.add_argument('--steer-margin', type=float, default=0.85,
+                    help='path curvature <= this x the steering limit (headroom for the controller)')
+    ap.add_argument('--flag-m', type=float, default=0.35)
+    ap.add_argument('--start-pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
+                    help='known pose of the car (map frame, rad) when it starts driving: skips the global search '
+                         '(e.g. 0 0 0 on a map built from this run, whose origin is the start)')
+    a = ap.parse_args()
+    tag = a.tag or Path(a.run).expanduser().resolve().name[:8]
+    s = run(a.map_yaml, a.run, a.out, tag, a.ds, a.smooth_m, a.steer_margin, a.flag_m, a.clear_m, a.start_pose)
+    print(json.dumps({k: v for k, v in s.items() if k != 'flagged'}, indent=1))
+    print('flagged points (clearance < %.2f m): %d' % (a.flag_m, len(s['flagged'])))
+    print('-> %s/path_%s.csv / .json / .png, track_poses.csv' % (a.out, tag))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
