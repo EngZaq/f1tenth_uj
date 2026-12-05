@@ -17,7 +17,13 @@ L1 stop is also measured from the BRAKE COMMAND (converter STOP_BRAKE) to REST, 
 separately, the RF2O path) changes by < 1 cm over 0.3 s. Brake gate (Moatasem 5 Dec): brake command -> rest
 <= 0.50 m (the larger of LiDAR and RF2O); 'at 0.7' = the stop projected to 0.7 m/s as d x (0.7 / v)^2.
 
-  python3 teleop_onset.py <run folder>
+6 Dec (--brake-detail; the output above is unchanged): per L1 stop also the commanded brake current (converter
+status 'value' during STOP_BRAKE), the real motor current from /sensors/core (peak / mean |current_motor| from the
+brake command until the VESC reads stopped), a wheel-lock flag (|ERPM| < 100 while the LiDAR front median or the
+RF2O path still moves > 0.05 m/s for > 0.1 s before rest) and the mean deceleration v^2 / (2 d), d = brake -> rest.
+Written to teleop_brake.md / .json (in --out DIR, default the run folder; with --out teleop_onset.* go there too).
+
+  python3 teleop_onset.py <run folder> [--brake-detail] [--out DIR]
   python3 teleop_onset.py --self-test
 """
 import argparse
@@ -176,6 +182,82 @@ def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None, r
     return rows
 
 
+LOCK_SPEED_MPS, LOCK_MIN_S = 0.05, 0.1
+SENSORLESS_ERPM = 2000.0     # = ekf_shadow_inputs.SENSORLESS_ERPM: below this the sensorless VESC speed reads ~0
+                             # while the car still rolls (5 Dec: ~0.3 s / 5-8 cm before rest) -> not a lock
+LOCK_MARGIN_MPS = 0.10       # the LiDAR / RF2O speed (0.1 s window) lags the real one by ~0.05 m/s while braking
+
+
+def _speed_series(series, decreasing=False, win=0.1):
+    """[(t, value)] -> [(t, speed m/s)] over a window of win s (LiDAR range falls as the car moves)"""
+    out, j = [], 0
+    for i, (t, v) in enumerate(series):
+        while series[j][0] < t - win:
+            j += 1
+        if t - series[j][0] >= 0.5 * win:
+            d = (series[j][1] - v) if decreasing else (v - series[j][1])
+            out.append((t, d / (t - series[j][0])))
+    return out
+
+
+def wheel_lock(erpm, scans, rf2o, t0, t1, fast_mps=0.0):
+    """longest time in [t0, t1] with |ERPM| < STOPPED_ERPM while the LiDAR or RF2O speed > LOCK_SPEED_MPS -> (s,
+    the highest car speed in that stretch m/s)"""
+    sp = [x for x in _speed_series(scans, True) + _speed_series(rf2o or []) if t0 <= x[0] <= t1]
+    sp.sort()
+    longest, start, vmax, best_v = 0.0, None, 0.0, 0.0
+    for t, v in sp:
+        e = [abs(x) for tt, x in erpm if abs(tt - t) <= 0.02]
+        locked = bool(e) and max(e) < STOPPED_ERPM and v > LOCK_SPEED_MPS
+        if locked:
+            if start is None:
+                start, vmax = t, 0.0
+            vmax = max(vmax, v)
+            if t - start >= longest:
+                longest, best_v = t - start, vmax
+        else:
+            start = None
+    return longest, best_v
+
+
+def brake_detail(rows, conv_values, current, erpm, scans, rf2o, gain=8414.0):
+    """rows from analyse(); conv_values = [(t, phase, value A)], current = [(t, current_motor A)] -> rows of the
+    L1 stops with the commanded and real brake current, wheel lock and deceleration. zero_erpm_moving_s = the brief's
+    measure (|ERPM| ~0 while LiDAR / RF2O > 0.05 m/s); wheel_lock = that > 0.1 s while the car was faster than
+    the sensorless floor SENSORLESS_ERPM / gain + LOCK_MARGIN_MPS (~0.34 m/s), where a ~0 reading cannot be the sensorless dropout"""
+    out = []
+    for r in rows:
+        if r['event'] != 'BRAKE_BUTTON' or r.get('onset_s') is None or not math.isfinite(r['onset_s']):
+            continue
+        tb = r['reference_wall'] + r['onset_s']
+        t_rest = tb + (r.get('rest_s') or 1.5)
+        cmd = [v for t, ph, v in conv_values if tb <= t <= t_rest and ph == 'STOP_BRAKE' and v is not None]
+        _, _, t_vstop = stop_distance(erpm, 1.0, tb)
+        t_end = t_vstop if t_vstop is not None else t_rest
+        cur = [abs(c) for t, c in current if tb <= t <= t_end]
+        lock_s, lock_v = wheel_lock(erpm, scans, rf2o, tb, t_rest)
+        d, v0 = r.get('brake_stop_m'), r.get('speed_mps')
+        v_sensorless = SENSORLESS_ERPM / gain + LOCK_MARGIN_MPS
+        out.append(dict(wall=r['wall'], speed_mps=v0, brake_stop_m=d, cmd_brake_A=max(cmd) if cmd else None,
+                        motor_peak_A=max(cur) if cur else None, motor_mean_A=sum(cur) / len(cur) if cur else None,
+                        current_samples=len(cur), braking_s=(t_end - tb), zero_erpm_moving_s=lock_s,
+                        zero_erpm_max_car_mps=lock_v, wheel_lock_s=lock_s,
+                        wheel_lock=lock_s > LOCK_MIN_S and lock_v > v_sensorless, decel_mps2=(v0 * v0 / (2 * d)) if (v0 and d) else None))
+    return out
+
+
+def brake_report(rows):
+    out = ['| speed m/s | brake -> rest m | commanded A | motor peak A | motor mean A | braking s (VESC) | '
+           'ERPM 0 while moving s (max car m/s) | wheel lock | decel m/s^2 |', '|---|---|---|---|---|---|---|---|---|']
+    for r in rows:
+        out.append('| %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s |' % (
+            fmt(r['speed_mps'], 2), fmt(r['brake_stop_m']), fmt(r['cmd_brake_A'], 1), fmt(r['motor_peak_A'], 1),
+            fmt(r['motor_mean_A'], 1), fmt(r['braking_s'], 2), fmt(r['zero_erpm_moving_s'], 2),
+            fmt(r['zero_erpm_max_car_mps'], 2),
+            ('YES (%.2f s)' % r['wheel_lock_s']) if r['wheel_lock'] else 'no', fmt(r['decel_mps2'], 2)))
+    return '\n'.join(out)
+
+
 def fmt(x, nd=3):
     return '-' if x is None else ('inf' if not math.isfinite(x) else '%.*f' % (nd, x))
 
@@ -193,7 +275,8 @@ def report(rows):
     return '\n'.join(out)
 
 
-def load_run(folder):
+def load_run(folder, extras=None):
+    """extras: a dict to fill with conv_values [(t, phase, value)] and current [(t, current_motor)] (--brake-detail)"""
     import analyze
     from run_test import front_range
     folder = Path(folder)
@@ -217,6 +300,16 @@ def load_run(folder):
             path += math.hypot(xy[0] - last[0], xy[1] - last[1])
         last = xy
         rf2o.append((t, path))
+    if extras is not None:
+        cv = []
+        for t, m in data.get('/t1b_stop_converter/status', []):
+            try:
+                d = json.loads(m.data)
+            except ValueError:
+                continue
+            cv.append((t, d.get('phase'), d.get('value')))
+        extras['conv_values'] = cv
+        extras['current'] = [(t, float(m.state.current_motor)) for t, m in data.get('/sensors/core', [])]
     return events, joy, conv, erpm, scans, run_heartbeat(folder), rf2o
 
 
@@ -308,6 +401,20 @@ def self_test():
     assert brake_gate(None) == 'NO MEASUREMENT' and brake_gate(0.5).startswith('PASS')
     assert rest_after([(10.0, 1.0), (10.1, 0.9)], 10.0) == (None, None)            # never still within the data
     assert 'gate' in report([l7])
+    # 6 Dec --brake-detail: commanded 5 A; motor current 9 A peak; no lock (VESC follows); deceleration v^2 / 2d
+    cv7 = [(t, ph, 5.0 if ph == 'STOP_BRAKE' else 0.0) for t, ph in conv7]
+    erpm_real = [(10.0 + 0.01 * k, (v - a * max(0.0, 0.01 * k - 1.0)) * gain) for k in range(400)]
+    erpm_real = [(t, e if e >= SENSORLESS_ERPM else 0.0) for t, e in erpm_real]      # sensorless: 0 below ~0.24 m/s
+    cur7 = [(t, -9.0 if 11.0 <= t < 11.7 else 0.0) for t, _ in erpm_real]
+    b = brake_detail([l7], cv7, cur7, erpm_real, scans7, rf7, gain)[0]
+    assert b['cmd_brake_A'] == 5.0 and b['motor_peak_A'] == 9.0 and abs(b['motor_mean_A'] - 9.0) < 1e-9, b
+    assert not b['wheel_lock'] and abs(b['decel_mps2'] - v * v / (2 * l7['brake_stop_m'])) < 1e-9, b
+    assert b['zero_erpm_moving_s'] > 0.1 and b['zero_erpm_max_car_mps'] < 0.3, b   # the sensorless dropout only
+    # wheel lock: the VESC reads 0 from 11.05 s (car still at ~0.65 m/s) while the LiDAR range keeps falling
+    erpm_lock = [(t, e if t < 11.05 else 0.0) for t, e in erpm_real]
+    bl = brake_detail([l7], cv7, cur7, erpm_lock, scans7, rf7, gain)[0]
+    assert bl['wheel_lock'] and bl['wheel_lock_s'] > 0.3, bl
+    assert 'YES' in brake_report([bl]) and '| no |' in brake_report([b])
     print('PASS: teleop_onset: reference per event (last /ps4/joy, last link report, event time), brake onset from')
     print('      the converter STOP_BRAKE, verdict < 0.3 / 0.3-0.5 / >= 0.5 s (USB), L1 stop distance (VESC, LiDAR,')
     print('      estimate), not-moving events, released-L1 rows skipped; hidraw heartbeat run: CONTROLLER_LOST from')
@@ -315,12 +422,17 @@ def self_test():
     print('PASS: L1 stop from the brake command to rest (LiDAR front median / RF2O path still < 1 cm over 0.3 s):')
     print('      0.7 m/s at 0.9 m/s^2 -> 0.27 m (VESC-timed value under-counts), larger source decides, gate <= 0.50 m,')
     print('      projection to 0.7 m/s.')
+    print('PASS: --brake-detail: commanded vs motor current (peak / mean until the VESC stops), ERPM 0 while LiDAR /')
+    print('      RF2O move > 0.05 m/s for > 0.1 s = wheel lock only above the sensorless floor + 0.1 (~0.34 m/s), v^2/2d.')
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('folder', nargs='?')
     ap.add_argument('--self-test', action='store_true')
+    ap.add_argument('--brake-detail', action='store_true', help='6 Dec: commanded vs real brake current, wheel lock, '
+                                                                'deceleration (teleop_brake.md / .json)')
+    ap.add_argument('--out', help='write the outputs here instead of the run folder')
     args = ap.parse_args()
     if args.self_test:
         self_test()
@@ -328,15 +440,26 @@ def main():
     if not args.folder:
         ap.error('run folder or --self-test')
     p, ps4 = vp.load(), vp.load_ps4()
-    events, joy, conv, erpm, scans, heartbeat, rf2o = load_run(args.folder)
+    extras = {} if args.brake_detail else None
+    events, joy, conv, erpm, scans, heartbeat, rf2o = load_run(args.folder, extras)
     rows = analyse(events, joy, conv, erpm, scans, float(vp.get(p, 'drivetrain.speed_to_erpm_gain')),
                    float(ps4['floor_decel_mps2']), heartbeat, rf2o)
     print('heartbeat source: %s' % heartbeat)
     text = report(rows)
     print(text)
-    (Path(args.folder) / 'teleop_onset.md').write_text(text + '\n')
-    (Path(args.folder) / 'teleop_onset.json').write_text(json.dumps(rows, indent=2, default=str))
-    print('written: %s' % (Path(args.folder) / 'teleop_onset.md'))
+    out = Path(args.out) if args.out else Path(args.folder)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'teleop_onset.md').write_text(text + '\n')
+    (out / 'teleop_onset.json').write_text(json.dumps(rows, indent=2, default=str))
+    print('written: %s' % (out / 'teleop_onset.md'))
+    if args.brake_detail:
+        gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
+        b = brake_detail(rows, extras['conv_values'], extras['current'], erpm, scans, rf2o, gain)
+        bt = brake_report(b)
+        print(bt)
+        (out / 'teleop_brake.md').write_text(bt + '\n')
+        (out / 'teleop_brake.json').write_text(json.dumps(b, indent=2, default=str))
+        print('written: %s' % (out / 'teleop_brake.md'))
 
 
 if __name__ == '__main__':
