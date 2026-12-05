@@ -19,7 +19,9 @@ brake; exactly one /exploration/drive publisher (reactive_driver) with a fresh /
 speed = the mux max_speed_mps and its per-side steering limits = the mux per-side caps, each within the converter
 table end; vesc_driver speed_max covers the speed; VESC timeout verified (vesc_timeout_check); above 0.30 m/s (5 Dec,
 armed only) >= 3 floor L1 stops from that speed with brake command -> rest <= 0.50 m (teleop_onset.json under the
-evidence root); one /ps4/joy publisher
+evidence root; 6 Dec: above 0.70 m/s the distance must be <= the speed-dependent guard travel at that speed - 0.15 m
+(physical_path_guard.speed_dependent_travel: 0.65 m at 1.0 m/s, 1.28 m at 1.5 m/s); run the mux with
+guard_speed_dependent:=true above 1.0 m/s, where that travel exceeds the fixed 0.80 m); one /ps4/joy publisher
 with the teleop joy_node parameters + the controller check. enable_real_actuation false = a DISARMED rehearsal (the
 mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>_erpmmax<N>_<armed|disarmed>/.
 
@@ -41,6 +43,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import params as vp  # noqa: E402
 import run_test as rt  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+                                'src', 'f1tenth_bringup', 'scripts'))
+from physical_path_guard import speed_dependent_travel  # noqa: E402  (the mux guard's own travel)
 
 HOLD_HZ = 50.0
 REQUEST_TIMEOUT_S = 2.0
@@ -128,6 +133,16 @@ AUTO_BRAKE_GATE_FREE_MPS = 0.30     # 3 Dec AUTO speed: no floor brake test need
 AUTO_BRAKE_GATE_M = 0.50            # Moatasem 5 Dec: brake command -> rest <= 0.50 m (teleop_onset.py brake_stop_m)
 AUTO_BRAKE_GATE_N = 3               # L1 stops from at least the AUTO speed (- 0.05 m/s)
 AUTO_BRAKE_GATE_TOL_MPS = 0.05
+AUTO_BRAKE_GATE_FIXED_UP_TO_MPS = 0.70   # 6 Dec: the 0.50 m rule up to here (unchanged); above: guard travel - margin
+AUTO_BRAKE_GATE_GUARD_MARGIN_M = 0.15
+
+
+def brake_gate_limit_m(speed):
+    """stop distance allowed for AUTO at speed: 0.50 m up to 0.70 m/s (5 Dec rule, unchanged); above, the
+    speed-dependent guard travel at that speed - 0.15 m (the stop must end inside what the guard checks)"""
+    if speed <= AUTO_BRAKE_GATE_FIXED_UP_TO_MPS + 1e-9:
+        return AUTO_BRAKE_GATE_M
+    return speed_dependent_travel(speed) - AUTO_BRAKE_GATE_GUARD_MARGIN_M
 
 
 def auto_brake_gate(root, speed):
@@ -146,16 +161,17 @@ def auto_brake_gate(root, speed):
             if r.get('event') == 'BRAKE_BUTTON' and r.get('brake_stop_m') is not None and \
                     (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
                 stops.append((f.parent.name[:15], float(r['speed_mps']), float(r['brake_stop_m'])))
-    bad = [x for x in stops if x[2] > AUTO_BRAKE_GATE_M]
+    limit = brake_gate_limit_m(speed)
+    bad = [x for x in stops if x[2] > limit]
     if bad:
         return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m)'
-                       % (speed, bad[0][0], bad[0][2], bad[0][1], AUTO_BRAKE_GATE_M))
+                       % (speed, bad[0][0], bad[0][2], bad[0][1], limit))
     if len(stops) < AUTO_BRAKE_GATE_N:
         return False, ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
                        '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>)'
                        % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed))
     return True, '%d L1 stops from >= %.2f m/s, worst %.2f m <= %.2f m' % (
-        len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, max(x[2] for x in stops), AUTO_BRAKE_GATE_M)
+        len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, max(x[2] for x in stops), limit)
 
 
 def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, '')):
@@ -288,11 +304,26 @@ def self_test():
         dis.mkdir()
         (dis / 'teleop_onset.json').write_text(json.dumps([l1] * 3))
         assert not auto_brake_gate(td, 0.7)[0]                                  # disarmed runs never count
+    # 6 Dec: above 0.70 m/s the limit is the speed-dependent guard travel - 0.15 (0.65 m at 1.0, 1.275 m at 1.5)
+    assert brake_gate_limit_m(0.7) == 0.50 and abs(brake_gate_limit_m(1.0) - 0.65) < 1e-9
+    assert abs(brake_gate_limit_m(1.5) - (1.5 * 0.1 + 1.5 ** 2 / 2.0 + 0.15 - 0.15)) < 1e-9
+    with tempfile.TemporaryDirectory() as td:
+        r1 = Path(td) / '20261206_150000_teleop_ps4_v1.00_brake5A_erpmmax13880_armed'
+        r1.mkdir()
+        s1 = dict(event='BRAKE_BUTTON', speed_mps=0.97, brake_stop_m=0.45)
+        (r1 / 'teleop_onset.json').write_text(json.dumps([s1, dict(s1, speed_mps=1.0), dict(s1, speed_mps=1.04)]))
+        ok1, why1 = auto_brake_gate(td, 1.0)
+        assert ok1 and '<= 0.65 m' in why1, why1                              # 5 Dec 1.0 m/s stops (0.44-0.45 m)
+        assert 'missing' in auto_brake_gate(td, 1.5)[1]
+        (r1 / 'teleop_onset.json').write_text(json.dumps([s1, s1, dict(s1, brake_stop_m=0.66)]))
+        assert 'FAILED' in auto_brake_gate(td, 1.0)[1]
+        assert 'FAILED' in auto_brake_gate(td, 0.7)[1]                           # 0.66 > 0.50 at 0.7 (unchanged)
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
     print('PASS: brake gate above 0.30 m/s: >= 3 armed teleop_ps4 L1 stops from >= v - 0.05 m/s, brake command ->')
     print('      rest <= 0.50 m (one over = refused; slower stops, unmeasured stops and disarmed runs do not count).')
+    print('PASS: above 0.70 m/s (6 Dec): limit = speed-dependent guard travel - 0.15 m (0.65 m at 1.0, 1.28 m at 1.5).')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
     print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
     print('      re-arm needed; circle / laptop key -> KILL (STOP 0.5 s, latched until options with R1 released);')
