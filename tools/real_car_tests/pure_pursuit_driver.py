@@ -540,6 +540,13 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None):
 
 # ---------------------------------------------------------------- self-test
 
+def supervisor_fields(p):
+    """6 Dec: the fields auto_supervisor.py --driver pure_pursuit checks (same keys as reactive_driver's status):
+    speed_param = the top speed this driver can command (= the mux max_speed_mps it must match), limits = steering."""
+    return dict(mode='pure_pursuit', speed_param=float(p.v_max_mps if p.speed_profile else p.speed_mps),
+                limits=[float(p.max_steer_left_rad), -float(p.max_steer_right_rad)])
+
+
 def self_test():
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
     # parameters
@@ -609,6 +616,9 @@ def self_test():
     tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
     r = tr.step((0.0, -0.3, -0.5), 0.0, 0.0)
     assert abs(r['steer'] - 0.349) < 1e-12, r['steer']
+    # 6 Dec: supervisor fields (auto_supervisor --driver pure_pursuit)
+    assert supervisor_fields(validate({})) == dict(mode='pure_pursuit', speed_param=0.3, limits=[0.349, -0.315])
+    assert supervisor_fields(validate(dict(speed_profile=True, v_max_mps=1.5)))['speed_param'] == 1.5
     print('PASS: pure_pursuit_driver: parameters checked; AMCL x odometry composition exact; speed profile '
           '(sqrt(a_lat/|k|), accel + brake passes); straight and R 1.5 m circle at 0.3/0.7/1.0 m/s XTE RMS <= 0.08, '
           'max <= 0.20 m, clamp <= 0.5 s (0.1 s steering delay); 0.3 m / 15 deg start converges; 0.5 s pose dropout '
@@ -775,7 +785,7 @@ def main_node():
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items() if k != 'target'}
             st.update(source=src, pose_age_s=None if age is None else round(age, 3),
                       amcl_age_s=None if amcl_age is None else round(amcl_age, 2), mux_mode=mux_mode, mux_fresh=fresh,
-                      v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw)
+                      v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(p))
             self.st_pub.publish(String(data=json.dumps(st, default=str)))
 
     rclpy.init()
