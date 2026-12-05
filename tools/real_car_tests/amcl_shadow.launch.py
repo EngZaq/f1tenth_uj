@@ -14,6 +14,7 @@ put the car on the same tape mark, same heading).
 
   ros2 launch tools/real_car_tests/amcl_shadow.launch.py map_yaml:=<map.yaml> init_x:=<m> init_y:=<m> init_yaw:=<rad>
       [bag:=<bag dir>] [rate:=1.0] [record:=<new dir>] [init_xy_std:=0.25] [init_yaw_std_deg:=10.0] [params:=<yaml>]
+      [config:=default|tuned_20261205]   (6 Dec: tuned_20261205 = config/real_car/amcl_tuned_20261205.yaml)
   python3 tools/real_car_tests/amcl_shadow.launch.py --self-test
 """
 import math
@@ -30,6 +31,8 @@ from launch_ros.actions import Node
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 PARAMS = os.path.join(REPO, 'config', 'real_car', 'amcl_shadow_real.yaml')
+CONFIGS = {'default': PARAMS,     # config:= selects a params file; default = A0 (unchanged)
+           'tuned_20261205': os.path.join(REPO, 'config', 'real_car', 'amcl_tuned_20261205.yaml')}
 TF_STATIC_QOS = os.path.join(REPO, 'config', 'real_car', 'bag_play_tf_static_qos.yaml')
 CAR_DOMAIN = '42'                 # local_env.sh / CLAUDE.local.md: the car's ROS_DOMAIN_ID
 GLOBAL_FRAME = 'amcl_map'         # = amcl_shadow_real.yaml global_frame_id / map_server frame_id
@@ -115,15 +118,46 @@ def self_test():
               'topic_name: /amcl_shadow/map', 'map_topic: /amcl_shadow/map', 'set_initial_pose: false',
               'sigma_hit: 0.10', 'z_rand: 0.3'):
         assert k in txt, k
+    assert params_file('default', '') == PARAMS and params_file('default', '/x.yaml') == '/x.yaml'
+    assert params_file('tuned_20261205', PARAMS) == CONFIGS['tuned_20261205']
+    for bad in (('tuned_20261205', '/x.yaml'), ('nope', '')):
+        try:
+            params_file(*bad)
+            raise AssertionError('accepted %r' % (bad,))
+        except ValueError:
+            pass
+    tuned = open(CONFIGS['tuned_20261205']).read()
+    for k in ('tf_broadcast: false', 'global_frame_id: %s' % GLOBAL_FRAME, 'frame_id: %s' % GLOBAL_FRAME,
+              'topic_name: /amcl_shadow/map', 'map_topic: /amcl_shadow/map', 'set_initial_pose: false',
+              'laser_min_range: 0.35', 'max_particles: 4000'):
+        assert k in tuned, k
+    assert 'recovery_alpha' not in tuned.split('amcl_shadow:')[1]
     print('PASS: seed pose (frame amcl_map, quaternion, covariance = variances x/y/yaw only, yaw wrap, bad input '
           'refused), replay refused in domain 42 / without localhost / with a car stack, bag play command, params '
-          'file: tf_broadcast false + own frame/topics + A0. No ROS node started.')
+          'file: tf_broadcast false + own frame/topics + A0; config:= default (A0) | tuned_20261205 (same shadow rules, '
+          'no recovery injection), conflicting params:= refused. No ROS node started.')
+
+
+def params_file(config, params):
+    """config:= name + params:= path -> the params file. config:=default keeps params:= (default A0); a named config
+    with an explicit params:= is refused (two answers)."""
+    if config not in CONFIGS:
+        raise ValueError('config:=%s unknown (one of %s)' % (config, ', '.join(CONFIGS)))
+    if config == 'default':
+        return params or PARAMS
+    if params and params != PARAMS:
+        raise ValueError('config:=%s and params:=%s both given: use one' % (config, params))
+    return CONFIGS[config]
 
 
 def setup(context):
     a = {k: context.launch_configurations.get(k, '') for k in (
         'map_yaml', 'init_x', 'init_y', 'init_yaw', 'init_xy_std', 'init_yaw_std_deg', 'params', 'bag', 'rate',
-        'record')}
+        'record', 'config')}
+    try:
+        a['params'] = params_file(a['config'] or 'default', a['params'])
+    except ValueError as exc:
+        raise RuntimeError('amcl_shadow: %s' % exc)
     missing = [k for k in ('map_yaml', 'init_x', 'init_y', 'init_yaw') if not a[k]]
     if missing:
         raise RuntimeError('amcl_shadow: missing %s (the seed pose is the car pose in the saved map)'
@@ -142,8 +176,8 @@ def setup(context):
         play = bag_play_cmd(a['bag'], float(a['rate']))
     sim = {'use_sim_time': replay}
     actions = [
-        LogInfo(msg='AMCL SHADOW (%s): no TF, no /drive. Frame %s, map %s. Output /amcl_shadow/pose.'
-                    % ('REPLAY ' + a['bag'] if replay else 'LIVE', GLOBAL_FRAME, a['map_yaml'])),
+        LogInfo(msg='AMCL SHADOW (%s): no TF, no /drive. Frame %s, map %s, params %s. Output /amcl_shadow/pose.'
+                    % ('REPLAY ' + a['bag'] if replay else 'LIVE', GLOBAL_FRAME, a['map_yaml'], a['params'])),
         Node(package='nav2_map_server', executable='map_server', name='amcl_shadow_map_server', output='screen',
              parameters=[a['params'], {'yaml_filename': a['map_yaml']}, sim]),
         Node(package='nav2_amcl', executable='amcl', name='amcl_shadow', output='screen',
@@ -176,6 +210,8 @@ def generate_launch_description():
         DeclareLaunchArgument('init_xy_std', default_value='0.25', description='seed position std (m)'),
         DeclareLaunchArgument('init_yaw_std_deg', default_value='10.0', description='seed yaw std (deg)'),
         DeclareLaunchArgument('params', default_value=PARAMS),
+        DeclareLaunchArgument('config', default_value='default',
+                              description='params set: default (A0, amcl_shadow_real.yaml) | tuned_20261205'),
         DeclareLaunchArgument('bag', default_value='', description='bag dir = REPLAY mode (use_sim_time)'),
         DeclareLaunchArgument('rate', default_value='1.0', description='bag play rate (replay only)'),
         DeclareLaunchArgument('record', default_value='', description='new dir: record /amcl_shadow/pose + TF'),
