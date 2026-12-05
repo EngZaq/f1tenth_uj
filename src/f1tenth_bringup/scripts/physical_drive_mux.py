@@ -57,10 +57,11 @@ TELEOP_JOY_TTL = 0.25
 #   actuator ownership and operator STOP (KILL). Refused at start-up unless safety_mode is autonomy and
 #   max_speed_mps <= the cap (auto_low_visibility_max_speed_mps, default 0.30).
 # auto_low_visibility_max_speed_mps (5 Dec, Moatasem, for Zaid's review; start-up parameter): that cap. Default 0.30
-#   = unchanged; any value outside (0, 0.70] is refused at start-up, with or without the mode (0.70 = hard ceiling,
-#   Moatasem's decision 5 Dec, only behind a measured floor brake test at that speed).
+#   = unchanged; any value outside (0, 1.50] is refused at start-up, with or without the mode (hard ceiling 0.70 on
+#   5 Dec, Moatasem; raised to 1.50 = MAX_SPEED_CEILING on 6 Dec for the 1.0 / 1.5 m/s steps, FOR ZAID'S REVIEW; each
+#   speed only behind a measured floor brake test at that speed (auto_supervisor.py gate)). Default unchanged.
 AUTO_LOW_VISIBILITY_MAX_SPEED = 0.30
-AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 0.70
+AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 1.50
 AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE')
 
 
@@ -159,7 +160,7 @@ def validate_safety_mode(mode, allow_auto):
 
 
 def validate_auto_low_visibility_cap(cap):
-    """Start-up only: auto_low_visibility_max_speed_mps must be in (0, 0.70]; default 0.30."""
+    """Start-up only: auto_low_visibility_max_speed_mps must be in (0, 1.50]; default 0.30."""
     cap = float(cap)
     if not (math.isfinite(cap) and 0. < cap <= AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING):
         raise ValueError('auto_low_visibility_max_speed_mps must be in (0, %.2f], got %r'
@@ -169,7 +170,7 @@ def validate_auto_low_visibility_cap(cap):
 
 def validate_auto_low_visibility(enabled, safety_mode, max_speed, cap=AUTO_LOW_VISIBILITY_MAX_SPEED):
     """Start-up only: auto_low_visibility_test needs safety_mode autonomy and max_speed_mps <= cap (default 0.30,
-    never above 0.70)."""
+    never above 1.50)."""
     cap = validate_auto_low_visibility_cap(cap)
     if not enabled:
         return False
@@ -331,8 +332,8 @@ def self_test_auto_low_visibility():
         except ValueError:
             continue
         raise AssertionError('auto_low_visibility_test accepted with %s / %r m/s' % (mode, speed))
-    # cap parameter (5 Dec): default 0.30 unchanged; 0.5 / 0.7 only when the cap is given; ceiling 0.70
-    for speed in (.5, .7, .71):
+    # cap parameter (5 Dec): default 0.30 unchanged; 0.5 / 0.7 only when the cap is given; ceiling 1.50 (6 Dec)
+    for speed in (.5, .7, .71, 1.0, 1.5):
         try:
             validate_auto_low_visibility(True, 'autonomy', speed)
         except ValueError:
@@ -342,14 +343,16 @@ def self_test_auto_low_visibility():
     assert validate_auto_low_visibility(True, 'autonomy', .7, .7) is True
     assert validate_auto_low_visibility(True, 'autonomy', .3, .7) is True
     assert validate_auto_low_visibility(False, 'autonomy', 1.0, .7) is False
-    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (.7, .71), (.3, .71), (.3, 1.0), (.3, 0.), (.3, -.3),
-                       (.3, float('nan')), (.3, float('inf'))):
+    assert validate_auto_low_visibility(True, 'autonomy', 1.0, 1.0) is True           # 6 Dec: up to the 1.50 ceiling
+    assert validate_auto_low_visibility(True, 'autonomy', 1.5, 1.5) is True
+    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (1.01, 1.0), (1.5, 1.0), (.3, 1.51), (1.6, 1.6), (.3, 0.),
+                       (.3, -.3), (.3, float('nan')), (.3, float('inf'))):
         try:
             validate_auto_low_visibility(True, 'autonomy', speed, cap)
         except ValueError:
             continue
         raise AssertionError('accepted max_speed %r with cap %r' % (speed, cap))
-    for cap in (.71, 0., float('nan')):                  # a bad cap is refused even with the mode off
+    for cap in (1.51, 0., float('nan')):                 # a bad cap is refused even with the mode off
         try:
             validate_auto_low_visibility(False, 'autonomy', .3, cap)
         except ValueError:
@@ -432,7 +435,8 @@ def self_test_auto_low_visibility():
     print('      measured obstacle, nothing measured, bad scan, deadline, no fresh scan, hold released / stale, stale')
     print('      command / odom / map, AUTO locked, STOP still stop; refused with teleop or max_speed_mps > 0.30.')
     print('PASS: auto_low_visibility_max_speed_mps default 0.30 (0.5 / 0.7 refused); 0.5 / 0.7 accepted only with')
-    print('      the cap given (0.7 at cap 0.7); 0.71 refused; cap outside (0, 0.70] refused, also with the mode off.')
+    print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 at their cap); above the cap refused; cap outside (0, 1.50]')
+    print('      refused, also with the mode off (6 Dec ceiling 1.50, was 0.70).')
 
 
 def self_test():
@@ -544,7 +548,7 @@ def run_ros():
             self.declare_parameter('teleop_ps4_deadman_button', 5)
             # Start-up only: AUTO low-visibility test (see AUTO_LOW_VISIBILITY_WAIVABLE). Default false = unchanged.
             self.declare_parameter('auto_low_visibility_test', False)
-            # Start-up only (5 Dec): its speed cap, default 0.30 = unchanged, refused above 0.70.
+            # Start-up only (5 Dec): its speed cap, default 0.30 = unchanged, refused above 1.50 (6 Dec, was 0.70).
             self.declare_parameter('auto_low_visibility_max_speed_mps', AUTO_LOW_VISIBILITY_MAX_SPEED)
             self.allow_real = bool(self.get_parameter('enable_real_actuation').value)
             self.allow_auto = bool(self.get_parameter('enable_autonomous_actuation').value)
