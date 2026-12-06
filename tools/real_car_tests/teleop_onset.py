@@ -42,7 +42,9 @@ STOP_EVENTS = ('DEADMAN_RELEASED', 'BRAKE_BUTTON', 'STICK_STOP', 'KILL', 'CONTRO
 PASS_S, USB_S = 0.3, 0.5
 STOPPED_ERPM = 100.0
 BRAKE_GATE_M = 0.50          # Moatasem 5 Dec: at 0.7 m/s the stop (brake command -> rest) must be <= 0.50 m
-REST_STILL_M, REST_STILL_S, REST_HORIZON_S = 0.01, 0.3, 3.0
+REST_STILL_M, REST_STILL_S = 0.01, 0.3
+REST_HORIZON_S = 6.0   # 6 Dec: was 3.0 s; a 2.5 m/s stop at 0.9 m/s^2 takes 2.8 s (+ onset + 0.3 s still), at 0.5 m/s^2 5 s.
+                       # The first still moment is taken, so every stop that came to rest within 3 s is unchanged.
 
 
 def wall_from(detail, key):
@@ -398,6 +400,28 @@ def self_test():
                    [(t, d * 2.0) for t, d in rf7])[0]       # RF2O says twice as far: the larger one decides
     assert abs(slow['brake_stop_m'] - slow['rf2o_rest_m']) < 1e-9 and slow['rf2o_rest_m'] > 0.5
     assert slow['gate'].startswith('FAIL')
+    # 6 Dec: 2.5 m/s at 0.9 m/s^2 -> 3.47 m in 2.78 s (beyond the old 3.0 s rest horizon once the 0.3 s still
+    # window is added); wall 8 m ahead; LiDAR and RF2O must both find the rest, brake_detail its whole window
+    for v25, a25 in ((2.5, 0.9), (2.0, 1.2), (2.5, 0.55)):
+        def x25(t, v=v25, a=a25):
+            if t <= 11.0:
+                return v * (t - 10.0)
+            tt = min(t - 11.0, v / a)
+            return v * 1.0 + v * tt - 0.5 * a * tt * tt
+        n = int((1.0 + v25 / a25 + 1.5) * 100)
+        conv25 = [(10.0 + 0.02 * k, 'DRIVE') for k in range(50)] + [(11.0 + 0.02 * k, 'STOP_BRAKE') for k in range(n // 2)]
+        erpm25 = [(10.0 + 0.01 * k, v25 * gain) for k in range(100)] + [
+            (11.0 + 0.01 * k, max(0.0, (v25 - a25 * 0.01 * k) * gain)) for k in range(n)]
+        scans25 = [(10.0 + k / 30.0, 8.0 - x25(10.0 + k / 30.0) + rnd.uniform(-0.002, 0.002)) for k in range(n * 3 // 10)]
+        rf25 = [(10.0 + k / 20.0, x25(10.0 + k / 20.0)) for k in range(n // 5)]
+        l25 = analyse([dict(wall='10.95', event='BRAKE_BUTTON', detail='L1 pressed: brake 5 A')], joy, conv25, erpm25,
+                      scans25, gain, decel, None, rf25)[0]
+        want25, ts25 = v25 * v25 / (2 * a25), v25 / a25
+        assert abs(l25['lidar_rest_m'] - want25) < 0.03 and abs(l25['rf2o_rest_m'] - want25) < 0.03, (v25, a25, l25)
+        assert abs(l25['rest_s'] - ts25) < 0.2 and abs(l25['speed_mps'] - v25) < 0.01, (v25, a25, l25)
+        b25 = brake_detail([l25], [(t, p, 5.0) for t, p in conv25], [(t, -4.0) for t, _ in erpm25 if t >= 11.0],
+                           erpm25, scans25, rf25)[0]
+        assert abs(b25['decel_mps2'] - a25) < 0.03 and not b25['wheel_lock'] and b25['cmd_brake_A'] == 5.0, (v25, b25)
     assert brake_gate(None) == 'NO MEASUREMENT' and brake_gate(0.5).startswith('PASS')
     assert rest_after([(10.0, 1.0), (10.1, 0.9)], 10.0) == (None, None)            # never still within the data
     assert 'gate' in report([l7])
