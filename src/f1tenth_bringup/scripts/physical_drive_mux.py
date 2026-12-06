@@ -28,6 +28,10 @@ MAX_STEER = 0.10
 # max_steer_right_rad (magnitudes, same ceiling). Default -1 = not set = max_steer_rad on that side, so every launch
 # without them behaves exactly as before. The steering clamp is [-right, +left] (+ = left).
 MAX_SPEED_CEILING = 1.5
+# 6 Dec (Moatasem, PS4 floor brake tests at 2.0 / 2.5 m/s; FOR ZAID'S REVIEW): with safety_mode teleop ONLY (PS4
+# runner, R1 deadman; that mode refuses enable_autonomous_actuation) max_speed_mps may go up to
+# TELEOP_MAX_SPEED_CEILING. safety_mode autonomy (every AUTO / MANUAL keyboard run) keeps MAX_SPEED_CEILING 1.5.
+TELEOP_MAX_SPEED_CEILING = 2.5
 MAX_STEER_CEILING = 0.40
 COMMAND_TTL = 0.22
 JOY_TTL = 0.20
@@ -113,10 +117,12 @@ def evaluate_request(mode, allow_real, allow_auto, deadman, deadman_fresh,
     return min(speed, max_speed), max(-right, min(left, steer)), 'PASS'
 
 
-def validate_caps(max_speed, max_steer):
-    """Per-test caps: finite, > 0 and never above the hard ceilings."""
-    if not (math.isfinite(max_speed) and 0. < max_speed <= MAX_SPEED_CEILING):
-        raise ValueError('max_speed_mps must be in (0, %.2f]' % MAX_SPEED_CEILING)
+def validate_caps(max_speed, max_steer, safety_mode='autonomy'):
+    """Per-test caps: finite, > 0 and never above the hard ceilings (speed: TELEOP_MAX_SPEED_CEILING only in
+    safety_mode teleop, else MAX_SPEED_CEILING)."""
+    ceil = TELEOP_MAX_SPEED_CEILING if safety_mode == 'teleop' else MAX_SPEED_CEILING
+    if not (math.isfinite(max_speed) and 0. < max_speed <= ceil):
+        raise ValueError('max_speed_mps must be in (0, %.2f] (safety_mode %s)' % (ceil, safety_mode))
     if not (math.isfinite(max_steer) and 0. < max_steer <= MAX_STEER_CEILING):
         raise ValueError('max_steer_rad must be in (0, %.2f]' % MAX_STEER_CEILING)
     return max_speed, max_steer
@@ -509,6 +515,16 @@ def self_test():
                             True, True, (1.0, 0), True, True, True, True,
                             max_speed=1.5, max_steer=.40)[0] == 0
     assert validate_caps(MAX_SPEED, MAX_STEER) == (MAX_SPEED, MAX_STEER)
+    # 6 Dec: teleop ceiling 2.5; autonomy (and the default) stays 1.5
+    assert validate_caps(2.5, .28, 'teleop') == (2.5, .28) and validate_caps(2.0, .28, 'teleop') == (2.0, .28)
+    assert validate_caps(1.5, .28, 'autonomy') == (1.5, .28)
+    for bad in ((1.51, .28, 'autonomy'), (2.0, .28, 'autonomy'), (2.5, .28), (2.51, .28, 'teleop'),
+                (float('inf'), .28, 'teleop'), (2.0, .41, 'teleop')):
+        try:
+            validate_caps(*bad)
+        except ValueError:
+            continue
+        raise AssertionError('caps accepted: %r' % (bad,))
     # Per-side caps (2 Dec): left .349 / right .315 clamp each side; not given = symmetric max_steer
     for cmd_, want in (((1.0, .5), .349), ((1.0, -.5), -.315), ((1.0, .30), .30), ((1.0, -.30), -.30)):
         assert evaluate_request('MANUAL_ACTIVE', True, False, True, True, cmd_, True, True, True, True,
@@ -608,7 +624,7 @@ def run_ros():
             self.auto_fraction = float(self.get_parameter('auto_min_front_valid').value)
             self.max_speed, self.max_steer = validate_caps(
                 float(self.get_parameter('max_speed_mps').value),
-                float(self.get_parameter('max_steer_rad').value))
+                float(self.get_parameter('max_steer_rad').value), self.safety_mode)
             self.max_steer_left, self.max_steer_right = validate_side_caps(
                 self.max_steer, float(self.get_parameter('max_steer_left_rad').value),
                 float(self.get_parameter('max_steer_right_rad').value))
