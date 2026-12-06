@@ -29,6 +29,7 @@ Test tools for the physical car. Owner: Moatasem. Standard values:
 | `race_path.py` | Offline (6 Dec): racing path CSV (x, y, yaw, s, curvature) from a saved map + a recorded lap: periodic spline, clearance push, too-tight corners widened outward, steering-margin check (`feasible`). |
 | `pure_pursuit_driver.py` | AUTO driver (6 Dec, offline-tested only): follows a `race_path.py` CSV with the AMCL shadow pose x odom -> `/exploration/drive` only (like `reactive_driver.py`); constant speed or curvature speed profile; stops publishing on a stale / uncertain pose, XTE or heading error. `--sim` kinematic tests, `--replay` on a recorded run + AMCL record. Supervisor: `auto_supervisor.py --driver pure_pursuit`. |
 | `scan_degeneracy.py` | Offline (6 Dec): per-scan normal information matrix, forward-degenerate (corridor) flag, report along the track; used by `ekf_shadow_inputs.py degeneracy_mode` (default off). |
+| `odom_consistency_monitor.py` | Live, **WARN only** (6 Dec, D-E1): \|RF2O vx − VESC vx\| > 0.3 m/s for > 1 s while VESC vx > 0.3 m/s (or RF2O silent) → one WARN per event; status `/odom_consistency/status` (JSON). Reads `/odom_rf2o`, `/odom_vesc_observe` only; nothing reads its status. `--log FILE.jsonl`, `--bag DIR` (offline, same logic), `--self-test` (also replays 134341 / 143551 when present). |
 
 ## Rules
 

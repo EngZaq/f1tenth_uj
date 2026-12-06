@@ -30,6 +30,17 @@ Written overnight on the laptop from the 5 Dec data, for the same track as 5 Dec
   `ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p autorepeat_rate:=50.0 -p deadzone:=0.0`.
 - Spotter at the track, hand on the battery disconnect. Nobody inside the track while the car is armed.
 - Never record or `echo` `/drive` or `/commands/*`.
+- **Terminal G: odometry consistency monitor. Watch it whenever a launch runs and the car drives** (steps 1, 3, 4).
+  Start it once after the first launch; it keeps working across relaunches of A.
+  - `WARN odom_consistency: …` means RF2O disagrees with the VESC by > 0.3 m/s for > 1 s while the car drives
+    faster than 0.3 m/s, or RF2O is silent. That is 5 Dec 134341, where RF2O was stuck for the whole mapping lap.
+  - Action: see the abort list.
+  - WARN only: nothing reads it. The mux, guard, EKF and supervisor behave exactly as before.
+  - Teleop stops, carrying the car and slow driving (≤ 0.3 m/s) never WARN. On all 12 runs of 5 Dec it warned
+    only in 134341; the longest mismatch on the healthy runs was 0.24 s.
+  - `$(date …)` makes one log per day; every WARN / CLEAR is appended there. Ctrl-C prints the day's WARN count.
+  - Command:
+    `cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && mkdir -p ~/f1tenth_hw_evidence/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log ~/f1tenth_hw_evidence/odom_consistency/$(date +%Y%m%d).jsonl`
 - **The car is never carried while a launch is running** if AMCL or a lap matters. Carried = relaunch A (and F).
 
 ---
@@ -60,7 +71,7 @@ cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bas
 
 ```bash
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && python3 src/f1tenth_bringup/scripts/physical_drive_mux.py --self-test | tail -2 && python3 tools/real_car_tests/real_car_test.launch.py --self-test | tail -2 && python3 tools/real_car_tests/amcl_shadow.launch.py --self-test | tail -1
-cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && for t in reactive_driver pure_pursuit_driver auto_supervisor teleop_onset t1b_stop_converter amcl_compare ekf_shadow_inputs scan_degeneracy driver_replay_grid map_measure run_test; do python3 tools/real_car_tests/$t.py --self-test > /tmp/st_$t.txt 2>&1 && echo "PASS $t" || echo "FAIL $t (see /tmp/st_$t.txt)"; done
+cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && for t in reactive_driver pure_pursuit_driver auto_supervisor teleop_onset t1b_stop_converter amcl_compare ekf_shadow_inputs scan_degeneracy odom_consistency_monitor driver_replay_grid map_measure run_test; do python3 tools/real_car_tests/$t.py --self-test > /tmp/st_$t.txt 2>&1 && echo "PASS $t" || echo "FAIL $t (see /tmp/st_$t.txt)"; done
 ```
 
 **Maps on the Jetson:**
@@ -185,6 +196,8 @@ cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bas
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p autorepeat_rate:=50.0 -p deadzone:=0.0
 # terminal B: preflight BEFORE the driver
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && tools/real_car_tests/preflight.sh stack t1b
+# terminal G: odometry consistency monitor (once; leave it running, watch it while driving)
+cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && mkdir -p ~/f1tenth_hw_evidence/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log ~/f1tenth_hw_evidence/odom_consistency/$(date +%Y%m%d).jsonl
 # terminal F: AMCL shadow, tuned, clean map, seed (0, 0, 0), std 0.10 m / 5 deg, recorded
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && ros2 launch ~/f1tenth_uj/tools/real_car_tests/amcl_shadow.launch.py config:=tuned_20261205 map_yaml:=$HOME/f1tenth_hw_evidence/maps_20261205/final/clean/map_clean.yaml init_x:=0.0 init_y:=0.0 init_yaw:=0.0 init_xy_std:=0.10 init_yaw_std_deg:=5.0 record:=$HOME/f1tenth_hw_evidence/real_car_tests/$(date +%Y%m%d_%H%M%S)_amcl_shadow
 # terminal D: the 5 Dec wall driver at 0.3 m/s (the 5 Dec case; side 75.0, see D-R1)
@@ -253,6 +266,8 @@ cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bas
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p autorepeat_rate:=50.0 -p deadzone:=0.0
 # terminal B: preflight BEFORE the driver
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && tools/real_car_tests/preflight.sh stack t1b
+# terminal G: odometry consistency monitor, still running from step 3 (start it if not)
+cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && mkdir -p ~/f1tenth_hw_evidence/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log ~/f1tenth_hw_evidence/odom_consistency/$(date +%Y%m%d).jsonl
 # terminal F: AMCL exactly as in step 3 (relaunched with A)
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && ros2 launch ~/f1tenth_uj/tools/real_car_tests/amcl_shadow.launch.py config:=tuned_20261205 map_yaml:=$HOME/f1tenth_hw_evidence/maps_20261205/final/clean/map_clean.yaml init_x:=0.0 init_y:=0.0 init_yaw:=0.0 init_xy_std:=0.10 init_yaw_std_deg:=5.0 record:=$HOME/f1tenth_hw_evidence/real_car_tests/$(date +%Y%m%d_%H%M%S)_amcl_shadow
 # terminal D: pure pursuit (the ONLY /exploration/drive publisher: no reactive_driver now)
@@ -332,7 +347,7 @@ The 134341 md5 must be the repaired bag's, unchanged.
 | `ACTUATOR_GRAPH_OWNERSHIP_FAULT`, a second `/exploration/drive` publisher (reactive_driver AND PP) | stop the step; `preflight.sh`; kill the extra one |
 | PP stops publishing on the straight while AMCL is fine | release R1; send the PP status log |
 | `amcl_compare --same-mark` FRAME MISMATCH | re-place on the mark, relaunch A + F; no PP until it passes |
-| `/odom_rf2o` reads ~0 or negative while the car drives (5 Dec 134341) | stop; relaunch the stack (RF2O stuck) |
+| **`WARN odom_consistency` in terminal G while driving** (RF2O stuck or silent, 5 Dec 134341) | **stop** (release R1 / end the run); **relaunch the stack** (`preflight.sh clean`, A, and F if AMCL runs); back on the mark if a lap or AMCL matters. A map or lap recorded under the WARN is not valid |
 | `SWEEP_COMPUTE_DEADLINE_EXCEEDED`, `/scan` < 25 Hz | stop the step; stop AMCL first |
 | VESC fault, smell, hot motor / VESC, battery < 11.1 V at rest | stop; cool down / swap the battery |
 | people entering the track; anything moved near the track | stop; AMCL's map is invalid if the layout changed |
