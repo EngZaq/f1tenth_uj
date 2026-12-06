@@ -108,7 +108,7 @@ PROFILES = {
 # (SPACE too) is a KILL while armed.
 # 28 Nov (Moatasem): stick layout from config/real_car/ps4_teleop.yaml: R1 held = deadman, right stick Y = speed
 # (fixed | proportional), left stick X = steer, L1 held = brake (stays armed), circle = KILL, no jump start after any
-# stop. --speed = teleop_max_speed_mps (default 0.3, hard ceiling 1.5; no steps). Mux safety_mode teleop allowed.
+# stop. --speed = teleop_max_speed_mps (default 0.3, hard ceiling 2.5 since 6 Dec; no steps). Mux safety_mode teleop allowed.
 PROFILES['teleop_ps4'] = dict(
     {k: v for k, v in PROFILES['teleop'].items() if k != 'steps'}, ps4=True,
     note='Teleop with the PS4 controller on the Jetson: options = arm, HOLD R1 = deadman, right stick up = speed, '
@@ -217,7 +217,7 @@ class Deadman:
 # ---------------------------------------------------------------- PS4 teleop (23 Nov eve; layout 28 Nov)
 
 THROTTLE_MODES = ('fixed', 'proportional')
-TELEOP_SPEED_CEILING = 1.5                 # m/s, hard: --speed above is refused (= mux MAX_SPEED_CEILING)
+TELEOP_SPEED_CEILING = 2.5                 # m/s, hard: --speed above is refused (= mux TELEOP_MAX_SPEED_CEILING; 1.5 before 6 Dec)
 INPUT_EVENT = struct.Struct('llHHi')       # struct input_event on 64-bit Linux: timeval (16 B), type, code, value
 
 
@@ -1967,10 +1967,12 @@ def self_test_28nov(p, world):
     assert safety_mode_gate(kb_prof, dict(safety_mode='autonomy')) == ('autonomy', None)
     assert safety_mode_gate(kb_prof, {}) == ('autonomy', None)              # old mux: autonomy (all gates)
     assert safety_mode_gate(ps4_prof, dict(safety_mode='fast'))[1]
-    # --speed: default 0.3, 1.5 accepted, 1.6 refused (hard ceiling in code), below the 0.15 floor refused
+    # --speed: default 0.3, 1.5 / 2.0 / 2.5 accepted, 2.6 refused (hard ceiling in code), below the 0.15 floor refused
     assert resolve_profile('teleop_ps4', None, None, p)['speed'] == 0.3
     assert resolve_profile('teleop_ps4', 1.5, None, p)['speed'] == 1.5
-    for bad, why in ((1.6, 'hard ceiling of 1.50'), (1.5000001, 'hard ceiling'), (0.1, 'below 0.15'),
+    assert resolve_profile('teleop_ps4', 2.0, None, p)['speed'] == 2.0
+    assert resolve_profile('teleop_ps4', 2.5, None, p)['speed'] == 2.5
+    for bad, why in ((2.6, 'hard ceiling of 2.50'), (2.5000001, 'hard ceiling'), (0.1, 'below 0.15'),
                      (float('nan'), 'hard ceiling')):
         try:
             resolve_profile('teleop_ps4', bad, None, p)
@@ -1978,7 +1980,7 @@ def self_test_28nov(p, world):
         except SystemExit as exc:
             assert why in str(exc), (bad, exc)
     try:
-        teleop_speed(1.4, dict(cfg, speed_ceiling_mps=9.0)) and teleop_speed(1.6, dict(cfg, speed_ceiling_mps=9.0))
+        teleop_speed(2.4, dict(cfg, speed_ceiling_mps=9.0)) and teleop_speed(2.6, dict(cfg, speed_ceiling_mps=9.0))
         raise AssertionError('yaml ceiling above the code ceiling honoured')
     except SystemExit:
         pass
@@ -2296,7 +2298,7 @@ def self_test_28nov(p, world):
             probe.unlink()
     self_test_28nov_hidraw(cfg, tp)
     print('PASS: 28 Nov: keyboard runner + mux safety_mode teleop refused (old mux = autonomy); --speed default 0.3,')
-    print('      1.5 accepted, 1.6 / NaN / 0.1 refused (code ceiling over the yaml); mux cap + VESC speed_max check')
+    print('      1.5 / 2.0 / 2.5 accepted, 2.6 / NaN / 0.1 refused (code ceiling over the yaml); mux cap + VESC speed_max check')
     print('      (vesc_teleop_erpm12620 for > 0.33 m/s); VESC yaml matched by parameters; stopping distance 0.125 /')
     print('      1.625 m + floor-verified-at-0.5 note; fixed vs proportional + 0.15 m/s floor; MANUAL_PS4 handshake;')
     print('      L1 overrides a full stick and stays armed; no jump start (arm, L1 release, stick down, below floor;')
@@ -4791,7 +4793,7 @@ def main():
     ap.add_argument('--full-lock', choices=['left', 'right'],
                     help='t3_circle: servo exactly at the T2 driving clip of that side (minimum radius)')
     ap.add_argument('--speed', type=float, help='stepped profiles (t1_stop, t1b_stop, t4_straight): this step, m/s; '
-                    'teleop_ps4: teleop_max_speed_mps (default 0.3, hard ceiling 1.5)')
+                    'teleop_ps4: teleop_max_speed_mps (default 0.3, hard ceiling 2.5)')
     ap.add_argument('--throttle-mode', choices=THROTTLE_MODES,
                     help='teleop_ps4: fixed (stick up > 20%% = --speed) or proportional; default ps4_teleop.yaml')
     ap.add_argument('--deadman', choices=['space', 'ps4'], default='space',

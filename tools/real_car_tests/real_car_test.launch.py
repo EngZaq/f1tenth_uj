@@ -113,7 +113,7 @@ def mux_safety_params(mode, p, ps4, vis, max_speed, converter, stop_method):
         v = float(ms)
     except ValueError:
         raise RuntimeError('max_speed_mps must be a number, got %r' % ms)
-    ceil = min(1.5, float(ps4['speed_ceiling_mps']))
+    ceil = min(2.5, float(ps4['speed_ceiling_mps']))   # = mux TELEOP_MAX_SPEED_CEILING (6 Dec; was 1.5)
     if not (math.isfinite(v) and 0.0 < v <= ceil + 1e-9):
         raise RuntimeError('safety_mode:=teleop: max_speed_mps %r refused: hard ceiling %.2f m/s' % (ms, ceil))
     lat, dec = float(ps4['deadman_latency_s']), float(ps4['floor_decel_mps2'])
@@ -244,11 +244,12 @@ def self_test():
                   'teleop_ps4_deadman_button:=5'] and tms == '0.3', (tp, tms)
     assert '0.12 m' in tlog and 'floor-verified only at 0.5 m/s' in tlog, tlog
     assert '1.62 m' in mux_safety_params('teleop', p0, ps4, std, '1.5', 't1b', 'brake')[2]
+    assert mux_safety_params('teleop', p0, ps4, std, '2.5', 't1b', 'brake')[1] == '2.5'   # 6 Dec teleop ceiling
     for args_, why in ((('fast', std, '', 't1b', 'brake'), 'autonomy or teleop'),
                        (('teleop', low, '', 't1b', 'brake'), 'replaces manual_min_front_valid'),
                        (('teleop', std, '', 'ackermann_to_vesc', 'speed0'), 'converter:=t1b'),
                        (('teleop', std, '', 't1b', 'current0'), 'stop_method:=brake'),
-                       (('teleop', std, '1.6', 't1b', 'brake'), 'hard ceiling'),
+                       (('teleop', std, '2.6', 't1b', 'brake'), 'hard ceiling'),
                        (('teleop', std, 'x', 't1b', 'brake'), 'number')):
         try:
             mux_safety_params(args_[0], p0, ps4, *args_[1:])
@@ -365,7 +366,7 @@ def self_test():
     print('      Mux visibility: standard 0.75, t3_low_visibility:=true -> reduced 0.35 (vehicle_params), bad flag refused;')
     print('      manual_min_front_valid:=0.10 -> reduced 0.10, outside 0.10..0.75 / with t3_low_visibility refused.')
     print('      safety_mode: autonomy default (caps 0.35 default, every gate); teleop -> mux PS4 parameters, max speed')
-    print('      default 0.3, stopping estimate 0.12 / 1.62 m logged; teleop + low visibility / no t1b brake / 1.6 m/s /')
+    print('      default 0.3, stopping estimate 0.12 / 1.62 m logged; teleop + low visibility / no t1b brake / 2.6 m/s /')
     print('      bad value refused.')
     print('      No ROS node started; nothing published.')
 
@@ -532,7 +533,7 @@ def generate_launch_description():
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
         DeclareLaunchArgument('max_speed_mps', default_value='',
-                              description='Mux speed cap for this test (ceiling 1.5). Empty = %s (autonomy) / '
+                              description='Mux speed cap for this test (ceiling 1.5; teleop 2.5). Empty = %s (autonomy) / '
                                           'ps4_teleop.yaml speed_default_mps (safety_mode teleop).'
                                           % vp.get(p, 'caps.mux_default_max_speed_mps')),
         DeclareLaunchArgument('safety_mode', default_value='autonomy',

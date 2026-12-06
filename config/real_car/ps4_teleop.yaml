@@ -47,7 +47,7 @@ ps4_teleop:
                                     # this is a stop (brake), never sent as a low speed (sensorless VESC below
                                     # ~2000 ERPM is unreliable; note 0.15 m/s = 1262 ERPM, 2000 ERPM = 0.24 m/s)
   speed_default_mps: 0.3            # teleop_max_speed_mps when --speed is not given
-  speed_ceiling_mps: 1.5            # hard ceiling (= mux MAX_SPEED_CEILING); --speed above it is refused
+  speed_ceiling_mps: 2.5            # hard ceiling (= mux TELEOP_MAX_SPEED_CEILING; 1.5 before 6 Dec); --speed above it is refused
   brake_current_a: 5.0              # the t1b converter must run stop_method brake with this current
   # --- controller-loss protection (on the Jetson) ----------------------------------------------------------------
   joy_ttl_s: 0.20                   # no new /ps4/joy within this = deadman released (brake). Stricter than the
