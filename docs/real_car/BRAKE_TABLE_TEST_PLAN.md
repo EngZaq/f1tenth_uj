@@ -91,7 +91,7 @@ cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bas
 # terminal C: joy_node
 cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p autorepeat_rate:=50.0 -p deadzone:=0.0
 # terminal B: check the converter really runs the table, then the runner
-cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && tools/real_car_tests/preflight.sh stack t1b && ros2 param get /t1b_stop_converter brake_table && ros2 param get /vesc_driver brake_max && python3 tools/real_car_tests/run_test.py --test teleop_ps4 --speed <V> --fast
+cd ~/f1tenth_uj && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh && tools/real_car_tests/preflight.sh stack t1b && (ros2 param get /t1b_stop_converter brake_table; ros2 param get /vesc_driver brake_max; true) && python3 tools/real_car_tests/run_test.py --test teleop_ps4 --speed <V> --fast
 ```
 
 - `ros2 param get /t1b_stop_converter brake_table` must print `[0.0, <A>]`. For 5 A it prints that the parameter
