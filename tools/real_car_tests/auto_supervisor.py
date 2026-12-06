@@ -157,8 +157,10 @@ def brake_gate_limit_m(speed):
 
 def auto_brake_gate(root, speed):
     """5 Dec: AUTO above 0.30 m/s only after the floor brake test at that speed: >= 3 L1 stops (teleop_onset.json
-    of armed teleop_ps4 runs under root) from >= speed - 0.05 m/s, measured brake command -> rest, all <= 0.50 m.
-    -> (ok, reason)."""
+    of armed teleop_ps4 runs under root) from >= speed - 0.05 m/s, measured brake command -> rest.
+    6 Dec: EACH stop is judged against the gate for ITS OWN braking speed, brake_gate_limit_m(v_stop) (0.50 m for
+    v_stop <= 0.70 m/s, as before), not the gate of the AUTO speed: a 1.40 m/s stop of 0.69 m passes its 1.12 m
+    gate and counts for 1.0 m/s. One counted stop over its own gate = refused. -> (ok, reason)."""
     if speed <= AUTO_BRAKE_GATE_FREE_MPS + 1e-9:
         return True, '%.2f m/s <= %.2f m/s: no floor brake gate' % (speed, AUTO_BRAKE_GATE_FREE_MPS)
     stops = []
@@ -171,17 +173,19 @@ def auto_brake_gate(root, speed):
             if r.get('event') == 'BRAKE_BUTTON' and r.get('brake_stop_m') is not None and \
                     (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
                 stops.append((f.parent.name[:15], float(r['speed_mps']), float(r['brake_stop_m'])))
-    limit = brake_gate_limit_m(speed)
-    bad = [x for x in stops if x[2] > limit]
+    bad = [x for x in stops if x[2] > brake_gate_limit_m(x[1])]
     if bad:
-        return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m)'
-                       % (speed, bad[0][0], bad[0][2], bad[0][1], limit))
+        return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m at '
+                       'its own %.2f m/s)' % (speed, bad[0][0], bad[0][2], bad[0][1], brake_gate_limit_m(bad[0][1]),
+                                              bad[0][1]))
     if len(stops) < AUTO_BRAKE_GATE_N:
         return False, ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
                        '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>)'
                        % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed))
-    return True, '%d L1 stops from >= %.2f m/s, worst %.2f m <= %.2f m' % (
-        len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, max(x[2] for x in stops), limit)
+    w = min(stops, key=lambda x: brake_gate_limit_m(x[1]) - x[2])          # least margin to its own gate
+    return True, ('%d L1 stops from >= %.2f m/s, each within the gate of its own speed; worst %.2f m <= %.2f m '
+                  '(%s, %.2f m/s)' % (len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, w[2], brake_gate_limit_m(w[1]),
+                                      w[0], w[1]))
 
 
 def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, ''),
@@ -335,11 +339,32 @@ def self_test():
         (r1 / 'teleop_onset.json').write_text(json.dumps([s1, s1, dict(s1, brake_stop_m=0.66)]))
         assert 'FAILED' in auto_brake_gate(td, 1.0)[1]
         assert 'FAILED' in auto_brake_gate(td, 0.7)[1]                           # 0.66 > 0.50 at 0.7 (unchanged)
+    # 6 Dec 145249: each stop against the gate of ITS OWN speed (1.40 -> 1.12 m, 1.24 -> 0.89 m, 1.30 -> 0.975 m)
+    with tempfile.TemporaryDirectory() as td:
+        r2 = Path(td) / '20261206_145249_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        r2.mkdir()
+        s2 = dict(event='BRAKE_BUTTON')
+        (r2 / 'teleop_onset.json').write_text(json.dumps([dict(s2, speed_mps=1.40, brake_stop_m=0.69),
+                                                          dict(s2, speed_mps=1.24, brake_stop_m=0.56),
+                                                          dict(s2, speed_mps=1.30, brake_stop_m=0.61)]))
+        ok2, why2 = auto_brake_gate(td, 1.0)
+        assert ok2 and '3 L1 stops' in why2 and 'own speed' in why2, why2
+        assert auto_brake_gate(td, 0.7)[0] and auto_brake_gate(td, 1.2)[0]      # same three stops, own gates
+        assert 'missing' in auto_brake_gate(td, 1.5)[1]                           # none from >= 1.45 m/s
+        r3 = Path(td) / '20261206_150000_teleop_ps4_v1.00_brake5A_erpmmax13880_armed'
+        r3.mkdir()
+        (r3 / 'teleop_onset.json').write_text(json.dumps([dict(s2, speed_mps=1.0, brake_stop_m=0.70)]))
+        bad1 = auto_brake_gate(td, 1.0)
+        assert not bad1[0] and '0.70 m from 1.00 m/s (gate 0.65 m' in bad1[1], bad1    # 1.0 m/s stop of 0.70 m
+        (r3 / 'teleop_onset.json').write_text(json.dumps([dict(s2, speed_mps=0.69, brake_stop_m=0.52)]))
+        assert 'FAILED' in auto_brake_gate(td, 0.7)[1] and auto_brake_gate(td, 1.0)[0]   # <= 0.70: 0.50 m kept
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
     print('PASS: brake gate above 0.30 m/s: >= 3 armed teleop_ps4 L1 stops from >= v - 0.05 m/s, brake command ->')
     print('      rest <= 0.50 m (one over = refused; slower stops, unmeasured stops and disarmed runs do not count).')
+    print('      6 Dec: each stop against the gate of ITS OWN speed (0.50 m <= 0.70 m/s, else guard travel - 0.15):')
+    print('      145249 (1.40/0.69, 1.24/0.56, 1.30/0.61) passes 1.0 m/s; a 1.0 m/s stop of 0.70 m fails.')
     print('PASS: above 0.70 m/s (6 Dec): limit = speed-dependent guard travel - 0.15 m (0.65 m at 1.0, 1.28 m at 1.5).')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
     print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
