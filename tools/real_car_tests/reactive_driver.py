@@ -64,6 +64,7 @@ DEFAULTS = dict(
     lane_width_m=1.1, wall_distance_m=0.55, lookahead_m=0.8,
     side_min_deg=20.0, side_max_deg=110.0, fit_x_max_m=1.4, min_wall_points=12, side_wall_max_angle_deg=60.0,
     adaptive_lane=False, adaptive_lane_alpha=0.2,
+    lookahead_gain_s=0.0, lookahead_v0_mps=0.5, lookahead_max_m=1.6,
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
@@ -95,6 +96,16 @@ def validate(p):
         q[k] = v
     if not isinstance(q['adaptive_lane'], bool):
         raise ValueError('adaptive_lane must be true or false, got %r' % (q['adaptive_lane'],))
+    # 10 Dec (opt-in, default gain 0 = the fixed lookahead_m exactly as before): wall-mode lookahead grows with the
+    # driver's own commanded speed: L = min(lookahead_max_m, lookahead_m + lookahead_gain_s * max(0, v - lookahead_v0_mps))
+    for k, lo, hi in (('lookahead_gain_s', 0.0, 3.0), ('lookahead_v0_mps', 0.0, SPEED_CEILING),
+                      ('lookahead_max_m', 0.3, 3.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and lo <= v <= hi):
+            raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
+    if q['lookahead_gain_s'] > 0 and q['lookahead_max_m'] < q['lookahead_m']:
+        raise ValueError('lookahead_max_m %.2f < lookahead_m %.2f' % (q['lookahead_max_m'], q['lookahead_m']))
     if q['wall_distance_m'] > q['lane_width_m']:
         raise ValueError('wall_distance_m %.2f > lane_width_m %.2f' % (q['wall_distance_m'], q['lane_width_m']))
     return SimpleNamespace(**q)
@@ -269,13 +280,24 @@ class Driver:
         self.latch = None
         self.active_since = None
         self.lane_est = None          # adaptive_lane: smoothed live lane width (m), None until both walls seen
+        self.v_cmd = 0.0              # last commanded speed (lookahead_gain_s)
+
+    def lookahead(self):
+        """wall-mode lookahead for this tick: lookahead_m, or with lookahead_gain_s > 0 the speed-dependent one"""
+        p = self.p
+        if p.lookahead_gain_s <= 0:
+            return p.lookahead_m
+        return min(p.lookahead_max_m, p.lookahead_m + p.lookahead_gain_s * max(0.0, self.v_cmd - p.lookahead_v0_mps))
 
     def decide(self, scan, now, mux_mode=None, mux_fresh=True):
         p = self.p
         a, r = scan_arrays(scan)
         if p.mode == 'wall':
             half = 0.5 * self.lane_est if p.adaptive_lane and self.lane_est is not None else None
-            d_raw, info = wall_desired(a, r, p, half)
+            pw = p if p.lookahead_gain_s <= 0 else SimpleNamespace(**dict(vars(p), lookahead_m=self.lookahead()))
+            d_raw, info = wall_desired(a, r, pw, half)
+            if p.lookahead_gain_s > 0:
+                info['lookahead_m'] = round(pw.lookahead_m, 3)
             ws = info.get('width_sample')
             if p.adaptive_lane and ws is not None:
                 self.lane_est = ws if self.lane_est is None else \
@@ -306,6 +328,7 @@ class Driver:
             speed = 0.0
         else:
             speed = min(p.speed_mps, p.accel_mps2 * (now - self.active_since))
+        self.v_cmd = speed
         return dict(speed=speed, steer=steer, desired=d0, raw=d_raw, selection=sel, stop=stop, latch=self.latch,
                     guard=g.get('reason'), guard_checks=checks, info=info, active=active)
 
@@ -508,6 +531,7 @@ def self_test():
             rows.append('wall lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
     rows += adaptive_lane_test()
+    rows += lookahead_gain_test(segs, off, lap)
     assert node_args_problem([]) is None and node_args_problem(['--ros-args', '-p', 'speed_mps:=0.5']) is None
     assert node_args_problem(['--help']) == 'help' and node_args_problem(['-h', '--ros-args']) == 'help'
     assert 'not started' in node_args_problem(['--mode', 'gap']) and 'not started' in node_args_problem(['x'])
@@ -522,6 +546,38 @@ def self_test():
           'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
           '(%.0f s); adaptive_lane (default off; lanes 1.2 / 1.8 / 2.5 m losing one wall, a bend with only the '
           'inner wall, the estimate through both bends). No ROS node started.' % (time.monotonic() - t0))
+
+
+def lookahead_gain_test(segs, off, lap):
+    """10 Dec: lookahead_gain_s (default 0) = the fixed lookahead exactly; > 0: L grows with the commanded speed"""
+    rows = []
+    a, b = Driver({}), Driver(dict(lookahead_gain_s=0.0, lookahead_v0_mps=0.2, lookahead_max_m=2.0))
+    pose = (0.5, 0.1, 0.05)
+    for t in (0.0, 0.05, 0.1, 0.5, 1.0):
+        oa, ob = a.decide(raycast(segs, pose), t, 'AUTO_ACTIVE'), b.decide(raycast(segs, pose), t, 'AUTO_ACTIVE')
+        assert oa['steer'] == ob['steer'] and oa['speed'] == ob['speed'] and 'lookahead_m' not in oa['info'], (oa, ob)
+    d = Driver(dict(speed_mps=1.0, lookahead_m=0.8, lookahead_gain_s=0.4, lookahead_v0_mps=0.5, lookahead_max_m=1.6))
+    assert d.lookahead() == 0.8
+    d.v_cmd = 1.0
+    assert abs(d.lookahead() - 1.0) < 1e-12
+    d.v_cmd = 1.5
+    assert abs(d.lookahead() - 1.2) < 1e-12
+    d2 = Driver(dict(lookahead_gain_s=3.0, lookahead_max_m=1.0, speed_mps=1.5))
+    d2.v_cmd = 1.5
+    assert d2.lookahead() == 1.0                                         # capped
+    for bad in (dict(lookahead_gain_s=-0.1), dict(lookahead_gain_s=0.4, lookahead_max_m=0.5)):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % bad)
+        except ValueError:
+            pass
+    worst, s, stop, last = simulate(Driver(dict(speed_mps=0.7, lookahead_gain_s=0.4)), segs, off, (0.5, 0.0, 0.0),
+                                    lap, dt=0.05, delay_steps=3)
+    assert stop is None and s >= lap - 0.05 and worst < 0.15, (stop, s, worst)
+    rows.append('lookahead_gain_s: 0 = identical output to the fixed lookahead; 0.4 -> L 1.0 m at 1.0 m/s, 1.2 at '
+                '1.5, capped at lookahead_max_m; lap 0.7 m/s with gain 0.4, steering 0.15 s late: max |offset| %.3f m'
+                % worst)
+    return rows
 
 
 def adaptive_lane_test():
