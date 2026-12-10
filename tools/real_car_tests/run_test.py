@@ -19,6 +19,7 @@ then 0.25 s between repeats. No fresh SPACE -> zero, and zero is kept >= 1 s.
   run_test.py --test dry_run       mux must report REAL_ACTUATION disabled
 """
 import argparse
+import copy
 import csv
 import json
 import math
@@ -2767,6 +2768,29 @@ def self_test():
         conv.SERVO_DRIVE_CLIP = live_clip
     self_test_2dec(p_live)
     self_test_drive_session_pad(p_live)
+    self_test_ramp_override(p_live)
+
+
+def self_test_ramp_override(p):
+    """10 Dec P4: --ramp-accel only for teleop_ps4, (0.5, 1.5], in memory; the file value and AUTO stay"""
+    base = float(vp.get(p, 'runner')['ramp_accel_mps2'])
+    q, ov = apply_ramp_override(p, 'teleop_ps4', None)
+    assert q is p and ov is None
+    q, ov = apply_ramp_override(p, 'teleop_ps4', 1.0)
+    assert ov == 1.0 and float(vp.get(q, 'runner')['ramp_accel_mps2']) == 1.0
+    assert float(vp.get(p, 'runner')['ramp_accel_mps2']) == base                 # caller's params untouched
+    assert float(vp.get(vp.load(), 'runner')['ramp_accel_mps2']) == base          # the file untouched
+    m = Machine(resolve_profile('teleop_ps4', 2.0, None, q, None, None), q, live=False)
+    assert m.ramp == 1.0
+    for bad_test, bad_v in (('t1b_stop', 1.0), ('t4_straight', 1.0), ('teleop_ps4', 1.6), ('teleop_ps4', 0.5),
+                            ('teleop_ps4', float('nan'))):
+        try:
+            apply_ramp_override(p, bad_test, bad_v)
+            raise AssertionError('accepted --ramp-accel %r for %s' % (bad_v, bad_test))
+        except SystemExit:
+            pass
+    print('PASS: --ramp-accel: teleop_ps4 only, (0.5, 1.5] m/s^2, in memory (vehicle_params.yaml %.2f unchanged), '
+          'Machine ramp follows it; other tests / out of range refused' % base)
 
 
 def self_test_old_servo(p):
@@ -3903,6 +3927,28 @@ def resolve_profile(test, speed, steer=None, p=None, full_lock=None, throttle_mo
     return prof
 
 
+RAMP_OVERRIDE_TESTS = ('teleop_ps4',)
+RAMP_OVERRIDE_RANGE = (0.5, 1.5)   # m/s^2, (lo, hi]; 10 Dec P4, PS4 brake tests only (docs/real_car/SESSION_RESULTS_2026-12-06.md)
+
+
+def apply_ramp_override(p, test, value):
+    """10 Dec: --ramp-accel X replaces runner.ramp_accel_mps2 (vehicle_params.yaml, 0.5) in memory for this run only,
+    and only for the PS4 brake tests (teleop_ps4). -> (params, override or None). vehicle_params.yaml is not edited;
+    AUTO (auto_supervisor, the drivers) never reads this."""
+    if value is None:
+        return p, None
+    if test not in RAMP_OVERRIDE_TESTS:
+        raise SystemExit('--ramp-accel is only for --test %s (PS4 brake tests), not %s' % ('/'.join(RAMP_OVERRIDE_TESTS),
+                                                                                          test))
+    v = float(value)
+    lo, hi = RAMP_OVERRIDE_RANGE
+    if not (math.isfinite(v) and lo < v <= hi):
+        raise SystemExit('--ramp-accel %r outside (%g, %g] m/s^2' % (value, lo, hi))
+    q = copy.deepcopy(p)
+    vp.get(q, 'runner')['ramp_accel_mps2'] = v
+    return q, v
+
+
 def run(args):
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
@@ -3939,6 +3985,13 @@ def run(args):
     mism = vp.config_mismatches(p)
     if mism:
         raise SystemExit('config/real_car disagrees with vehicle_params.yaml:\n  ' + '\n  '.join(mism))
+    ramp_file = float(vp.get(p, 'runner')['ramp_accel_mps2'])
+    p, ramp_override = apply_ramp_override(p, args.test, getattr(args, 'ramp_accel', None))
+    prof['ramp_accel_override_mps2'], prof['ramp_accel_vehicle_params_mps2'] = ramp_override, ramp_file
+    if ramp_override is not None:
+        say('RAMP OVERRIDE (--ramp-accel): speed request ramp %.2f m/s^2 for this run (vehicle_params.yaml %.2f, not '
+            'edited). Run-up to %.2f m/s: %.2f m.' % (ramp_override, ramp_file, prof['speed'],
+                                                      prof['speed'] ** 2 / (2 * ramp_override)))
     r = vp.get(p, 'runner')
     mux_sector = float(vp.get(p, 't4.mux_sector_deg'))
     laser_x = float(vp.get(p, 'lidar.x_m'))
@@ -4591,7 +4644,9 @@ def drive_session(args, p, prof, r, node):
                 mux_status_at_start=st, mux_max_speed_mps=cap, mux_max_steer_rad=float(st.get('max_steer_rad', vp.get(p, 'caps.mux_default_max_steer_rad'))),
                 mux_max_steer_left_rad=steer_cap[0], mux_max_steer_right_rad=steer_cap[1],
                 vesc_speed_max_erpm=speed_max, publish_hz=r['publish_hz'], circle=circle_info,
-                ramp_accel_mps2=r['ramp_accel_mps2'], vehicle_params=p, bag_topics=BAG_TOPICS)
+                ramp_accel_mps2=r['ramp_accel_mps2'], ramp_accel_override_mps2=prof.get('ramp_accel_override_mps2'),
+                ramp_accel_vehicle_params_mps2=prof.get('ramp_accel_vehicle_params_mps2'), vehicle_params=p,
+                bag_topics=BAG_TOPICS)
     (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
     (out / 'README.md').write_text(
         '# %s (%s)\n\n%s\n\n- Place: %s; target %.2f m/s, steer %.2f rad, steady %.1f s, %d repeats\n'
@@ -4799,6 +4854,9 @@ def main():
     ap.add_argument('--deadman', choices=['space', 'ps4'], default='space',
                     help='t3_circle / t4_straight: space (default, keyboard SPACE) or ps4 (R1 held on the controller; '
                          'joy_node on /ps4/joy as for teleop_ps4)')
+    ap.add_argument('--ramp-accel', type=float, default=None, metavar='MPS2',
+                    help='teleop_ps4 (PS4 brake tests) only: speed request ramp for this run, (0.5, 1.5] m/s^2; '
+                         'default = vehicle_params.yaml runner.ramp_accel_mps2 (0.5), file not edited')
     ap.add_argument('--ps4-synthetic', action='store_true', help=argparse.SUPPRESS)  # laptop stub test only
     ap.add_argument('--shutdown-probe', choices=['normal', 'systemexit', 'keyboardinterrupt'],
                     help=argparse.SUPPRESS)
