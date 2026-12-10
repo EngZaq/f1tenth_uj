@@ -24,6 +24,16 @@ NOT PUBLISHED (the mux's command TTL then stops and latches the car) while any o
 max_pose_age_s (0.2), |cross-track| > max_xte_m (0.4), |heading error| > max_heading_err_deg (35), AMCL position std
 > max_xy_std_m or yaw std > max_yaw_std_deg, or (composed pose only) the last AMCL update older than
 max_amcl_age_s while moving. Each reason is logged once when it starts and once when it clears.
+AMCL start (10 Dec, amcl_age_from_motion_start, default true): AMCL publishes once after the seed and then only
+after motion (update_min_d), so at the start of a drive its last pose can be minutes old although the car has stood
+still since (6 Dec 155304 / 160309: AMCL_STALE 0.5 s after AUTO_ACTIVE at v 0.10-0.12 m/s, age 5-50 s, mux STOP).
+The AMCL age is therefore counted from the later of the AMCL stamp and the start of the current motion (|v| > 0.1
+m/s; a new motion starts only after >= 0.5 s at |v| <= 0.1). While moving the 1.0 s limit is unchanged: an AMCL
+update must arrive within max_amcl_age_s of the motion start and of every previous update, else AMCL_STALE.
+false = the 6 Dec rule (age from the AMCL stamp only). The AMCL pose subscription is TRANSIENT_LOCAL + reliable
+(depth 1), matching what amcl offers on /amcl_shadow/pose (6 Dec bag metadata), so PP gets the latched pose when it
+starts after AMCL (6 Dec 155059: NO_POSE for the whole run); a pose that arrives before the odometry TF is kept and
+retried every tick.
 Debug: /pure_pursuit/status (JSON), /pure_pursuit/lookahead (PointStamped), /pure_pursuit/xte (Float32),
 /pure_pursuit/lookahead_m (Float32), /pure_pursuit/target_speed (Float32), /pure_pursuit/path (nav_msgs/Path, latched).
 
@@ -59,7 +69,10 @@ DEFAULTS = dict(
     lookahead_base_m=0.3, lookahead_gain_s=0.5, lookahead_min_m=0.6, lookahead_max_m=1.6,
     max_pose_age_s=0.2, max_xte_m=0.4, max_heading_err_deg=35.0, max_xy_std_m=0.20, max_yaw_std_deg=10.0,
     max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
+    amcl_age_from_motion_start=True,
 )
+MOVING_MPS = 0.1         # |v| above this = moving (the AMCL_STALE check counts only then)
+STAND_RESET_S = 0.5      # |v| <= MOVING_MPS this long ends a motion; the next motion restarts the AMCL age clock
 STOPS = ('NO_POSE', 'POSE_STALE', 'XTE_TOO_LARGE', 'HEADING_ERROR_TOO_LARGE', 'AMCL_COVARIANCE_TOO_LARGE',
          'AMCL_STALE')
 
@@ -82,8 +95,9 @@ def validate(p):
         q[k] = v
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
-    if not isinstance(q['speed_profile'], bool):
-        raise ValueError('speed_profile must be true or false, got %r' % (q['speed_profile'],))
+    for k in ('speed_profile', 'amcl_age_from_motion_start'):
+        if not isinstance(q[k], bool):
+            raise ValueError('%s must be true or false, got %r' % (k, q[k]))
     return SimpleNamespace(**q)
 
 
@@ -174,6 +188,21 @@ class Tracker:
                                                           self.p.a_accel_mps2, self.p.a_brake_mps2)
                                            if self.p.speed_profile else (None, None))
         self.events = {}
+        self.moving_since, self.stand_since = None, None
+
+    def motion_age(self, v, now):
+        """seconds since the current motion started (None while standing); a motion ends only after STAND_RESET_S
+        at |v| <= MOVING_MPS, so a speed sample dipping for a tick does not restart the clock"""
+        if abs(v) > MOVING_MPS:
+            self.stand_since = None
+            if self.moving_since is None:
+                self.moving_since = now
+        else:
+            if self.stand_since is None:
+                self.stand_since = now
+            if now - self.stand_since >= STAND_RESET_S:
+                self.moving_since = None
+        return None if self.moving_since is None else now - self.moving_since
 
     def nearest(self, x, y):
         P = self.path
@@ -217,7 +246,7 @@ class Tracker:
             return 'POSE_STALE'
         if std_xy is not None and (std_xy > p.max_xy_std_m or std_yaw_deg > p.max_yaw_std_deg):
             return 'AMCL_COVARIANCE_TOO_LARGE'
-        if amcl_age is not None and amcl_age > p.max_amcl_age_s and abs(v) > 0.1:
+        if amcl_age is not None and amcl_age > p.max_amcl_age_s and abs(v) > MOVING_MPS:
             return 'AMCL_STALE'
         if abs(xte) > p.max_xte_m:
             return 'XTE_TOO_LARGE'
@@ -229,6 +258,7 @@ class Tracker:
              mux_mode='AUTO_ACTIVE', mux_fresh=True):
         """-> dict(publish, speed, steer, reason, xte, heading_err, Ld, target, v_target, idx)"""
         p, P = self.p, self.path
+        m_age = self.motion_age(abs(v_meas) if v_meas is not None else 0.0, now)
         if pose is None:
             return dict(publish=False, reason='NO_POSE', speed=0.0, steer=0.0)
         x, y, th = pose
@@ -247,6 +277,8 @@ class Tracker:
         steer = math.atan2(2.0 * self.L * math.sin(alpha), d)
         steer = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, steer))
         v_target = float(self.profile[k]) if self.profile is not None else p.speed_mps
+        if amcl_age is not None and p.amcl_age_from_motion_start and m_age is not None:
+            amcl_age = min(amcl_age, m_age)
         reason = self.checks(pose_age, xte, herr, std_xy, std_yaw_deg, amcl_age, v)
         active = mux_fresh and mux_mode == 'AUTO_ACTIVE'
         if not active:
@@ -255,7 +287,8 @@ class Tracker:
             self.active_since = now
         speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
         return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
-                    xte=xte, heading_err=herr, Ld=Ld, target=(tx, ty), v_target=v_target, idx=k, active=active)
+                    xte=xte, heading_err=herr, Ld=Ld, target=(tx, ty), v_target=v_target, idx=k, active=active,
+                    amcl_age_eff=amcl_age)
 
     def log_events(self, reason, log, now=None):
         """log each stop reason once when it starts and once when it clears"""
@@ -447,9 +480,23 @@ def sim_report(path_csv, out_dir):
 
 # ---------------------------------------------------------------- offline open-loop replay
 
-def replay(folder, amcl_bag, path_csv, out_dir, params=None):
+def motion_triggered(am, odom_at, min_d=0.025, min_a=0.03):
+    """10 Dec: keep only the AMCL poses AMCL would publish without the 6 Dec nomotion-refresh loop: the first one,
+    then one whenever the odometry moved >= min_d m or turned >= min_a rad since the last kept pose (the tuned
+    config's update_min_d / update_min_a). Poses forced while standing are dropped."""
+    keep, last = [], None
+    for k in range(len(am)):
+        o = odom_at(am[k, 0])
+        if last is None or math.hypot(o[0] - last[0], o[1] - last[1]) >= min_d or abs(wrap(o[2] - last[2])) >= min_a:
+            keep.append(k)
+            last = o
+    return am[keep]
+
+
+def replay(folder, amcl_bag, path_csv, out_dir, params=None, no_refresh=False):
     """The run's odometry TF (odom -> base_link) + the AMCL record (/amcl_shadow/pose) -> composed pose at 20 Hz
-    over the run's AUTO_ACTIVE time; the tracker's steering vs the car's /exploration/drive steering."""
+    over the run's AUTO_ACTIVE time; the tracker's steering vs the car's /exploration/drive steering.
+    no_refresh (10 Dec): drop the AMCL poses the refresh loop forced while standing (motion_triggered)."""
     import analyze
     import matplotlib
     matplotlib.use('Agg')
@@ -489,6 +536,10 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None):
         return (float(np.interp(t, ob[:, 0], ob[:, 1])), float(np.interp(t, ob[:, 0], ob[:, 2])),
                 wrap(float(np.interp(t, ob[:, 0], unw))))
 
+    if no_refresh:
+        n_all = len(am)
+        am = motion_triggered(am, odom_at)
+        print('no_refresh: kept %d of %d AMCL poses (motion-triggered only)' % (len(am), n_all))
     tr = Tracker(load_path(path_csv), params or {})
     rows = []
     for t in np.arange(t0, t1, 0.05):
@@ -502,22 +553,29 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None):
                     std_yaw_deg=math.degrees(math.sqrt(am[k, 6])), amcl_age=t - am[k, 0])
         car = float(np.interp(t, drv[:, 0], drv[:, 2])) if len(drv) else float('nan')
         rows.append((t - t0, pose[0], pose[1], pose[2], r['steer'], car, r['xte'], math.degrees(r['heading_err']),
-                     r['Ld'], int(r['publish']), r['reason'] or ''))
+                     r['Ld'], int(r['publish']), r['reason'] or '', v))
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     with open(Path(out_dir) / 'pp_replay.csv', 'w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['t', 'x', 'y', 'yaw', 'pp_steer', 'car_steer', 'xte', 'heading_err_deg', 'Ld', 'publish', 'reason'])
+        w.writerow(['t', 'x', 'y', 'yaw', 'pp_steer', 'car_steer', 'xte', 'heading_err_deg', 'Ld', 'publish', 'reason', 'v_meas'])
         w.writerows(rows)
     a = np.array([r[:10] for r in rows], float)
-    reasons = {}
+    reasons, moving_reasons = {}, {}
     for r in rows:
         if r[10]:
             reasons[r[10]] = reasons.get(r[10], 0) + 1
+            if abs(r[11]) > MOVING_MPS:
+                moving_reasons[r[10]] = moving_reasons.get(r[10], 0) + 1
+    vv = np.abs(np.array([r[11] for r in rows]))
+    starts = int(np.sum((vv[1:] > MOVING_MPS) & (vv[:-1] <= MOVING_MPS)))
+    st_starts = sum(1 for i in range(1, len(rows)) if rows[i][10] == 'AMCL_STALE' and rows[i - 1][10] != 'AMCL_STALE')
     s = dict(ticks=len(rows), duration_s=round(float(a[-1, 0]), 1),
              steer_diff_rms=round(float(np.sqrt(np.nanmean((a[:, 4] - a[:, 5]) ** 2))), 4),
              steer_corr=round(float(np.corrcoef(a[:, 4], a[:, 5])[0, 1]), 3),
              xte_rms=round(float(np.sqrt(np.mean(a[:, 6] ** 2))), 3), xte_max=round(float(np.abs(a[:, 6]).max()), 3),
-             not_published_ticks=reasons)
+             not_published_ticks=reasons, not_published_while_moving=moving_reasons,
+             motion_starts=starts, amcl_stale_events=st_starts, no_refresh=bool(no_refresh),
+             amcl_poses_used=int(len(am)), amcl_age_from_motion_start=bool(tr.p.amcl_age_from_motion_start))
     json.dump(s, open(Path(out_dir) / 'pp_replay.json', 'w'), indent=1)
     fig, axs = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
     axs[0].plot(a[:, 0], a[:, 5], color='#257de0', lw=1.2, label='car (reactive wall driver) /exploration/drive')
@@ -604,8 +662,48 @@ def self_test():
     assert tr.step((0.0, 0.0, math.radians(40)), 0.5, 0.0)['reason'] == 'HEADING_ERROR_TOO_LARGE'
     assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, pose_age=0.25)['reason'] == 'POSE_STALE'
     assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, std_xy=0.3, std_yaw_deg=1.0)['reason'] == 'AMCL_COVARIANCE_TOO_LARGE'
-    assert tr.step((0.0, 0.0, 0.0), 0.5, 0.0, std_xy=0.05, std_yaw_deg=1.0, amcl_age=1.5)['reason'] == 'AMCL_STALE'
+    legacy = Tracker(paths['circle_R1.5'], dict(amcl_age_from_motion_start=False), wheelbase)   # the 6 Dec rule
+    assert legacy.step((0.0, 0.0, 0.0), 0.5, 0.0, std_xy=0.05, std_yaw_deg=1.0, amcl_age=1.5)['reason'] == 'AMCL_STALE'
     assert tr.step((0.0, 0.0, 0.0), 0.0, 0.0, std_xy=0.05, std_yaw_deg=1.0, amcl_age=30.0)['publish']   # standing
+    # 10 Dec: AMCL age counted from the motion start. Car stood 30 s with one AMCL pose (stamp -30 s), then moves
+    # at t = 0: published for the first max_amcl_age_s of motion, AMCL_STALE after it unless an update arrives.
+    amcl_t = -30.0
+
+    def run(tr_, seq):
+        """seq of (t, v, new amcl stamp or None) -> reasons"""
+        nonlocal amcl_t
+        out = []
+        for t, v, upd in seq:
+            if upd is not None:
+                amcl_t = upd
+            out.append(tr_.step((0.0, 0.0, 0.0), v, t, std_xy=0.05, std_yaw_deg=1.0, amcl_age=t - amcl_t)['reason'])
+        return out
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    amcl_t = -30.0
+    r = run(tr, [(-1.0, 0.0, None), (0.0, 0.3, None), (0.5, 0.3, None), (0.95, 0.3, None), (1.05, 0.3, None)])
+    assert r == [None, None, None, None, 'AMCL_STALE'], r            # no update within 1.0 s of the start -> stop
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    amcl_t = -30.0
+    r = run(tr, [(0.0, 0.3, None), (0.3, 0.3, 0.25), (1.2, 0.3, None), (1.3, 0.3, None), (2.0, 0.3, 1.9),
+                 (2.85, 0.3, None), (2.95, 0.3, None)])
+    assert r == [None, None, None, 'AMCL_STALE', None, None, 'AMCL_STALE'], r   # while moving: 1.0 s from each update
+    legacy = Tracker(paths['circle_R1.5'], dict(amcl_age_from_motion_start=False), wheelbase)
+    amcl_t = -30.0
+    assert run(legacy, [(0.0, 0.3, None)]) == ['AMCL_STALE']           # the 6 Dec start failure, reproduced
+    # a speed dip shorter than STAND_RESET_S does not restart the clock; a real stand does
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    amcl_t = -30.0
+    r = run(tr, [(0.0, 0.3, None), (0.6, 0.0, None), (0.8, 0.3, None), (1.05, 0.3, None)])
+    assert r == [None, None, None, 'AMCL_STALE'], r
+    tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
+    amcl_t = -30.0
+    r = run(tr, [(0.0, 0.3, None), (0.6, 0.0, None), (1.2, 0.0, None), (1.3, 0.3, None), (2.2, 0.3, None),
+                 (2.35, 0.3, None)])
+    assert r == [None, None, None, None, None, 'AMCL_STALE'], r
+    # replay helper: forced standing poses are dropped, motion-triggered ones kept
+    am_ = np.array([[0.0, 0, 0, 0, 0, 0, 0], [0.5, 0, 0, 0, 0, 0, 0], [1.0, 0, 0, 0, 0, 0, 0], [2.0, 0, 0, 0, 0, 0, 0]])
+    keep = motion_triggered(am_, lambda t: (0.0 if t < 1.5 else 0.03, 0.0, 0.0))
+    assert list(keep[:, 0]) == [0.0, 2.0], keep
     r = tr.step((0.0, 0.0, 0.0), 0.5, 0.0, mux_mode='ARMED')
     assert r['publish'] and r['speed'] == 0.0                     # not AUTO_ACTIVE: zero speed, still published
     logs = []
@@ -623,8 +721,10 @@ def self_test():
           '(sqrt(a_lat/|k|), accel + brake passes); straight and R 1.5 m circle at 0.3/0.7/1.0 m/s XTE RMS <= 0.08, '
           'max <= 0.20 m, clamp <= 0.5 s (0.1 s steering delay); 0.3 m / 15 deg start converges; 0.5 s pose dropout '
           'stops publishing within 0.25 s and resumes; each stop reason (pose stale, XTE, heading, AMCL covariance, '
-          'AMCL stale while moving) logged once per event; zero speed unless AUTO_ACTIVE; clamp left 0.349 / right '
-          '0.315 rad. No ROS.')
+          'AMCL stale while moving) logged once per event; AMCL age counted from the motion start (stand 30 s, move: '
+          'published 1.0 s, then AMCL_STALE unless updated; 1.0 s from every update while moving; dips < 0.5 s do not '
+          'restart it; the 6 Dec rule reproduces the start failure); zero speed unless AUTO_ACTIVE; clamp left 0.349 '
+          '/ right 0.315 rad. No ROS.')
 
 
 # ---------------------------------------------------------------- ROS node
@@ -637,7 +737,7 @@ def main_node():
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
     from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.time import Time
     from std_msgs.msg import Float32, String
     from tf2_ros import Buffer, TransformException, TransformListener
@@ -667,6 +767,7 @@ def main_node():
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
             self.tfl = TransformListener(self.tfb, self)
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
+            self.amcl_pending = None
             self.v, self.v_at, self.mux, self.mux_at = None, None, None, None
             self.source = None
             self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
@@ -677,7 +778,11 @@ def main_node():
             self.vt_pub = self.create_publisher(Float32, '/pure_pursuit/target_speed', 10)
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.path_pub = self.create_publisher(PathMsg, '/pure_pursuit/path', latched)
-            self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, 10)
+            # 10 Dec: TRANSIENT_LOCAL + reliable, depth 1 = what amcl offers on its pose topic (6 Dec bag metadata):
+            # PP started after AMCL still gets AMCL's latched pose (6 Dec 155059 sat in NO_POSE for the whole run)
+            amcl_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                  reliability=ReliabilityPolicy.RELIABLE)
+            self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, amcl_qos)
             self.create_subscription(Odometry, p.speed_topic, self.on_speed, 20)
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_timer(1.0 / p.publish_hz, self.tick)
@@ -706,6 +811,15 @@ def main_node():
                     p.amcl_pose_topic, p.odom_frame, p.base_frame))
 
         def on_amcl(self, msg):
+            self.amcl_pending = msg
+            self.apply_amcl()
+
+        def apply_amcl(self):
+            """use the newest AMCL pose; if no odometry TF exists yet (PP just started and the latched pose came
+            first) keep it and retry next tick, else AMCL's one-shot start pose would be lost until the car moves"""
+            msg = self.amcl_pending
+            if msg is None:
+                return
             p = self.tr.p
             q = msg.pose.pose
             try:
@@ -715,6 +829,7 @@ def main_node():
                     tf = self.tfb.lookup_transform(p.odom_frame, p.base_frame, Time())
                 except TransformException:
                     return
+            self.amcl_pending = None
             o = (tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation))
             self.C = correction((q.position.x, q.position.y, yaw_of(q.orientation)), o)
             self.amcl_stamp = stamp_s(msg.header.stamp)
@@ -753,6 +868,7 @@ def main_node():
 
         def tick(self):
             p = self.tr.p
+            self.apply_amcl()
             mono = time.monotonic()
             now_s = self.get_clock().now().nanoseconds * 1e-9
             mux_mode = (self.mux or {}).get('mode')
@@ -784,7 +900,8 @@ def main_node():
                 self.vt_pub.publish(Float32(data=float(r['v_target'])))
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items() if k != 'target'}
             st.update(source=src, pose_age_s=None if age is None else round(age, 3),
-                      amcl_age_s=None if amcl_age is None else round(amcl_age, 2), mux_mode=mux_mode, mux_fresh=fresh,
+                      amcl_age_s=None if amcl_age is None else round(amcl_age, 2),
+                      amcl_age_from_motion_start=p.amcl_age_from_motion_start, mux_mode=mux_mode, mux_fresh=fresh,
                       v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(p))
             self.st_pub.publish(String(data=json.dumps(st, default=str)))
 
@@ -833,8 +950,19 @@ def main():
         ap.add_argument('--amcl', required=True, help='bag with /amcl_shadow/pose (amcl_shadow.launch.py record)')
         ap.add_argument('--path', required=True)
         ap.add_argument('--out', required=True)
+        ap.add_argument('--no-refresh', action='store_true',
+                        help='drop the AMCL poses forced while standing (as without the 6 Dec refresh loop)')
+        ap.add_argument('--param', action='append', default=[], metavar='K=V',
+                        help='tracker parameter override, e.g. amcl_age_from_motion_start=false')
         a = ap.parse_args()
-        print(json.dumps(replay(a.replay, a.amcl, a.path, a.out), indent=1))
+        pp = {}
+        for kv in a.param:
+            k, v = kv.split('=', 1)
+            if k not in DEFAULTS:
+                raise SystemExit('--param %s: unknown parameter' % k)
+            d = DEFAULTS[k]
+            pp[k] = (v.lower() in ('1', 'true', 'yes')) if isinstance(d, bool) else type(d)(v)
+        print(json.dumps(replay(a.replay, a.amcl, a.path, a.out, params=pp, no_refresh=a.no_refresh), indent=1))
         return 0
     bad = node_args_problem(sys.argv[1:])
     if bad == 'help':
