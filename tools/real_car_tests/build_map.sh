@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# build_map.sh (10 Dec 2026, laptop): one command from an autonomous mapping lap to a map + racing path on the Jetson.
+# Standing rule: every session builds a fresh map from a lap that starts on the taped footprint; the map origin is
+# the footprint, so AMCL's seed (0, 0, 0) is right by construction (map_checks.py checks it).
+#
+#   build_map.sh <run folder name on the Jetson | local run dir> [--tag TAG] [--ref MAP.yaml] [--no-jetson] [--force]
+#     1. rsync the run from the Jetson (always --exclude the damaged 5 Dec 134341 original)
+#     2. offline C1 EKF replay + slam_toolbox with loop closing ON (ekf_map_rebuild.py --variants on; isolated ROS
+#        domain 89, localhost only; real-time bag play, so this takes about the run's length)
+#     3. map checks (map_checks.py): origin = start pose, lap closure, wall thickness / doubled-wall candidates,
+#        --ref: rigid ICP against a reference map (walls within ~5 cm for the same room)
+#     4. racing line (race_path.py, --start-pose 0 0 0, flag < 0.40 m clearance): minimum wall clearance reported
+#     5. copy final/{clean,path} to the Jetson: ~/f1tenth_hw_evidence/maps_<TAG>/final/ (the maps_20261205 layout;
+#        session.sh race picks the newest maps_*/final)
+#   TAG: default = the run's date (YYYYMMDD). A second map on the same day: --tag 20261210_2 (sorts after).
+#   Env: JETSON (default ftenth@10.172.154.86), LOCAL_EVID (default ~/Data/real_car_evidence).
+#   Prints the time of every step and the total.
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+JETSON="${JETSON:-ftenth@10.172.154.86}"
+LOCAL_EVID="${LOCAL_EVID:-$HOME/Data/real_car_evidence}"
+EXCLUDE='20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/'
+CLEAR_FLAG_M=0.40
+
+run_arg="" tag="" ref="" to_jetson=1 force=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tag) tag="$2"; shift 2 ;;
+        --ref) ref="$2"; shift 2 ;;
+        --no-jetson) to_jetson=0; shift ;;
+        --force) force=1; shift ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) run_arg="$1"; shift ;;
+    esac
+done
+[ -n "$run_arg" ] || { sed -n '2,20p' "$0"; exit 2; }
+
+# isolated offline ROS (laptop): nothing reaches the car network
+set +u
+source /opt/ros/humble/setup.bash
+source "$REPO/install/setup.bash" 2>/dev/null
+set -u
+export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=89
+unset CYCLONEDDS_URI
+export PATH=/usr/bin:$PATH          # system python3 (rosbag2_py, yaml), not a pyenv shim
+
+T_ALL=$SECONDS
+declare -a TIMES
+step() { echo; printf '\033[1m== %s\033[0m\n' "$*"; T_STEP=$SECONDS; }
+done_step() { local dt=$((SECONDS - T_STEP)); TIMES+=("$(printf '%-32s %4d s' "$1" "$dt")"); echo "   ($1: ${dt} s)"; }
+
+# 1. the run
+step "1. run"
+if [ -d "$run_arg" ]; then
+    RUN_DIR="$(cd "$run_arg" && pwd)"
+    echo "local run: $RUN_DIR"
+else
+    name="$(basename "$run_arg")"
+    RUN_DIR="$LOCAL_EVID/real_car_tests/$name"
+    echo "rsync -av --exclude '$EXCLUDE' $JETSON:f1tenth_hw_evidence/real_car_tests/$name/ $RUN_DIR/"
+    rsync -av --exclude "$EXCLUDE" "$JETSON:f1tenth_hw_evidence/real_car_tests/$name/" "$RUN_DIR/" | tail -3 \
+        || { echo "rsync failed"; exit 1; }
+fi
+[ -f "$RUN_DIR/bag/metadata.yaml" ] || { echo "no bag in $RUN_DIR"; exit 1; }
+tag="${tag:-$(basename "$RUN_DIR" | cut -c1-8)}"
+OUT="$LOCAL_EVID/maps_$tag"
+FINAL="$OUT/final"
+if [ -e "$FINAL/clean/map_clean.yaml" ] && [ $force = 0 ]; then
+    echo "$FINAL already holds a map: --tag ${tag}_2 for a second one, or --force to rebuild in place"; exit 2
+fi
+mkdir -p "$OUT" "$FINAL/clean" "$FINAL/path"
+echo "output: $OUT  (tag $tag)"
+done_step "1 run (rsync)"
+
+# 2. C1 EKF + SLAM, loop closing on
+step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
+echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on"
+python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on > "$OUT/rebuild.log" 2>&1
+rc=$?
+grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8
+[ $rc = 0 ] && [ -f "$OUT/rebuild/ekf/map_lc_on.yaml" ] || { echo "rebuild FAILED (rc $rc): $OUT/rebuild.log"; exit 1; }
+cp "$OUT/rebuild/ekf/map_lc_on.pgm" "$FINAL/clean/map_clean.pgm"
+sed 's/^image: .*/image: map_clean.pgm/' "$OUT/rebuild/ekf/map_lc_on.yaml" > "$FINAL/clean/map_clean.yaml"
+done_step "2 EKF + SLAM"
+
+# 3. map checks
+step "3. map checks"
+echo "python3 $HERE/map_checks.py $FINAL/clean/map_clean.yaml --traj $OUT/rebuild/ekf/map_lc_on_trajectory.csv ${ref:+--ref $ref }--out $OUT/checks"
+python3 "$HERE/map_checks.py" "$FINAL/clean/map_clean.yaml" --traj "$OUT/rebuild/ekf/map_lc_on_trajectory.csv" \
+    ${ref:+--ref "$ref"} --out "$OUT/checks" > "$OUT/checks.json" 2>"$OUT/checks.err" || { cat "$OUT/checks.err"; exit 1; }
+python3 - "$OUT/checks.json" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+w = j['walls']
+print('walls: mean thickness %.3f m (flag > 0.12), length %.1f m, doubled-wall candidates %.1f %% (INFO)' % (
+    w['mean_thickness_m'], w['wall_length_m'], 100 * w['doubled_fraction']))
+o = j.get('origin')
+if o:
+    print('origin: first pose %s (x, y m, yaw deg): %s' % (o['first_pose'], 'OK = start pose' if o['ok'] else 'NOT the start pose'))
+c = j.get('closure')
+if c:
+    print('lap closure: %s' % (('closest return to the start %.2f m, heading %+.1f deg at %.0f s' % (
+        c['closest_return_m'], c['heading_diff_deg'], c['t_s'])) if 'closest_return_m' in c else c.get('note')))
+r = j.get('reference')
+if r:
+    t = r['transform']
+    print('vs reference: transform (%.3f, %.3f, %+.2f deg); walls median %.3f m, p95 %.3f m, within 5 cm %.0f %%, 10 cm %.0f %% (overlap %.0f %%)' % (
+        t['x'], t['y'], t['yaw_deg'], r['median_m'], r['p95_m'], 100 * r['within_5cm'], 100 * r['within_10cm'], 100 * r['overlap_share']))
+print('map checks: %s' % j['verdict'])
+PY
+done_step "3 map checks"
+
+# 4. racing line
+step "4. racing line"
+echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M"
+python3 "$HERE/race_path.py" "$FINAL/clean/map_clean.yaml" "$RUN_DIR" --out "$FINAL/path" --tag "$tag" \
+    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" > "$OUT/race_path.log" 2>&1 || { tail -20 "$OUT/race_path.log"; exit 1; }
+python3 - "$FINAL/path/path_$tag.json" "$CLEAR_FLAG_M" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+flag = float(sys.argv[2])
+def g(*ks):
+    for k in ks:
+        if k in j:
+            return j[k]
+    return None
+cl = g('clearance_min_m', 'clear_min_m')
+print('path: %s m, %s points; clearance min %s m, mean %s m; %s points < %.2f m; kappa max %s (limit %s); feasible %s' % (
+    g('length_m'), g('points'), cl, g('clearance_mean_m'), len(j.get('flagged') or []), flag,
+    g('kappa_max'), g('kappa_limit'), g('feasible')))
+km, kl = g('kappa_max') or {}, g('kappa_limit') or {}
+lock = {k: v / float(g('steer_margin') or 0.85) for k, v in kl.items()}     # kappa at 100 % steering lock
+for side in ('left', 'right'):
+    if side in km and side in lock and lock[side] > 0:
+        pct = 100.0 * abs(km[side]) / lock[side]
+        if pct > 85.0:
+            print('FLAG: the path needs %.0f %% of the %s steering lock (kappa %.3f vs lock %.3f 1/m; 85 %% margin %.3f)%s' % (
+                pct, side, abs(km[side]), lock[side], kl[side],
+                ': NOT followable by PP there, widen that corner / re-drive the lap' if pct > 100.0 else ''))
+if cl is not None and cl < flag:
+    print('FLAG: minimum wall clearance %.3f m < %.2f m (6 Dec: 0.33 m at the west hairpin -> 2 front-scan stops at 1.0 m/s)' % (cl, flag))
+PY
+cp "$FINAL/path/path_$tag.png" "$OUT/" 2>/dev/null
+done_step "4 racing line"
+
+# 5. to the Jetson
+step "5. copy to the Jetson"
+if [ $to_jetson = 1 ]; then
+    echo "ssh $JETSON mkdir -p f1tenth_hw_evidence/maps_$tag/final/clean f1tenth_hw_evidence/maps_$tag/final/path"
+    echo "rsync -av $FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/"
+    echo "rsync -av $FINAL/path/ $JETSON:f1tenth_hw_evidence/maps_$tag/final/path/"
+    ssh "$JETSON" mkdir -p "f1tenth_hw_evidence/maps_$tag/final/clean" "f1tenth_hw_evidence/maps_$tag/final/path" \
+        && rsync -av "$FINAL/clean/map_clean.yaml" "$FINAL/clean/map_clean.pgm" "$JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/" | tail -2 \
+        && rsync -av "$FINAL/path/" "$JETSON:f1tenth_hw_evidence/maps_$tag/final/path/" | tail -2 \
+        || echo "copy FAILED: run the three lines above by hand"
+else
+    echo "--no-jetson: not copied. By hand:"
+    echo "  ssh $JETSON mkdir -p f1tenth_hw_evidence/maps_$tag/final/clean f1tenth_hw_evidence/maps_$tag/final/path"
+    echo "  rsync -av $FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/"
+    echo "  rsync -av $FINAL/path/ $JETSON:f1tenth_hw_evidence/maps_$tag/final/path/"
+fi
+done_step "5 copy"
+
+echo; printf '\033[1m== timing\033[0m\n'
+printf '  %s\n' "${TIMES[@]}"
+echo "  total                            $((SECONDS - T_ALL)) s"
+echo "Jetson: tools/real_car_tests/session.sh race <speed>   (picks maps_$tag/final if it is the newest)"
