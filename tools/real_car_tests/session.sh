@@ -178,7 +178,7 @@ do_stop() {
         for w in $(tmux list-windows -t "$TMUX_SESSION" -F '#W'); do tmux send-keys -t "$TMUX_SESSION:$w" C-c; done
         echo "Ctrl-C sent to every window; waiting 8 s (AMCL / bag recordings close)"
         sleep 8
-        tmux kill-session -t "$TMUX_SESSION"
+        tmux kill-session -t "$TMUX_SESSION" 2>/dev/null
     fi
     if [ -s "$STATE_DIR/pids" ]; then
         local name pid
@@ -267,15 +267,30 @@ run_cmd() {   # the interactive command of the current phase
 }
 
 newest() { ls -td "$EVID"/real_car_tests/$1 2>/dev/null | head -1; }
+stamp_s() { local b; b=$(basename "$1"); date -d "${b:0:8} ${b:9:2}:${b:11:2}:${b:13:2}" +%s 2>/dev/null; }
+
+amcl_for_run() {   # run dir -> the AMCL record that ran with it: newest *_amcl_shadow started before the run, <= 30 min
+    local run="$1" rs a as
+    rs=$(stamp_s "$run") || return 1
+    for a in $(ls -d "$EVID"/real_car_tests/*_amcl_shadow 2>/dev/null | sort -r); do
+        as=$(stamp_s "$a") || continue
+        if [ "$as" -le "$rs" ]; then
+            [ $((rs - as)) -le 1800 ] && { echo "$a"; return 0; }
+            return 1
+        fi
+    done
+    return 1
+}
 
 phase_judge() {
     local cur="${1:-}" run amcl verdicts=() out s
-    run=$(ls -td "$EVID"/real_car_tests/*_armed 2>/dev/null | head -1)
+    run=$(ls -d "$EVID"/real_car_tests/*_armed 2>/dev/null | sort | tail -1)
     [ -n "$run" ] || die "no run in $EVID/real_car_tests"
     say "judge: newest run $(basename "$run")"
     case "$run" in
     *_auto_pp_*|*_auto_reactive_*)
-        amcl=$(newest '*_amcl_shadow')
+        amcl=$(amcl_for_run "$run")
+        [ -n "$amcl" ] || echo "no AMCL record started within 30 min before this run: AMCL / PP replay skipped"
         if [ -n "$amcl" ]; then
             say "[amcl] python3 tools/real_car_tests/amcl_compare.py $amcl --same-mark"
             python3 tools/real_car_tests/amcl_compare.py "$amcl" --same-mark | tail -8
@@ -302,6 +317,7 @@ ev=[r for r in csv.DictReader(open(sys.argv[1]))]
 st=[r['detail'] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
 print('%s: %d mux stops %s, %d KILL / link lost' % ('PASS' if not st and not k else 'CHECK', len(st), sorted(set(st)), len(k)))" "$run/supervisor_events.csv" 2>&1 | tail -1)
         verdicts+=("Supervisor events: $s")
+        [[ "$run" == *_auto_reactive_* ]] && verdicts+=("Mapping lap? laptop: tools/real_car_tests/build_map.sh $(basename "$run")")
         ;;
     *_teleop_ps4_*)
         . "$STATE" 2>/dev/null
