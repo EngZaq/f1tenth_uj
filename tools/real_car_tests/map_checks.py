@@ -18,6 +18,10 @@
 4. --ref: rigid 2-D ICP of the occupied cells onto the reference map's (start rotations every 15 deg) -> transform
    (x, y, yaw) and the distance of every occupied cell to the nearest reference wall after it (median / p95 /
    share within 5 and 10 cm). Same room: expect walls within ~5 cm.
+5. 11 Dec --despeck N (build_map.sh: 8): occupied 8-connected blobs of <= N cells (not connected to a wall:
+   race_path.speck_mask) are set free IN THE PGM before the checks (and so before race_path.py); 'specks' in the
+   output lists each (cells, x, y). The 10 Dec map has 20. --stamp: writes <pgm stem>.sha256 next to the map
+   ("<sha256>  map_clean.pgm", sha256sum -c format) AFTER the despeck: the route loader compares it on the Jetson.
 Output: JSON on stdout (and DIR/map_checks.json + map_checks.png with --out).
 """
 import argparse
@@ -63,6 +67,57 @@ def load_map_full(yaml_path):
     p = (255.0 - img) / 255.0 if not y.get('negate', 0) else img / 255.0
     free_t = float(y.get('free_thresh', 0.25))
     return p > occ_t, p < free_t, float(y['resolution']), (float(y['origin'][0]), float(y['origin'][1]))
+
+
+def _pgm_split(raw):
+    """binary PGM bytes -> (header bytes, width, height, pixel offset)"""
+    tok, pos = [], 0
+    while len(tok) < 4:
+        while raw[pos:pos + 1].isspace():
+            pos += 1
+        if raw[pos:pos + 1] == b'#':
+            while raw[pos:pos + 1] not in (b'\n', b''):
+                pos += 1
+            continue
+        s0 = pos
+        while not raw[pos:pos + 1].isspace():
+            pos += 1
+        tok.append(raw[s0:pos])
+    if tok[0] != b'P5' or int(tok[3]) > 255:
+        raise ValueError('only 8-bit binary PGM (P5)')
+    return raw[:pos + 1], int(tok[1]), int(tok[2]), pos + 1
+
+
+def despeck_file(yaml_path, max_cells=8):
+    """11 Dec: occupied blobs of <= max_cells cells set to free in the map's PGM (in place) -> [dict(cells, x, y)]"""
+    import yaml
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from race_path import speck_mask
+    y = yaml.safe_load(open(yaml_path))
+    pgm = Path(yaml_path).parent / y['image']
+    raw = pgm.read_bytes()
+    head, w, h, off = _pgm_split(raw)
+    img = np.frombuffer(raw[off:off + w * h], np.uint8).reshape(h, w).copy()
+    occ, _, res, origin = load_map_full(yaml_path)
+    mask, blobs = speck_mask(occ, max_cells)
+    if not mask.any():
+        return []
+    img[mask] = 0 if y.get('negate', 0) else 254          # map_saver's free value
+    pgm.write_bytes(head + img.tobytes() + raw[off + w * h:])
+    return [dict(cells=c, x=round(origin[0] + (cc + 0.5) * res, 3), y=round(origin[1] + (h - 1 - r + 0.5) * res, 3))
+            for c, r, cc in blobs]
+
+
+def write_stamp(yaml_path):
+    """11 Dec: <pgm stem>.sha256 next to the map, sha256sum format -> (path, hex digest)"""
+    import hashlib
+    import yaml
+    y = yaml.safe_load(open(yaml_path))
+    pgm = Path(yaml_path).parent / y['image']
+    digest = hashlib.sha256(pgm.read_bytes()).hexdigest()
+    out = pgm.with_suffix('.sha256')
+    out.write_text('%s  %s\n' % (digest, pgm.name))
+    return out, digest
 
 
 def cells_to_xy(mask, res, origin):
@@ -225,7 +280,12 @@ def ref_check(occ, res, origin, ref_yaml):
                 ok=bool(np.median(d[ov]) <= 0.05))
 
 
-def check(map_yaml, traj_csv=None, ref_yaml=None, out_dir=None):
+def check(map_yaml, traj_csv=None, ref_yaml=None, out_dir=None, despeck=0, stamp=False):
+    specks = despeck_file(map_yaml, despeck) if despeck > 0 else None     # 11 Dec: before every check
+    stamp_info = None
+    if stamp:
+        sp, dg = write_stamp(map_yaml)
+        stamp_info = dict(file=str(sp), sha256=dg)
     occ, free, res, origin = load_map_full(map_yaml)
     walls, sk, dbl = wall_checks(occ, res, free)
     # doubled-wall candidates are INFO only: on the 5 Dec maps a narrow island seen from both sides scores like a
@@ -234,6 +294,10 @@ def check(map_yaml, traj_csv=None, ref_yaml=None, out_dir=None):
     walls['doubled_note'] = 'INFO only (narrow islands score too); look at map_checks.png'
     out = dict(map=str(map_yaml), resolution=res, size_m=[round(occ.shape[1] * res, 2), round(occ.shape[0] * res, 2)],
                walls=walls)
+    if specks is not None:
+        out['specks'] = dict(max_cells=despeck, removed=len(specks), list=specks)
+    if stamp_info:
+        out['stamp'] = stamp_info
     traj = None
     if traj_csv:
         traj = np.loadtxt(traj_csv, delimiter=',', skiprows=1, usecols=(0, 1, 2, 3))
@@ -312,6 +376,42 @@ def self_test():
         assert (o == occ).all() and r_ == 0.05 and org == (-1.0, -2.0)
         c = check(Path(td) / 'm.yaml', ref_yaml=Path(td) / 'm.yaml')
         assert c['reference']['median_m'] < 0.01 and c['verdict'] == 'PASS', c
+    # 11 Dec: --despeck 8 / --stamp: 1-, 3- and 8-cell blobs removed from the PGM (a 9-cell blob and the walls stay),
+    # positions reported, idempotent; sha256 file = hashlib of the despecked PGM, sha256sum format
+    import hashlib
+    with tempfile.TemporaryDirectory() as td:
+        sp_occ = occ.copy()
+        sp_occ[50, 50] = True                                         # 1 cell
+        sp_occ[30, 60:63] = True                                      # 3 cells
+        sp_occ[70:72, 80:84] = True                                   # 8 cells
+        sp_occ[40:43, 100:103] = True                                 # 9 cells: kept
+        img = np.where(sp_occ, 0, 254).astype(np.uint8)
+        img[0:3, 0:3] = 128                                           # unknown corner stays unknown
+        (Path(td) / 'map_clean.pgm').write_bytes(b'P5\n# CREATOR: test\n140 100\n255\n' + img.tobytes())
+        (Path(td) / 'map_clean.yaml').write_text('image: map_clean.pgm\nresolution: 0.05\norigin: [-1.0, -2.0, 0.0]\n'
+                                                 'negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n')
+        c = check(Path(td) / 'map_clean.yaml', despeck=8, stamp=True)
+        assert c['specks']['removed'] == 3 and sorted(q['cells'] for q in c['specks']['list']) == [1, 3, 8], c['specks']
+        one = [q for q in c['specks']['list'] if q['cells'] == 1][0]
+        assert abs(one['x'] - (-1.0 + 50.5 * 0.05)) < 1e-6 and abs(one['y'] - (-2.0 + (99 - 50 + 0.5) * 0.05)) < 1e-6, one
+        raw2 = (Path(td) / 'map_clean.pgm').read_bytes()
+        hdr = b'P5\n# CREATOR: test\n140 100\n255\n'
+        assert raw2.startswith(hdr) and len(raw2) == len(hdr) + 14000
+        new_img = np.frombuffer(raw2[len(hdr):], np.uint8).reshape(100, 140)
+        changed = new_img != img
+        speck = np.zeros_like(sp_occ)
+        speck[50, 50] = True
+        speck[30, 60:63] = True
+        speck[70:72, 80:84] = True
+        assert (changed == speck).all() and (new_img[speck] == 254).all()   # only the specks, now free; the rest
+        o2 = load_map_full(Path(td) / 'map_clean.yaml')[0]                   # (walls, 9-cell blob, unknown corner)
+        assert (o2 == (sp_occ & ~speck)).all()                               # byte-identical
+        want = hashlib.sha256(raw2).hexdigest()
+        assert (Path(td) / 'map_clean.sha256').read_text() == '%s  map_clean.pgm\n' % want and c['stamp']['sha256'] == want
+        assert despeck_file(Path(td) / 'map_clean.yaml', 8) == []      # idempotent
+        assert 'specks' not in check(Path(td) / 'map_clean.yaml')        # default: no despeck (unchanged)
+    print('PASS: map_checks 11 Dec: --despeck 8 removes 1 / 3 / 8-cell blobs from the PGM (9-cell blob, walls, unknown')
+    print('      kept; header kept; positions in map x, y), idempotent; --stamp = sha256 of the despecked PGM.')
     print('PASS: map_checks: skeleton (1-cell walls, thick wall thinned), mean thickness <= 6 cm on a clean box, a wall '
           'drawn twice 15 cm apart flagged, ICP recovers 0.1 m / 3 deg, origin / closure checks, PGM round trip. No ROS.')
 
@@ -322,6 +422,9 @@ def main():
     ap.add_argument('--traj')
     ap.add_argument('--ref')
     ap.add_argument('--out')
+    ap.add_argument('--despeck', type=int, default=0, metavar='N',
+                    help='11 Dec: set occupied blobs of <= N cells free in the PGM (in place) before the checks')
+    ap.add_argument('--stamp', action='store_true', help='11 Dec: write <pgm stem>.sha256 next to the map')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -329,7 +432,7 @@ def main():
         return 0
     if not a.map_yaml:
         ap.error('map_yaml or --self-test')
-    print(json.dumps(check(a.map_yaml, a.traj, a.ref, a.out), indent=1))
+    print(json.dumps(check(a.map_yaml, a.traj, a.ref, a.out, a.despeck, a.stamp), indent=1))
     return 0
 
 

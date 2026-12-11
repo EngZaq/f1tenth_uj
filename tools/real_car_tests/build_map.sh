@@ -15,6 +15,11 @@
 #        exit 3 before anything is copied.
 #     5. copy final/{clean,path} to the Jetson: ~/f1tenth_hw_evidence/maps_<TAG>/final/ (the maps_20261205 layout;
 #        session.sh race picks the newest maps_*/final)
+#   11 Dec: step 3 first removes specks (occupied blobs <= 8 cells, map_checks.py --despeck 8; count + places printed)
+#   from final/clean/map_clean.pgm (the original stays in rebuild/ekf/map_lc_on.pgm), then writes map_clean.sha256
+#   (sha256sum format; copied with the map, checked on the Jetson with sha256sum -c after the copy). Every ssh / rsync
+#   uses BatchMode (no password prompt: a missing key prints the ssh-keygen / ssh-copy-id commands and stops); every
+#   rsync keeps the 134341 exclude and is followed by zstd -t on each copied .zstd (a failure stops with the name).
 #   TAG: default = the run's date (YYYYMMDD). A second map on the same day: --tag 20261210_2 (sorts after).
 #   Env: JETSON (default ftenth@10.172.154.86), LOCAL_EVID (default ~/Data/real_car_evidence).
 #   Prints the time of every step and the total.
@@ -25,6 +30,8 @@ JETSON="${JETSON:-ftenth@10.172.154.86}"
 LOCAL_EVID="${LOCAL_EVID:-$HOME/Data/real_car_evidence}"
 EXCLUDE='20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/'
 CLEAR_FLAG_M=0.40
+SPECK_CELLS=8
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8"
 
 infeasible_report() {   # path json -> 0 feasible; else print INFEASIBLE (worst side, s, % of the lock) and return 1
     python3 - "$1" <<'PY'
@@ -45,6 +52,37 @@ print('\033[31;1mINFEASIBLE RACING LINE: needs %.0f %% of the %s steering lock a
 sys.exit(1)
 PY
 }
+ssh_help() {
+    echo "SSH to $JETSON failed with BatchMode (no key, or the Jetson is unreachable). Set up the key once, on the laptop:"
+    echo "  ssh-keygen -t ed25519"
+    echo "  ssh-copy-id $JETSON"
+}
+ssh_check() {   # -> 0 when key login works; else the key commands and 1 (never waits at a password prompt)
+    ssh $SSH_OPTS "$JETSON" true 2>/dev/null && return 0
+    ssh_help
+    return 1
+}
+rsync_j() {   # every rsync: BatchMode ssh + the 134341 exclude
+    rsync -e "ssh $SSH_OPTS" --exclude "$EXCLUDE" "$@"
+}
+verify_zstd() {   # dir... -> zstd -t on every *.zstd under them; the first failure stops with its name
+    local f n=0
+    while IFS= read -r -d '' f; do
+        zstd -t -q "$f" 2>/dev/null || { echo "ZSTD CHECK FAILED: $f"; return 1; }
+        n=$((n + 1))
+    done < <(find "$@" -name '*.zstd' -print0 2>/dev/null)
+    echo "   zstd -t: $n .zstd file(s) OK"
+}
+verify_zstd_remote() {   # local_dir remote_dir -> zstd -t on the Jetson for every .zstd copied from local_dir
+    local f n=0 rel
+    while IFS= read -r -d '' f; do
+        rel="${f#$1/}"
+        ssh $SSH_OPTS "$JETSON" zstd -t -q "$2/$rel" || { echo "ZSTD CHECK FAILED on the Jetson: $2/$rel"; return 1; }
+        n=$((n + 1))
+    done < <(find "$1" -name '*.zstd' -print0 2>/dev/null)
+    echo "   zstd -t on the Jetson: $n .zstd file(s) OK"
+}
+
 self_test() {   # no ROS, no Jetson: the INFEASIBLE refusal on a feasible / infeasible / old-format json
     local td fail=0 out
     td=$(mktemp -d)
@@ -56,8 +94,26 @@ self_test() {   # no ROS, no Jetson: the INFEASIBLE refusal on a feasible / infe
     [[ "$out" == *"INFEASIBLE RACING LINE: needs 106 % of the RIGHT steering lock at s = 16.31 m (limit 85 %)"* ]] || { echo "FAIL text: $out"; fail=1; }
     out=$(infeasible_report "$td/old.json") && { echo "FAIL old infeasible json accepted"; fail=1; }
     [[ "$out" == *"106 % of the RIGHT"* ]] || { echo "FAIL old text: $out"; fail=1; }
+    # zstd -t: a good file passes, a truncated one stops with its name
+    mkdir -p "$td/run/bag"
+    head -c 200000 /dev/urandom > "$td/raw"
+    zstd -q "$td/raw" -o "$td/run/bag/bag_0.db3.zstd"
+    verify_zstd "$td/run" >/dev/null || { echo "FAIL good zstd refused"; fail=1; }
+    head -c 1000 "$td/run/bag/bag_0.db3.zstd" > "$td/run/bag/bag_1.db3.zstd"
+    out=$(verify_zstd "$td/run") && { echo "FAIL truncated zstd accepted"; fail=1; }
+    [[ "$out" == *"ZSTD CHECK FAILED: $td/run/bag/bag_1.db3.zstd"* ]] || { echo "FAIL zstd text: $out"; fail=1; }
+    # rsync_j keeps the 134341 exclude (local copy, no ssh involved)
+    mkdir -p "$td/src/20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed" "$td/src/keep"
+    touch "$td/src/20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/x" "$td/src/keep/y"
+    rsync_j -a "$td/src/" "$td/dst/" >/dev/null 2>&1
+    { [ -f "$td/dst/keep/y" ] && [ ! -e "$td/dst/20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed" ]; } \
+        || { echo "FAIL rsync exclude"; fail=1; }
+    # BatchMode: an unreachable host prints the key commands, never a password prompt
+    out=$(JETSON=nobody@127.0.0.2 SSH_OPTS="$SSH_OPTS -o ConnectTimeout=2" bash -c "$(declare -f ssh_check ssh_help); ssh_check" < /dev/null)
+    [[ "$out" == *"ssh-keygen -t ed25519"* && "$out" == *"ssh-copy-id nobody@127.0.0.2"* ]] || { echo "FAIL ssh help: $out"; fail=1; }
+    [[ "$SSH_OPTS" == *"BatchMode=yes"* ]] || { echo "FAIL BatchMode"; fail=1; }
     rm -rf "$td"
-    [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero. No ROS, no Jetson."
+    [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
     return $fail
 }
 
@@ -101,9 +157,11 @@ if [ -d "$run_arg" ]; then
 else
     name="$(basename "$run_arg")"
     RUN_DIR="$LOCAL_EVID/real_car_tests/$name"
-    echo "rsync -av --exclude '$EXCLUDE' $JETSON:f1tenth_hw_evidence/real_car_tests/$name/ $RUN_DIR/"
-    rsync -av --exclude "$EXCLUDE" "$JETSON:f1tenth_hw_evidence/real_car_tests/$name/" "$RUN_DIR/" | tail -3 \
-        || { echo "rsync failed"; exit 1; }
+    ssh_check || exit 1
+    echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $JETSON:f1tenth_hw_evidence/real_car_tests/$name/ $RUN_DIR/"
+    rsync_j -av "$JETSON:f1tenth_hw_evidence/real_car_tests/$name/" "$RUN_DIR/" | tail -3
+    [ "${PIPESTATUS[0]}" = 0 ] || { echo "rsync failed"; exit 1; }
+    verify_zstd "$RUN_DIR" || exit 1
 fi
 [ -f "$RUN_DIR/bag/metadata.yaml" ] || { echo "no bag in $RUN_DIR"; exit 1; }
 tag="${tag:-$(basename "$RUN_DIR" | cut -c1-8)}"
@@ -129,12 +187,19 @@ done_step "2 EKF + SLAM"
 
 # 3. map checks
 step "3. map checks"
-echo "python3 $HERE/map_checks.py $FINAL/clean/map_clean.yaml --traj $OUT/rebuild/ekf/map_lc_on_trajectory.csv ${ref:+--ref $ref }--out $OUT/checks"
-python3 "$HERE/map_checks.py" "$FINAL/clean/map_clean.yaml" --traj "$OUT/rebuild/ekf/map_lc_on_trajectory.csv" \
+echo "python3 $HERE/map_checks.py $FINAL/clean/map_clean.yaml --despeck $SPECK_CELLS --stamp --traj $OUT/rebuild/ekf/map_lc_on_trajectory.csv ${ref:+--ref $ref }--out $OUT/checks"
+python3 "$HERE/map_checks.py" "$FINAL/clean/map_clean.yaml" --despeck "$SPECK_CELLS" --stamp \
+    --traj "$OUT/rebuild/ekf/map_lc_on_trajectory.csv" \
     ${ref:+--ref "$ref"} --out "$OUT/checks" > "$OUT/checks.json" 2>"$OUT/checks.err" || { cat "$OUT/checks.err"; exit 1; }
+[ -f "$FINAL/clean/map_clean.sha256" ] || { echo "no map_clean.sha256 written"; exit 1; }
 python3 - "$OUT/checks.json" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1]))
+sp = j.get('specks') or {}
+print('specks removed (occupied blobs <= %s cells, not connected to a wall): %d%s' % (
+    sp.get('max_cells'), sp.get('removed', 0), ''.join('\n  %d cell(s) at (%.2f, %.2f)' % (q['cells'], q['x'], q['y'])
+                                                     for q in sp.get('list') or [])))
+print('map stamp: %s  (sha256 %s)' % (j['stamp']['file'], j['stamp']['sha256']))
 w = j['walls']
 print('walls: mean thickness %.3f m (flag > 0.12), length %.1f m, doubled-wall candidates %.1f %% (INFO)' % (
     w['mean_thickness_m'], w['wall_length_m'], 100 * w['doubled_fraction']))
@@ -195,19 +260,28 @@ done_step "4 racing line"
 
 # 5. to the Jetson
 step "5. copy to the Jetson"
+D="f1tenth_hw_evidence/maps_$tag/final"
+CL="$FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $FINAL/clean/map_clean.sha256"
 if [ $to_jetson = 1 ]; then
-    echo "ssh $JETSON mkdir -p f1tenth_hw_evidence/maps_$tag/final/clean f1tenth_hw_evidence/maps_$tag/final/path"
-    echo "rsync -av $FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/"
-    echo "rsync -av $FINAL/path/ $JETSON:f1tenth_hw_evidence/maps_$tag/final/path/"
-    ssh "$JETSON" mkdir -p "f1tenth_hw_evidence/maps_$tag/final/clean" "f1tenth_hw_evidence/maps_$tag/final/path" \
-        && rsync -av "$FINAL/clean/map_clean.yaml" "$FINAL/clean/map_clean.pgm" "$JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/" | tail -2 \
-        && rsync -av "$FINAL/path/" "$JETSON:f1tenth_hw_evidence/maps_$tag/final/path/" | tail -2 \
-        || echo "copy FAILED: run the three lines above by hand"
+    ssh_check || { echo "copy NOT done: set up the key, then rerun with --force (or copy by hand, below)"; exit 1; }
+    echo "ssh $SSH_OPTS $JETSON mkdir -p $D/clean $D/path"
+    echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $CL $JETSON:$D/clean/"
+    echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $FINAL/path/ $JETSON:$D/path/"
+    ssh $SSH_OPTS "$JETSON" mkdir -p "$D/clean" "$D/path" || { echo "copy FAILED (mkdir)"; exit 1; }
+    # shellcheck disable=SC2086
+    rsync_j -av $CL "$JETSON:$D/clean/" | tail -2
+    [ "${PIPESTATUS[0]}" = 0 ] || { echo "copy FAILED (map)"; exit 1; }
+    verify_zstd_remote "$FINAL/clean" "$D/clean" || exit 1
+    rsync_j -av "$FINAL/path/" "$JETSON:$D/path/" | tail -2
+    [ "${PIPESTATUS[0]}" = 0 ] || { echo "copy FAILED (path)"; exit 1; }
+    verify_zstd_remote "$FINAL/path" "$D/path" || exit 1
+    ssh $SSH_OPTS "$JETSON" "cd $D/clean && sha256sum -c map_clean.sha256" || { echo "MAP STAMP MISMATCH on the Jetson"; exit 1; }
 else
     echo "--no-jetson: not copied. By hand:"
-    echo "  ssh $JETSON mkdir -p f1tenth_hw_evidence/maps_$tag/final/clean f1tenth_hw_evidence/maps_$tag/final/path"
-    echo "  rsync -av $FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $JETSON:f1tenth_hw_evidence/maps_$tag/final/clean/"
-    echo "  rsync -av $FINAL/path/ $JETSON:f1tenth_hw_evidence/maps_$tag/final/path/"
+    echo "  ssh $SSH_OPTS $JETSON mkdir -p $D/clean $D/path"
+    echo "  rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $CL $JETSON:$D/clean/"
+    echo "  rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $FINAL/path/ $JETSON:$D/path/"
+    echo "  ssh $SSH_OPTS $JETSON 'cd $D/clean && sha256sum -c map_clean.sha256'"
 fi
 done_step "5 copy"
 
