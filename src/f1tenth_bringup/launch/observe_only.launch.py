@@ -8,6 +8,8 @@ RF2O is the sole odom -> base_link TF authority (default). rf2o_publish_tf:=fals
 real_car_test.launch.py odom_source:=ekf) keeps /odom_rf2o but drops its TF, so that exactly one other node
 (the EKF) owns odom -> base_link. VESC odometry publishes /odom_vesc_observe only, with TF explicitly disabled.
 SLAM loop closing defaults OFF; can be explicitly enabled for isolated map-only rehearsal.
+enable_slam:=false (11 Dec, Moatasem, real_car_test.launch.py slam:=false for the race phase on a saved map): no
+slam_toolbox, so no live /map and no map -> odom; default true = unchanged.
 """
 
 import os
@@ -37,6 +39,7 @@ def generate_launch_description():
     vesc_enabled = LaunchConfiguration('enable_vesc')
     vesc_port = LaunchConfiguration('vesc_port')
     enable_loop_closing = LaunchConfiguration('enable_slam_loop_closing')
+    enable_slam = LaunchConfiguration('enable_slam')
     rf2o_publish_tf = LaunchConfiguration('rf2o_publish_tf')
 
     sensors = IncludeLaunchDescription(
@@ -69,6 +72,7 @@ def generate_launch_description():
         executable='async_slam_toolbox_node',
         name='slam_toolbox',
         output='screen',
+        condition=IfCondition(enable_slam),
         parameters=[
             slam_config,
             {'use_sim_time': False,
@@ -121,6 +125,10 @@ def generate_launch_description():
             default_value='false',
             description='Opt-in read-only VESC telemetry: true or false',
         ),
+        DeclareLaunchArgument(
+            'enable_slam', default_value='true',
+            description='Run slam_toolbox (default true, unchanged). false: no live /map, no map -> odom (race on a '
+                        'saved map: real_car_test.launch.py slam:=false).'),
         DeclareLaunchArgument(
             'enable_slam_loop_closing', default_value='false',
             description='Enable SLAM loop closure for physically pushed map-only rehearsal; false by default.'),

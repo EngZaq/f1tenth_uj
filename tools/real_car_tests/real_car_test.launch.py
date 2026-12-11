@@ -138,6 +138,15 @@ def odom_source_plan(source):
     return dict(rf2o_publish_tf='true' if s == 'rf2o' else 'false', ekf=s == 'ekf')
 
 
+def slam_flag(flag):
+    """11 Dec: slam:=true (default, live slam_toolbox as before) | false (race on a saved map: no slam_toolbox, no
+    live /map, no map -> odom; session.sh race starts map_republisher.py for the mux's /map freshness gate)"""
+    f = str(flag).strip().lower()
+    if f not in ('true', 'false'):
+        raise RuntimeError('slam must be true or false, got %r' % flag)
+    return f
+
+
 def autonomy_flag(flag, safety_mode):
     """enable_autonomous_actuation for the mux: 'true' / 'false'; true only with safety_mode autonomy (the mux
     refuses teleop + AUTO too; refused here first, with a clear message)."""
@@ -359,6 +368,13 @@ def self_test():
             raise AssertionError('accepted')
         except RuntimeError:
             pass
+    assert slam_flag('true') == 'true' and slam_flag(' False ') == 'false'
+    try:
+        slam_flag('no')
+        raise AssertionError('slam no accepted')
+    except RuntimeError:
+        pass
+    print('PASS: slam true (default, live slam_toolbox) / false (no SLAM, race on a saved map), other values refused.')
     print('PASS: odom_source rf2o (RF2O TF) / ekf (RF2O without TF + C1 EKF with TF), other values refused;')
     print('      enable_autonomous_actuation true only with safety_mode autonomy.')
     print('PASS: t1b converter command line, with and without the test params file; missing file refused.')
@@ -387,12 +403,17 @@ def generate_launch_description():
 
     def observation_actions(context):
         plan = odom_source_plan(LaunchConfiguration('odom_source').perform(context))
+        slam = slam_flag(LaunchConfiguration('slam').perform(context))
         acts = [IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 os.path.join(bringup, 'launch', 'observe_only.launch.py')),
             launch_arguments={'enable_vesc': 'false', 'enable_slam_loop_closing': 'false',
-                              'rf2o_publish_tf': plan['rf2o_publish_tf']}.items(),
+                              'rf2o_publish_tf': plan['rf2o_publish_tf'], 'enable_slam': slam}.items(),
         )]
+        if slam == 'false':
+            acts.append(LogInfo(msg='SLAM OFF (slam:=false): no slam_toolbox, no live /map, no map -> odom. The mux '
+                                    'needs /map younger than 8 s for AUTO: start map_republisher.py on the saved '
+                                    'map (session.sh race does).'))
         if plan['ekf']:
             here = os.path.dirname(os.path.realpath(__file__))
             acts += [
@@ -529,6 +550,9 @@ def generate_launch_description():
         DeclareLaunchArgument('ekf_degeneracy_mode', default_value='false',
                               description='6 Dec: odom_source:=ekf only: true = ekf_shadow_inputs --degeneracy-mode '
                                           '(RF2O vx de-weighted in corridors). Default false = unchanged.'),
+        DeclareLaunchArgument('slam', default_value='true',
+                              description='11 Dec: true (default) = live slam_toolbox as before; false = no SLAM '
+                                          '(race on a saved map; /map from map_republisher.py)'),
         DeclareLaunchArgument('odom_source', default_value='rf2o',
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),

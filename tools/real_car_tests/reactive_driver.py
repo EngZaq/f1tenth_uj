@@ -1175,11 +1175,11 @@ def main_node():
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_timer(1.0 / self.drv.p.publish_hz, self.on_timer)
             self.get_logger().warn(
-                'reactive_driver %s -> /exploration/drive at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
+                'reactive_driver %s -> %s at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
                 '%.3f / right %.3f rad, lane %.2f m, wall distance %.2f m, lookahead %.2f m, side-wall limit %.0f deg, '
                 'adaptive lane %s; %s; steer_delay_s %.2f, steer_damping %.2f s. '
                 'Not a safety system: the mux gates, the PS4 hold and the physical cutoff stay in charge.' % (
-                    self.drv.p.mode, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
+                    self.drv.p.mode, self.pub.topic_name, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
                     self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.wall_distance_m,
                     self.drv.p.lookahead_m, self.drv.p.side_wall_max_angle_deg,
                     'ON (alpha %.2f)' % self.drv.p.adaptive_lane_alpha if self.drv.p.adaptive_lane else 'off',
