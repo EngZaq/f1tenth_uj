@@ -16,6 +16,11 @@ Per tick (publish_hz, default 20 Hz >= the 10 Hz rule for the 250 ms VESC timeou
    gap: follow-the-gap inside +/- gap_fov_deg: a no-return is NOT free space (unknown = blocked, the mux's rule),
      ranges capped at gap_max_range_m, a bubble of gap_bubble_m around the nearest return is blocked, the widest run
      of beams > gap_min_range_m wins; pure pursuit to its middle beam.
+   ftg (6 Dec, Ahmad; default mode stays wall): Ahmad's Follow-the-Gap, ftg_core.ftg_desired() from
+     f1tenth_uj_sim tools/behavior/ftg_core.py (vendored copy next to this file, FTG_CORE_SOURCE; edit it there, not
+     here). Unknown = blocked; runs of <= ftg_fill_unknown_max silent beams with returns on both sides take the
+     nearer neighbour; disparity extender + bubble (ftg_car_radius); widest run > ftg_min_free_m; centre of it; pure
+     pursuit from the rear axle to that point (<= ftg_pursuit_max_dist_m). NO_GAP latches like gap mode.
    Then steer_rate_rad_s limits the change of the desired value.
 2. the SAME swept-path check the mux runs in AUTO (physical_path_guard.swept_path_guard: body + 8 cm along 0.8 m of
    the arc; a measured return inside = obstacle; no-return rays inside = unknown, > 2 cm unknown width = refused):
@@ -30,7 +35,7 @@ Status: /reactive_driver/status (JSON String): mode, mux mode, desired / command
 wall fits, latch.
 
   python3 reactive_driver.py [--ros-args -p mode:=gap -p speed_mps:=0.3 ...]       node (with the AUTO stack)
-  python3 reactive_driver.py --replay <run folder> [--out DIR] [--mode wall|gap]  what it would have commanded on a
+  python3 reactive_driver.py --replay <run folder> [--out DIR] [--mode wall|gap|ftg]  what it would have commanded on a
                                                                                    recorded run (offline, no ROS graph)
       counted scans = teleop moving (/manual/drive) or recorded AUTO_ACTIVE (/control/status); driver_replay_grid.py
       runs many parameter sets on many runs and tabulates WALLS_LOST / far-wall fits per set
@@ -53,6 +58,7 @@ GUARD_SRC = REPO / 'src' / 'f1tenth_bringup' / 'scripts'
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(GUARD_SRC))
 from physical_path_guard import LIDAR_X_M, WHEELBASE_M, swept_path_guard  # noqa: E402  (the mux's own check)
+import ftg_core  # noqa: E402  (mode ftg; vendored from f1tenth_uj_sim, see FTG_CORE_SOURCE)
 
 MEASURED = 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
 # Values given by Moatasem (2 Dec): speed 0.3, per-side limits 0.349 / 0.315 (T3 table ends), lane 1.0-1.2 m (1.1).
@@ -68,7 +74,12 @@ DEFAULTS = dict(
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
+    ftg_fov_deg=180.0, ftg_max_range_m=10.0, ftg_smooth_n=5, ftg_fill_unknown_max=6, ftg_car_radius_m=0.25,
+    ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2,
 )
+# mode ftg: the vendored ftg_core.py is a byte-identical copy of this commit of Ahmad's sim branch (checked by
+# f1tenth_uj_sim tests/behavior/test_car_contract.py). Change it there first, then copy it here and update this line.
+FTG_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ftg_core.py sha256 6660e0a76930'
 LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
 ADAPTIVE_PARALLEL_DEG = 10.0   # adaptive_lane: both wall fits within this of each other -> a lane-width sample
 ADAPTIVE_MIN_WIDTH_M = 0.4
@@ -80,8 +91,8 @@ def validate(p):
     """Parameter dict -> SimpleNamespace; ValueError naming the bad one."""
     q = dict(DEFAULTS)
     q.update(p)
-    if q['mode'] not in ('wall', 'gap'):
-        raise ValueError('mode must be wall or gap, got %r' % q['mode'])
+    if q['mode'] not in ('wall', 'gap', 'ftg'):
+        raise ValueError('mode must be wall, gap or ftg, got %r' % q['mode'])
     if q['follow'] not in ('both', 'left', 'right'):
         raise ValueError('follow must be both, left or right, got %r' % q['follow'])
     for k, lo, hi in (('speed_mps', 0.0, SPEED_CEILING), ('max_steer_left_rad', 0.0, STEER_CEILING),
@@ -94,6 +105,17 @@ def validate(p):
         if not (math.isfinite(v) and lo < v <= hi) and not (k == 'guard_search_rad' and v == 0.0):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    for k, lo, hi in (('ftg_fov_deg', 30.0, 270.0), ('ftg_max_range_m', 1.0, 30.0), ('ftg_car_radius_m', 0.05, 1.0),
+                      ('ftg_min_free_m', 0.3, 5.0), ('ftg_disparity_threshold_m', -1e-9, 2.0),
+                      ('ftg_disparity_half_width_m', 0.05, 1.0), ('ftg_pursuit_max_dist_m', 0.3, 3.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and lo < v <= hi):
+            raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
+    for k, lo, hi in (('ftg_smooth_n', 1, 15), ('ftg_fill_unknown_max', 0, 30)):
+        if isinstance(q[k], bool) or int(q[k]) != q[k] or not lo <= int(q[k]) <= hi:
+            raise ValueError('%s %r must be an integer in [%d, %d]' % (k, q[k], lo, hi))
+        q[k] = int(q[k])
     if not isinstance(q['adaptive_lane'], bool):
         raise ValueError('adaptive_lane must be true or false, got %r' % (q['adaptive_lane'],))
     # 10 Dec (opt-in, default gain 0 = the fixed lookahead_m exactly as before): wall-mode lookahead grows with the
@@ -234,6 +256,22 @@ def gap_desired(a, r, p):
                                      target_deg=round(math.degrees(aa[k]), 1), nearest_m=round(d0, 3))
 
 
+def ftg_params(p):
+    """Driver parameters -> ftg_core.FtgParams for the car (unknown = blocked, pursuit steering from the rear axle).
+    max_steer = the larger side; the driver's per-side clamp applies afterwards. Speed fields are unused here."""
+    return ftg_core.FtgParams(
+        fov_deg=p.ftg_fov_deg, max_range=p.ftg_max_range_m, smooth_n=p.ftg_smooth_n, car_radius=p.ftg_car_radius_m,
+        min_free=p.ftg_min_free_m, aim_mode='centre', max_steer=max(p.max_steer_left_rad, p.max_steer_right_rad),
+        disparity_threshold=p.ftg_disparity_threshold_m, disparity_half_width=p.ftg_disparity_half_width_m,
+        no_return_free=False, fill_unknown_max=p.ftg_fill_unknown_max, steer_mode='pursuit', lidar_x=LIDAR_X_M,
+        wheelbase=WHEELBASE_M, pursuit_max_dist=p.ftg_pursuit_max_dist_m)
+
+
+def ftg_mode_desired(a, r, p):
+    """mode ftg: Ahmad's Follow-the-Gap (ftg_core.ftg_desired). -> (desired steer or None, info); None = NO_GAP."""
+    return ftg_core.ftg_desired(a, r, ftg_params(p))
+
+
 def clamp(d, p):
     return max(-p.max_steer_right_rad, min(p.max_steer_left_rad, d))
 
@@ -304,6 +342,8 @@ class Driver:
                     (1.0 - p.adaptive_lane_alpha) * self.lane_est + p.adaptive_lane_alpha * ws
             if p.adaptive_lane:
                 info['lane_est'] = None if self.lane_est is None else round(self.lane_est, 3)
+        elif p.mode == 'ftg':
+            d_raw, info = ftg_mode_desired(a, r, p)
         else:
             d_raw, info = gap_desired(a, r, p)
         dt = 0.0 if self.prev_t is None else max(0.0, now - self.prev_t)
@@ -532,6 +572,7 @@ def self_test():
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
     rows += adaptive_lane_test()
     rows += lookahead_gain_test(segs, off, lap)
+    rows += ftg_mode_test()
     assert node_args_problem([]) is None and node_args_problem(['--ros-args', '-p', 'speed_mps:=0.5']) is None
     assert node_args_problem(['--help']) == 'help' and node_args_problem(['-h', '--ros-args']) == 'help'
     assert 'not started' in node_args_problem(['--mode', 'gap']) and 'not started' in node_args_problem(['x'])
@@ -543,6 +584,8 @@ def self_test():
           'corners R 1.2 steer the right way; dead end -> DEAD_END stop, latched until the mux leaves AUTO_ACTIVE, '
           'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
           'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes; '
+          'mode ftg (6 Dec): straight with 0 / 1 / 3 silent beams, corners, dead end and all-unknown latch, laps at '
+          '0.3 / 0.5 / 0.7 / 1.0 m/s both ways with the steering 0.15 s late; '
           'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
           '(%.0f s); adaptive_lane (default off; lanes 1.2 / 1.8 / 2.5 m losing one wall, a bend with only the '
           'inner wall, the estimate through both bends). No ROS node started.' % (time.monotonic() - t0))
@@ -830,6 +873,59 @@ def replay(folder, out, mode=None, every=1, sets=None, far_wall_m=1.5):
 
 # ---------------------------------------------------------------- ROS node
 
+def ftg_mode_test():
+    """mode ftg (6 Dec, Ahmad's Follow-the-Gap through this driver). -> self-test rows."""
+    rows = []
+    assert validate(dict(mode='ftg')).mode == 'ftg'
+    for bad in (dict(ftg_fill_unknown_max=-1), dict(ftg_fill_unknown_max=2.5), dict(ftg_smooth_n=0),
+                dict(ftg_car_radius_m=0.0), dict(ftg_min_free_m=9.0), dict(ftg_pursuit_max_dist_m=0.1)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % bad)
+    fp = ftg_params(validate(dict(mode='ftg')))
+    assert (fp.no_return_free, fp.steer_mode, fp.lidar_x, fp.wheelbase) == (False, 'pursuit', LIDAR_X_M, WHEELBASE_M)
+    W = 1.1
+    corr = np.array(poly([(-2.0, W / 2), (10.0, W / 2)]) + poly([(-2.0, -W / 2), (10.0, -W / 2)]) +
+                    poly([(10.0, -W / 2), (10.0, W / 2)]))
+    for k in (0, 1, 3):                     # LakiBeam silent beams straight ahead (review W1, 5 Dec)
+        sc = raycast(corr, (0.0, 0.0, 0.0))
+        a0 = sc.angle_min + sc.angle_increment * np.arange(len(sc.ranges))
+        i = int(np.argmin(np.abs(a0)))
+        rr = list(sc.ranges)
+        rr[i:i + k] = [math.inf] * k
+        sc.ranges = rr
+        o = Driver(dict(mode='ftg')).decide(sc, 0.0, 'AUTO_ACTIVE')
+        assert abs(o['steer']) < 0.03 and o['selection'] == 'GUARD_PASS' and o['stop'] is None, (k, o)
+        rows.append('ftg straight centred, %d silent beams ahead: %+.3f' % (k, o['steer']))
+    segs, off = oval()
+    o = Driver(dict(mode='ftg')).decide(raycast(segs, (3.2, 0.0, 0.1)), 0.0, 'AUTO_ACTIVE')
+    mo = raycast(segs, (3.2, 0.0, 0.1))
+    mo.ranges = [mo.ranges[0]] + mo.ranges[:0:-1]
+    om = Driver(dict(mode='ftg')).decide(mo, 0.0, 'AUTO_ACTIVE')
+    assert o['steer'] > 0.08 and om['steer'] < -0.08, (o, om)
+    rows.append('ftg corner R1.2 entry: left %+.3f / right (mirror) %+.3f' % (o['steer'], om['steer']))
+    dead = np.vstack([corr, np.array(poly([(LIDAR_X_M + 0.9, -W / 2), (LIDAR_X_M + 0.9, W / 2)]))])
+    d = Driver(dict(mode='ftg'))
+    o = d.decide(raycast(dead, (0.0, 0.0, 0.0)), 1.0, 'AUTO_ACTIVE')
+    assert o['latch'] in ('DEAD_END', 'NO_GAP') and o['speed'] == 0.0, o
+    o = d.decide(raycast(corr, (0.0, 0.0, 0.0)), 1.1, 'AUTO_ACTIVE')
+    assert o['latch'] is not None and o['speed'] == 0.0, o
+    rows.append('ftg wall 0.9 m ahead: %s, latched until re-arm' % d.latch)
+    o = Driver(dict(mode='ftg')).decide(raycast(np.zeros((0, 4)), (0, 0, 0)), 0.2, 'AUTO_ACTIVE')
+    assert o['latch'] == 'NO_GAP' and o['speed'] == 0.0, o
+    lap = 2 * 3.0 + 2 * math.pi * 1.2
+    for v in (0.3, 0.5, 0.7, 1.0):
+        for mirror in (False, True):
+            worst, s, stop, last = simulate(Driver(dict(mode='ftg', speed_mps=v)), segs, off, (0.5, 0.0, 0.0), lap,
+                                            dt=0.05, mirror=mirror, delay_steps=3)
+            assert stop is None and s >= lap - 0.05 and worst < 0.25, (v, mirror, stop, s, worst)
+            rows.append('ftg lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
+                v, 'clockwise' if mirror else 'counter-clockwise', worst))
+    return rows
+
+
 def main_node():
     import rclpy
     from ackermann_msgs.msg import AckermannDriveStamped
@@ -925,7 +1021,7 @@ def main():
         ap = argparse.ArgumentParser()
         ap.add_argument('--replay', required=True)
         ap.add_argument('--out')
-        ap.add_argument('--mode', choices=['wall', 'gap'])
+        ap.add_argument('--mode', choices=['wall', 'gap', 'ftg'])
         ap.add_argument('--every', type=int, default=1, help='use every Nth scan (default all)')
         ap.add_argument('--set', action='append', metavar='K=V', help='driver parameter for this replay (repeatable)')
         ap.add_argument('--far-wall-m', type=float, default=1.5,
