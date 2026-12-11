@@ -29,7 +29,7 @@ mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>
 its /pure_pursuit/status carries the same speed_param / limits, so the same checks apply (speed_param = speed_mps, or
 v_max_mps with speed_profile). Evidence folder <stamp>_auto_pp_v<speed>_...; the bag adds /pure_pursuit/status,
 /pure_pursuit/xte and /amcl_shadow/pose.
-  python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
+  python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit|behavior]
   python3 auto_supervisor.py --self-test
 """
 import argparse
@@ -61,7 +61,11 @@ DRIVERS = dict(reactive=dict(status='/reactive_driver/status', node='reactive_dr
                              tag='auto_reactive', script='reactive_driver.py', bag=[]),
                pure_pursuit=dict(status='/pure_pursuit/status', node='pure_pursuit_driver',
                                  module='pure_pursuit_driver', tag='auto_pp', script='pure_pursuit_driver.py',
-                                 bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']))
+                                 bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']),
+               # 9 Dec (Ahmad, laptop patch for Moatasem / Zaid): --driver behavior = behavior_driver.py
+               behavior=dict(status='/behavior_driver/status', node='behavior_driver', module='behavior_driver',
+                             tag='auto_behavior', script='behavior_driver.py',
+                             bag=['/behavior_driver/status', '/amcl_shadow/pose']))
 
 
 class AutoHold:
@@ -286,6 +290,10 @@ def self_test():
     ok = dict(method='brake')
     assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0) == []
     assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0, driver='pure_pursuit') == []   # 6 Dec
+    assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0, driver='behavior') == []       # 9 Dec
+    assert 'start behavior_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0,
+                                                       driver='behavior')[0]
+    assert DRIVERS['behavior']['tag'] == 'auto_behavior' and '/behavior_driver/status' in DRIVERS['behavior']['bag']
     assert 'start pure_pursuit_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0,
                                                            driver='pure_pursuit')[0]
     assert 'start reactive_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0)[0]
@@ -574,7 +582,8 @@ def main():
     ap.add_argument('--out-root')
     ap.add_argument('--note', default='')
     ap.add_argument('--driver', choices=sorted(DRIVERS), default='reactive',
-                    help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); default reactive')
+                    help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); 9 Dec: behavior = '
+                         'behavior_driver.py (/behavior_driver/status); default reactive')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
