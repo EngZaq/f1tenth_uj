@@ -28,6 +28,20 @@ Per tick (publish_hz, default 20 Hz >= the 10 Hz rule for the 250 ms VESC timeou
    the mux leaves AUTO_ACTIVE (operator re-arms). A scan older than scan_ttl_s = speed 0 (SCAN_STALE).
 Status: /reactive_driver/status (JSON String): mode, mux mode, desired / commanded steer, selection, guard reason,
 wall fits, latch.
+11 Dec (10 Dec: wall-follower sway ~1 Hz at 1.0 m/s; steering delay chain 0.15-0.35 s; the 20 Hz timer added up to
+50 ms between a scan and its command):
+  compute_on_scan (default true): decide and publish in every /scan callback (30 Hz); the publish_hz timer stays as a
+    watchdog and publishes only when nothing went out for 1 / publish_hz (scans stopped: a command still leaves at
+    least every 0.1 s; SCAN_STALE after scan_ttl_s as before). false = the timer-only 20 Hz driver as before.
+    Latches, ramp and TTLs are time-based and unchanged; mode gap (and ftg) take the same path.
+  steer_delay_s (default 0.0 = off): before deciding, the scan is moved into the frame of the car v x delay ahead
+    along its current curvature (v = the last commanded speed, curvature = tan(last commanded steer) / wheelbase);
+    the steering is decided on that scan. The swept-path check still runs on the REAL scan (the mux's view).
+  steer_damping (default 0.0 = off): first-order filter (time constant, s) on the steering after the rate limit;
+    a ramp input lags by exactly steer_damping, a step reaches 63 % after it.
+  Sim (oval R 1.2, lane 1.1, 1.0 m/s, lookahead 0.8, steering 0.35 s late): no compensation DEAD_END both ways;
+  steer_delay_s 0.25 max |offset| 0.099 m; damping 0.05 / 0.10 alone still DEAD_END (it adds lag, 0.05 / 0.10 s).
+  Measured (steer_delay.py, 10 Dec): driver command -> yaw 0.19 s (151120, reactive) / 0.26 s (155250, PP).
 
   python3 reactive_driver.py [--ros-args -p mode:=gap -p speed_mps:=0.3 ...]       node (with the AUTO stack)
   python3 reactive_driver.py --replay <run folder> [--out DIR] [--mode wall|gap]  what it would have commanded on a
@@ -67,6 +81,7 @@ DEFAULTS = dict(
     lookahead_gain_s=0.0, lookahead_v0_mps=0.5, lookahead_max_m=1.6,
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
+    compute_on_scan=True, steer_delay_s=0.0, steer_damping=0.0,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
 )
 LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
@@ -96,6 +111,13 @@ def validate(p):
         q[k] = v
     if not isinstance(q['adaptive_lane'], bool):
         raise ValueError('adaptive_lane must be true or false, got %r' % (q['adaptive_lane'],))
+    if not isinstance(q['compute_on_scan'], bool):
+        raise ValueError('compute_on_scan must be true or false, got %r' % (q['compute_on_scan'],))
+    for k, hi in (('steer_delay_s', 0.6), ('steer_damping', 1.0)):          # 11 Dec, 0 = off
+        v = float(q[k])
+        if not (math.isfinite(v) and 0.0 <= v <= hi):
+            raise ValueError('%s %r outside [0, %g]' % (k, q[k], hi))
+        q[k] = v
     # 10 Dec (opt-in, default gain 0 = the fixed lookahead_m exactly as before): wall-mode lookahead grows with the
     # driver's own commanded speed: L = min(lookahead_max_m, lookahead_m + lookahead_gain_s * max(0, v - lookahead_v0_mps))
     for k, lo, hi in (('lookahead_gain_s', 0.0, 3.0), ('lookahead_v0_mps', 0.0, SPEED_CEILING),
@@ -234,6 +256,52 @@ def gap_desired(a, r, p):
                                      target_deg=round(math.degrees(aa[k]), 1), nearest_m=round(d0, 3))
 
 
+def arc_motion(v, steer, tau):
+    """rear-axle motion over tau s at speed v on the curvature tan(steer) / wheelbase -> (dx, dy, dth) base frame"""
+    ds = v * tau
+    k = math.tan(steer) / WHEELBASE_M
+    dth = k * ds
+    if abs(k) < 1e-6:
+        return ds, 0.0, dth
+    return math.sin(dth) / k, (1.0 - math.cos(dth)) / k, dth
+
+
+def project_scan(a, r, motion, grid=None, fill_max=3):
+    """11 Dec steer_delay_s: (angles, ranges) of the laser -> the same returns seen from the car moved by motion
+    (dx, dy, dth, base frame). grid None -> per-return arrays (any order; wall mode fits points). grid = (angle_min,
+    increment, n) -> re-binned to the beam grid (nearest return per beam, no return = inf; runs of <= fill_max empty
+    beams between two returns interpolated: moving toward a wall spreads its returns over more beams)."""
+    dx, dy, dth = motion
+    fin = np.isfinite(r)
+    rf = np.where(fin, r, 0.0)
+    px, py = LIDAR_X_M + rf * np.cos(a) - dx, rf * np.sin(a) - dy
+    c, s_ = math.cos(dth), math.sin(dth)
+    qx, qy = c * px + s_ * py - LIDAR_X_M, -s_ * px + c * py
+    a2 = np.where(fin, np.arctan2(qy, qx), a)
+    r2 = np.where(fin, np.hypot(qx, qy), np.inf)
+    if grid is None:
+        return a2, r2
+    a0, inc, n = grid
+    idx = np.round(np.mod(a2[fin] - a0, 2 * math.pi) / inc).astype(int)
+    keep = idx < n
+    out = np.full(n, np.inf)
+    np.minimum.at(out, idx[keep], r2[fin][keep])
+    if fill_max > 0:
+        f = np.isfinite(out)
+        i = 0
+        while i < n:
+            if f[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and not f[j]:
+                j += 1
+            if 0 < i and j < n and j - i <= fill_max:
+                out[i:j] = np.interp(np.arange(i, j), [i - 1, j], [out[i - 1], out[j]])
+            i = j
+    return a0 + inc * np.arange(n), out
+
+
 def clamp(d, p):
     return max(-p.max_steer_right_rad, min(p.max_steer_left_rad, d))
 
@@ -280,7 +348,9 @@ class Driver:
         self.latch = None
         self.active_since = None
         self.lane_est = None          # adaptive_lane: smoothed live lane width (m), None until both walls seen
-        self.v_cmd = 0.0              # last commanded speed (lookahead_gain_s)
+        self.v_cmd = 0.0              # last commanded speed (lookahead_gain_s, steer_delay_s)
+        self.steer_cmd = 0.0          # 11 Dec: last commanded steer (steer_delay_s curvature)
+        self.damped = None            # 11 Dec: steer_damping filter state
 
     def lookahead(self):
         """wall-mode lookahead for this tick: lookahead_m, or with lookahead_gain_s > 0 the speed-dependent one"""
@@ -292,6 +362,10 @@ class Driver:
     def decide(self, scan, now, mux_mode=None, mux_fresh=True):
         p = self.p
         a, r = scan_arrays(scan)
+        proj = None
+        if p.steer_delay_s > 0 and self.v_cmd > 0:          # 11 Dec: decide where the car will be when it steers
+            proj = arc_motion(self.v_cmd, self.steer_cmd, p.steer_delay_s)
+            a, r = project_scan(a, r, proj, None if p.mode == 'wall' else (a[0], float(scan.angle_increment), a.size))
         if p.mode == 'wall':
             half = 0.5 * self.lane_est if p.adaptive_lane and self.lane_est is not None else None
             pw = p if p.lookahead_gain_s <= 0 else SimpleNamespace(**dict(vars(p), lookahead_m=self.lookahead()))
@@ -312,7 +386,12 @@ class Driver:
         d_raw = self.prev if d_raw is None else d_raw
         step = p.steer_rate_rad_s * dt if dt > 0 else float('inf')
         d0 = clamp(self.prev + max(-step, min(step, d_raw - self.prev)), p)
-        steer, sel, g, checks = select(scan, p.speed_mps, d0, p)
+        dsel = d0
+        if p.steer_damping > 0:                              # 11 Dec: first-order filter after the rate limit
+            self.damped = d0 if (self.damped is None or dt <= 0) else \
+                self.damped + (d0 - self.damped) * dt / (p.steer_damping + dt)
+            dsel = clamp(self.damped, p)
+        steer, sel, g, checks = select(scan, p.speed_mps, dsel, p)
         steer = clamp(steer, p)
         if sel == 'DEAD_END':
             stop = 'DEAD_END'
@@ -329,6 +408,11 @@ class Driver:
         else:
             speed = min(p.speed_mps, p.accel_mps2 * (now - self.active_since))
         self.v_cmd = speed
+        self.steer_cmd = steer
+        if proj is not None:
+            info['projected'] = [round(proj[0], 3), round(proj[1], 3), round(proj[2], 4)]
+        if p.steer_damping > 0:
+            info['damped'] = round(dsel, 4)
         return dict(speed=speed, steer=steer, desired=d0, raw=d_raw, selection=sel, stop=stop, latch=self.latch,
                     guard=g.get('reason'), guard_checks=checks, info=info, active=active)
 
@@ -532,6 +616,7 @@ def self_test():
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
     rows += adaptive_lane_test()
     rows += lookahead_gain_test(segs, off, lap)
+    rows += steer_response_test(segs, off, lap)
     assert node_args_problem([]) is None and node_args_problem(['--ros-args', '-p', 'speed_mps:=0.5']) is None
     assert node_args_problem(['--help']) == 'help' and node_args_problem(['-h', '--ros-args']) == 'help'
     assert 'not started' in node_args_problem(['--mode', 'gap']) and 'not started' in node_args_problem(['x'])
@@ -545,7 +630,97 @@ def self_test():
           'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes; '
           'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
           '(%.0f s); adaptive_lane (default off; lanes 1.2 / 1.8 / 2.5 m losing one wall, a bend with only the '
-          'inner wall, the estimate through both bends). No ROS node started.' % (time.monotonic() - t0))
+          'inner wall, the estimate through both bends); steer response (compute_on_scan watchdog, steer_delay_s '
+          'projection, steer_damping first order; defaults = the old output; 1.0 m/s laps with the steering 0.35 s '
+          'late dead-end without steer_delay_s and pass with 0.25). No ROS node started.' % (time.monotonic() - t0))
+
+
+def steer_response_test(segs, off, lap):
+    """11 Dec: compute_on_scan watchdog, steer_delay_s (scan projected v * delay ahead), steer_damping (lag = tau);
+    defaults (0 / 0) = the old output exactly; laps at 1.0 m/s with the steering 0.35 s late (the measured 10 Dec
+    delay) dead-end without steer_delay_s and pass with 0.25"""
+    rows = []
+    p0 = validate({})
+    assert p0.compute_on_scan is True and p0.steer_delay_s == 0.0 and p0.steer_damping == 0.0
+    for bad in (dict(compute_on_scan=1), dict(compute_on_scan='true'), dict(steer_delay_s=-0.1),
+                dict(steer_delay_s=0.7), dict(steer_damping=-0.01), dict(steer_damping=1.5)):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % bad)
+        except ValueError:
+            pass
+    # watchdog: on-scan publishing -> the timer publishes only after 1 / publish_hz without a command
+    hz = p0.publish_hz
+    assert watchdog_due(p0, None, 5.0) and not watchdog_due(p0, 5.0, 5.0 + 0.5 / hz)
+    assert watchdog_due(p0, 5.0, 5.0 + 1.0 / hz) and watchdog_due(validate(dict(compute_on_scan=False)), 5.0, 5.0)
+    # arc motion: straight, and a quarter circle on the curvature of the steer
+    assert arc_motion(1.0, 0.0, 0.25) == (0.25, 0.0, 0.0)
+    st = 0.3
+    R = WHEELBASE_M / math.tan(st)
+    dx, dy, dth = arc_motion(1.0, st, R * math.pi / 2)
+    assert abs(dx - R) < 1e-9 and abs(dy - R) < 1e-9 and abs(dth - math.pi / 2) < 1e-9, (dx, dy, dth, R)
+    # projection: zero motion = identity (both forms); 0.5 m forward toward a wall 2 m ahead -> 1.5 m
+    W = 1.1
+    corr = np.array(poly([(-2.0, W / 2), (40.0, W / 2)]) + poly([(-2.0, -W / 2), (40.0, -W / 2)]))
+    sc = raycast(corr, (0.0, 0.1, 0.05))
+    a, r = scan_arrays(sc)
+    a2, r2 = project_scan(a, r, (0.0, 0.0, 0.0))
+    assert np.allclose(a2[np.isfinite(r)], a[np.isfinite(r)]) and np.allclose(r2[np.isfinite(r)], r[np.isfinite(r)])
+    a3, r3 = project_scan(a, r, (0.0, 0.0, 0.0), (a[0], float(sc.angle_increment), a.size))
+    assert np.allclose(a3, a) and np.allclose(r3[np.isfinite(r)], r[np.isfinite(r)])
+    wall = np.array(poly([(2.0 + LIDAR_X_M, -3.0), (2.0 + LIDAR_X_M, 3.0)]))
+    a, r = scan_arrays(raycast(wall, (0.0, 0.0, 0.0)))
+    k = int(np.argmin(np.abs(a)))
+    a4, r4 = project_scan(a, r, (0.5, 0.0, 0.0), (a[0], float(sc.angle_increment), a.size))
+    assert abs(r[k] - 2.0) < 1e-6 and abs(r4[k] - 1.5) < 1e-3, (r[k], r4[k])
+    # defaults = the old output exactly; steer_delay_s only acts once the car moves
+    d0, d1 = Driver({}), Driver(dict(steer_delay_s=0.0, steer_damping=0.0, compute_on_scan=False))
+    dp = Driver(dict(steer_delay_s=0.25))
+    for t in (0.0, 0.05, 0.1, 0.5, 1.0):
+        sc = raycast(corr, (0.0, -0.1, 0.05))
+        o0, o1, op = d0.decide(sc, t, 'AUTO_ACTIVE'), d1.decide(sc, t, 'AUTO_ACTIVE'), dp.decide(sc, t, 'AUTO_ACTIVE')
+        assert o0['steer'] == o1['steer'] and o0['speed'] == o1['speed'], (o0, o1)
+        assert 'projected' not in o0['info'] and 'damped' not in o0['info']
+        assert ('projected' in op['info']) == (t > 0.05), (t, op['info'])   # v_cmd of the last tick > 0
+    # damping: a first-order filter after the rate limit: a step reaches 1 - (tau / (tau + dt))^n after n ticks;
+    # on a ramp this filter lags by exactly tau (y_k = (tau y_k-1 + dt x_k) / (tau + dt))
+    tau, dt = 0.1, 0.05
+    sa, sb = raycast(corr, (0.0, 0.0, 0.0)), raycast(corr, (0.0, -0.2, 0.1))
+    ref = Driver(dict(steer_rate_rad_s=10.0))
+    dd = Driver(dict(steer_damping=tau, steer_rate_rad_s=10.0))
+    ref.decide(sa, 0.0)
+    dd.decide(sa, 0.0)
+    for n in range(1, 8):
+        x = ref.decide(sb, n * dt)['desired']
+        o = dd.decide(sb, n * dt)
+        y0 = dd.damped
+        want = x * (1.0 - (tau / (tau + dt)) ** n)
+        assert abs(o['info']['damped'] - y0) < 1e-4, (o['info'], y0)
+    step_err = abs(y0 - want) if abs(x) > 0.05 else None
+    assert step_err is not None and step_err < 0.02, (x, y0, want)
+    # closed loop, 1.0 m/s, steering 0.35 s late (oval R 1.2, lane 1.1 m)
+    P = dict(speed_mps=1.0, lookahead_m=0.8)
+    res = {}
+    for prm in (dict(), dict(steer_delay_s=0.25)):
+        for mirror in (False, True):
+            worst, s, stop, last = simulate(Driver(dict(P, **prm)), segs, off, (0.5, 0.0, 0.0), lap, dt=0.05,
+                                            mirror=mirror, delay_steps=7)
+            res[(bool(prm), mirror)] = (worst, s, stop)
+    for mirror in (False, True):
+        worst, s, stop = res[(False, mirror)]
+        assert stop is not None or worst > 0.2, ('0.35 s late without steer_delay_s should fail', mirror, worst, stop)
+        worst, s, stop = res[(True, mirror)]
+        assert stop is None and s >= lap - 0.05 and worst < 0.15, (mirror, worst, s, stop)
+    worst, s, stop, last = simulate(Driver(dict(P, steer_delay_s=0.25)), segs, off, (0.5, 0.0, 0.0), lap, dt=0.05,
+                                    delay_steps=3)
+    assert stop is None and s >= lap - 0.05 and worst < 0.15, (worst, s, stop)
+    rows.append('steer response: defaults identical to the old output; watchdog 1 / publish_hz; projection identity '
+                '/ wall 2.0 -> 1.5 m; damping step = first order tau 0.1 (err %.4f rad; ramp lag = tau); lap 1.0 m/s, steering 0.35 s late: no '
+                'compensation ccw %s / cw %s, steer_delay_s 0.25 ccw %.3f / cw %.3f m; 0.15 s late with 0.25: %.3f m'
+                % (step_err, res[(False, False)][2] or '%.3f m' % res[(False, False)][0],
+                   res[(False, True)][2] or '%.3f m' % res[(False, True)][0],
+                   res[(True, False)][0], res[(True, True)][0], worst))
+    return rows
 
 
 def lookahead_gain_test(segs, off, lap):
@@ -830,6 +1005,12 @@ def replay(folder, out, mode=None, every=1, sets=None, far_wall_m=1.5):
 
 # ---------------------------------------------------------------- ROS node
 
+def watchdog_due(p, last_pub, now):
+    """11 Dec: the publish_hz timer publishes when compute_on_scan is off (as before), or when nothing went out for
+    1 / publish_hz (scans stopped): with the timer at publish_hz the gap between commands stays <= 2 / publish_hz"""
+    return (not p.compute_on_scan) or last_pub is None or now - last_pub >= 1.0 / p.publish_hz - 1e-3
+
+
 def main_node():
     import rclpy
     from ackermann_msgs.msg import AckermannDriveStamped
@@ -853,23 +1034,32 @@ def main_node():
                     vals[k] = float(vals[k])
             self.drv = Driver(vals)
             self.scan, self.scan_at, self.mux, self.mux_at = None, None, None, None
+            self.last_pub = None
             self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
             self.st_pub = self.create_publisher(String, '/reactive_driver/status', 10)
             self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
             self.create_subscription(String, '/control/status', self.on_status, 10)
-            self.create_timer(1.0 / self.drv.p.publish_hz, self.tick)
+            self.create_timer(1.0 / self.drv.p.publish_hz, self.on_timer)
             self.get_logger().warn(
                 'reactive_driver %s -> /exploration/drive at %.0f Hz: %.2f m/s in AUTO_ACTIVE only, steering left '
                 '%.3f / right %.3f rad, lane %.2f m, wall distance %.2f m, lookahead %.2f m, side-wall limit %.0f deg, '
-                'adaptive lane %s. '
+                'adaptive lane %s; %s; steer_delay_s %.2f, steer_damping %.2f s. '
                 'Not a safety system: the mux gates, the PS4 hold and the physical cutoff stay in charge.' % (
                     self.drv.p.mode, self.drv.p.publish_hz, self.drv.p.speed_mps, self.drv.p.max_steer_left_rad,
                     self.drv.p.max_steer_right_rad, self.drv.p.lane_width_m, self.drv.p.wall_distance_m,
                     self.drv.p.lookahead_m, self.drv.p.side_wall_max_angle_deg,
-                    'ON (alpha %.2f)' % self.drv.p.adaptive_lane_alpha if self.drv.p.adaptive_lane else 'off'))
+                    'ON (alpha %.2f)' % self.drv.p.adaptive_lane_alpha if self.drv.p.adaptive_lane else 'off',
+                    'decides on every scan (timer = watchdog)' if self.drv.p.compute_on_scan else 'timer only',
+                    self.drv.p.steer_delay_s, self.drv.p.steer_damping))
 
         def on_scan(self, msg):
             self.scan, self.scan_at = msg, time.monotonic()
+            if self.drv.p.compute_on_scan:               # 11 Dec: decide + publish on every scan
+                self.tick()
+
+        def on_timer(self):
+            if watchdog_due(self.drv.p, self.last_pub, time.monotonic()):
+                self.tick()
 
         def on_status(self, msg):
             try:
@@ -895,6 +1085,7 @@ def main_node():
             out.drive.speed = float(st['speed'])
             out.drive.steering_angle = float(st['steer'])
             self.pub.publish(out)
+            self.last_pub = now
             st.update(mux_mode=mux_mode, mux_fresh=fresh, mode=self.drv.p.mode, speed_param=self.drv.p.speed_mps,
                       limits=[self.drv.p.max_steer_left_rad, -self.drv.p.max_steer_right_rad])
             self.st_pub.publish(String(data=json.dumps(st, default=str)))

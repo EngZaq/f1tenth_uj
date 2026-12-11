@@ -34,6 +34,10 @@ false = the 6 Dec rule (age from the AMCL stamp only). The AMCL pose subscriptio
 (depth 1), matching what amcl offers on /amcl_shadow/pose (6 Dec bag metadata), so PP gets the latched pose when it
 starts after AMCL (6 Dec 155059: NO_POSE for the whole run); a pose that arrives before the odometry TF is kept and
 retried every tick.
+11 Dec steer_delay_s (default 0.0 = off): the steering acts 0.15-0.35 s after the pose it was computed from (10 Dec
+measure). With steer_delay_s > 0 the pose is first moved v x steer_delay_s ahead along the current curvature
+(tan(last commanded steer) / wheelbase, v = the measured speed); the target and the steering are computed from that
+pose. The stop checks (XTE, heading, ages) stay on the measured pose.
 Debug: /pure_pursuit/status (JSON), /pure_pursuit/lookahead (PointStamped), /pure_pursuit/xte (Float32),
 /pure_pursuit/lookahead_m (Float32), /pure_pursuit/target_speed (Float32), /pure_pursuit/path (nav_msgs/Path, latched).
 
@@ -69,7 +73,7 @@ DEFAULTS = dict(
     lookahead_base_m=0.3, lookahead_gain_s=0.5, lookahead_min_m=0.6, lookahead_max_m=1.6,
     max_pose_age_s=0.2, max_xte_m=0.4, max_heading_err_deg=35.0, max_xy_std_m=0.20, max_yaw_std_deg=10.0,
     max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
-    amcl_age_from_motion_start=True,
+    amcl_age_from_motion_start=True, steer_delay_s=0.0,
 )
 MOVING_MPS = 0.1         # |v| above this = moving (the AMCL_STALE check counts only then)
 STAND_RESET_S = 0.5      # |v| <= MOVING_MPS this long ends a motion; the next motion restarts the AMCL age clock
@@ -93,6 +97,10 @@ def validate(p):
         if not (math.isfinite(v) and (lo < v <= hi or (v == 0.0 and k in ('lookahead_base_m', 'lookahead_gain_s')))):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    v = float(q['steer_delay_s'])                                          # 11 Dec, 0 = off
+    if not (math.isfinite(v) and 0.0 <= v <= 0.6):
+        raise ValueError('steer_delay_s %r outside [0, 0.6]' % (q['steer_delay_s'],))
+    q['steer_delay_s'] = v
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
     for k in ('speed_profile', 'amcl_age_from_motion_start'):
@@ -103,6 +111,20 @@ def validate(p):
 
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def project_pose(pose, v, steer, tau, wheelbase):
+    """11 Dec steer_delay_s: the pose after tau s at speed v on the curvature tan(steer) / wheelbase (rear axle)"""
+    x, y, th = pose
+    ds = v * tau
+    k = math.tan(steer) / wheelbase
+    dth = k * ds
+    if abs(k) < 1e-6:
+        dx, dy = ds, 0.0
+    else:
+        dx, dy = math.sin(dth) / k, (1.0 - math.cos(dth)) / k
+    c, s = math.cos(th), math.sin(th)
+    return x + c * dx - s * dy, y + s * dx + c * dy, wrap(th + dth)
 
 
 # ---------------------------------------------------------------- path + speed profile (pure)
@@ -189,6 +211,7 @@ class Tracker:
                                            if self.p.speed_profile else (None, None))
         self.events = {}
         self.moving_since, self.stand_since = None, None
+        self.last_steer = 0.0                       # 11 Dec: curvature for steer_delay_s
 
     def motion_age(self, v, now):
         """seconds since the current motion started (None while standing); a motion ends only after STAND_RESET_S
@@ -268,6 +291,12 @@ class Tracker:
         herr = wrap(th - P['yaw'][k])
         v = abs(v_meas) if v_meas is not None else 0.0
         Ld = min(p.lookahead_max_m, max(p.lookahead_min_m, p.lookahead_base_m + p.lookahead_gain_s * v))
+        proj = None
+        if p.steer_delay_s > 0 and v > 0:            # 11 Dec: steer from where the car will be when it acts
+            proj = project_pose((x, y, th), v, self.last_steer, p.steer_delay_s, self.L)
+            x, y, th = proj
+            k_meas, k = k, self.nearest(x, y)
+            self.idx = k_meas                        # progress keeps following the measured pose
         tx, ty = self.target(k, Ld)
         dx, dy = tx - x, ty - y
         c, s = math.cos(th), math.sin(th)
@@ -276,6 +305,9 @@ class Tracker:
         alpha = math.atan2(ly, lx)
         steer = math.atan2(2.0 * self.L * math.sin(alpha), d)
         steer = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, steer))
+        self.last_steer = steer
+        if proj is not None:
+            k = k_meas
         v_target = float(self.profile[k]) if self.profile is not None else p.speed_mps
         if amcl_age is not None and p.amcl_age_from_motion_start and m_age is not None:
             amcl_age = min(amcl_age, m_age)
@@ -288,7 +320,7 @@ class Tracker:
         speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
         return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
                     xte=xte, heading_err=herr, Ld=Ld, target=(tx, ty), v_target=v_target, idx=k, active=active,
-                    amcl_age_eff=amcl_age)
+                    amcl_age_eff=amcl_age, projected=None if proj is None else [round(q, 4) for q in proj])
 
     def log_events(self, reason, log, now=None):
         """log each stop reason once when it starts and once when it clears"""
@@ -415,6 +447,16 @@ def test_paths(path=None):
     if path is not None:
         out['path'] = path
     return out
+
+
+def oval_path(S, R, ds=0.05):
+    """closed oval (self-test, 11 Dec): straights S m, bends of radius R m, counter-clockwise"""
+    pts = [(x, 0.0) for x in np.arange(0.0, S, ds)]
+    pts += [(S + R * math.sin(a), R - R * math.cos(a)) for a in np.arange(0.0, math.pi, ds / R)]
+    pts += [(x, 2 * R) for x in np.arange(S, 0.0, -ds)]
+    pts += [(-R * math.sin(a), R + R * math.cos(a)) for a in np.arange(0.0, math.pi, ds / R)]
+    p = np.array(pts)
+    return make_path(p[:, 0], p[:, 1])
 
 
 def sim_report(path_csv, out_dir):
@@ -714,6 +756,38 @@ def self_test():
     tr = Tracker(paths['circle_R1.5'], {}, wheelbase)
     r = tr.step((0.0, -0.3, -0.5), 0.0, 0.0)
     assert abs(r['steer'] - 0.349) < 1e-12, r['steer']
+    # 11 Dec: steer_delay_s (default 0 = the old output); oval R 1.0 m (the 10 Dec line's tightest ~1.0 m) at 1.0 m/s
+    for bad in (-0.1, 0.7, float('nan')):
+        try:
+            validate(dict(steer_delay_s=bad))
+            raise AssertionError('steer_delay_s %r accepted' % bad)
+        except ValueError:
+            pass
+    assert validate({}).steer_delay_s == 0.0
+    assert np.allclose(project_pose((1.0, 2.0, 0.3), 1.0, 0.2, 0.0, wheelbase), (1.0, 2.0, 0.3), atol=1e-12)
+    q = project_pose((0.0, 0.0, 0.0), 1.0, 0.0, 0.25, wheelbase)
+    assert abs(q[0] - 0.25) < 1e-12 and abs(q[1]) < 1e-12 and q[2] == 0.0, q
+    Rt = wheelbase / math.tan(0.3)
+    q = project_pose((0.0, 0.0, 0.0), 1.0, 0.3, Rt * math.pi / 2, wheelbase)
+    assert abs(q[0] - Rt) < 1e-9 and abs(q[1] - Rt) < 1e-9 and abs(q[2] - math.pi / 2) < 1e-9, (q, Rt)
+    ta, tb = Tracker(paths['circle_R1.5'], {}, wheelbase), Tracker(paths['circle_R1.5'], dict(steer_delay_s=0.0),
+                                                                     wheelbase)
+    tc = Tracker(paths['circle_R1.5'], dict(steer_delay_s=0.25), wheelbase)
+    for i, pose in enumerate(((0.0, 0.05, 0.02), (0.1, 0.06, 0.08), (0.2, 0.06, 0.15))):
+        ra, rb, rc = ta.step(pose, 0.7, 0.05 * i), tb.step(pose, 0.7, 0.05 * i), tc.step(pose, 0.7, 0.05 * i)
+        assert ra['steer'] == rb['steer'] and ra.get('projected') is None and rc.get('projected') is not None
+        assert rc['xte'] == ra['xte'], (ra, rc)                    # XTE / heading checks stay on the measured pose
+    ov = oval_path(3.0, 1.0)
+    dl = {}
+    for plant, comp in ((0.15, 0.0), (0.35, 0.0), (0.35, 0.25)):
+        o, _ = simulate(ov, dict(speed_mps=1.0, steer_delay_s=comp), wheelbase, laps=2.0, steer_delay_s=plant)
+        dl[(plant, comp)] = metrics(o, dict(DEFAULTS, speed_mps=1.0))
+    m = dl[(0.15, 0.0)]
+    assert m['xte_rms'] <= 0.08 and m['xte_max'] <= 0.2 and m['clamp_s'] <= 0.5, m
+    m = dl[(0.35, 0.0)]
+    assert m['xte_max'] > 0.2 or m['clamp_s'] > 0.5, ('0.35 s late without compensation should fail the bounds', m)
+    m = dl[(0.35, 0.25)]
+    assert m['xte_rms'] <= 0.05 and m['xte_max'] <= 0.12 and m['clamp_s'] == 0.0, m
     # 6 Dec: supervisor fields (auto_supervisor --driver pure_pursuit)
     assert supervisor_fields(validate({})) == dict(mode='pure_pursuit', speed_param=0.3, limits=[0.349, -0.315])
     assert supervisor_fields(validate(dict(speed_profile=True, v_max_mps=1.5)))['speed_param'] == 1.5
@@ -724,7 +798,12 @@ def self_test():
           'AMCL stale while moving) logged once per event; AMCL age counted from the motion start (stand 30 s, move: '
           'published 1.0 s, then AMCL_STALE unless updated; 1.0 s from every update while moving; dips < 0.5 s do not '
           'restart it; the 6 Dec rule reproduces the start failure); zero speed unless AUTO_ACTIVE; clamp left 0.349 '
-          '/ right 0.315 rad. No ROS.')
+          '/ right 0.315 rad; steer_delay_s (default 0 = identical steering; projection exact on a line and an arc; '
+          'oval R 1.0 m at 1.0 m/s: steering 0.15 s late XTE RMS %.3f / max %.3f m; 0.35 s late without compensation '
+          'max %.3f m, clamp %.2f s; with steer_delay_s 0.25 RMS %.3f / max %.3f m, clamp %.2f s). No ROS.' % (
+              dl[(0.15, 0.0)]['xte_rms'], dl[(0.15, 0.0)]['xte_max'], dl[(0.35, 0.0)]['xte_max'],
+              dl[(0.35, 0.0)]['clamp_s'], dl[(0.35, 0.25)]['xte_rms'], dl[(0.35, 0.25)]['xte_max'],
+              dl[(0.35, 0.25)]['clamp_s']))
 
 
 # ---------------------------------------------------------------- ROS node
