@@ -9,7 +9,10 @@
 #        domain 89, localhost only; real-time bag play, so this takes about the run's length)
 #     3. map checks (map_checks.py): origin = start pose, lap closure, wall thickness / doubled-wall candidates,
 #        --ref: rigid ICP against a reference map (walls within ~5 cm for the same room)
-#     4. racing line (race_path.py, --start-pose 0 0 0, flag < 0.40 m clearance): minimum wall clearance reported
+#     4. racing line (race_path.py, --start-pose 0 0 0, flag < 0.40 m clearance): minimum wall clearance reported.
+#        11 Dec: race_path --method fit (default). A line still over 85 % of the lock = INFEASIBLE: printed in capitals
+#        with the worst s and %, the csv renamed INFEASIBLE_path_<tag>.csv (session.sh race only takes path_*.csv),
+#        exit 3 before anything is copied.
 #     5. copy final/{clean,path} to the Jetson: ~/f1tenth_hw_evidence/maps_<TAG>/final/ (the maps_20261205 layout;
 #        session.sh race picks the newest maps_*/final)
 #   TAG: default = the run's date (YYYYMMDD). A second map on the same day: --tag 20261210_2 (sorts after).
@@ -23,9 +26,45 @@ LOCAL_EVID="${LOCAL_EVID:-$HOME/Data/real_car_evidence}"
 EXCLUDE='20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/'
 CLEAR_FLAG_M=0.40
 
+infeasible_report() {   # path json -> 0 feasible; else print INFEASIBLE (worst side, s, % of the lock) and return 1
+    python3 - "$1" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+if j.get('feasible'):
+    sys.exit(0)
+w = j.get('worst')
+if not w:                                       # a json from before 11 Dec: the larger share of the lock
+    m = float(j.get('steer_margin') or 0.85)
+    km, kl = j.get('kappa_max') or {}, j.get('kappa_limit') or {}
+    side = max(('left', 'right'), key=lambda k: abs(km.get(k, 0.0)) / (kl.get(k, 1.0) / m))
+    w = dict(side=side, s=None, pct_of_lock=100.0 * abs(km.get(side, 0.0)) / (kl.get(side, 1.0) / m))
+print('\033[31;1mINFEASIBLE RACING LINE: needs %.0f %% of the %s steering lock at s = %s m (limit %.0f %%). '
+      'NOT COPIED TO THE JETSON.\033[0m' % (w['pct_of_lock'], w['side'].upper(),
+                                            '?' if w.get('s') is None else '%.2f' % w['s'],
+                                            100 * float(j.get('steer_margin') or 0.85)))
+sys.exit(1)
+PY
+}
+self_test() {   # no ROS, no Jetson: the INFEASIBLE refusal on a feasible / infeasible / old-format json
+    local td fail=0 out
+    td=$(mktemp -d)
+    echo '{"feasible": true, "steer_margin": 0.85}' > "$td/ok.json"
+    echo '{"feasible": false, "steer_margin": 0.85, "worst": {"side": "right", "s": 16.31, "pct_of_lock": 105.7}}' > "$td/bad.json"
+    echo '{"feasible": false, "steer_margin": 0.85, "kappa_max": {"left": 0.19, "right": 1.324}, "kappa_limit": {"left": 1.1897, "right": 1.0653}}' > "$td/old.json"
+    infeasible_report "$td/ok.json" >/dev/null || { echo "FAIL feasible json refused"; fail=1; }
+    out=$(infeasible_report "$td/bad.json") && { echo "FAIL infeasible json accepted"; fail=1; }
+    [[ "$out" == *"INFEASIBLE RACING LINE: needs 106 % of the RIGHT steering lock at s = 16.31 m (limit 85 %)"* ]] || { echo "FAIL text: $out"; fail=1; }
+    out=$(infeasible_report "$td/old.json") && { echo "FAIL old infeasible json accepted"; fail=1; }
+    [[ "$out" == *"106 % of the RIGHT"* ]] || { echo "FAIL old text: $out"; fail=1; }
+    rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero. No ROS, no Jetson."
+    return $fail
+}
+
 run_arg="" tag="" ref="" to_jetson=1 force=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --self-test) SELF_TEST=1; shift ;;
         --tag) tag="$2"; shift 2 ;;
         --ref) ref="$2"; shift 2 ;;
         --no-jetson) to_jetson=0; shift ;;
@@ -34,6 +73,10 @@ while [ $# -gt 0 ]; do
         *) run_arg="$1"; shift ;;
     esac
 done
+if [ "${SELF_TEST:-0}" = 1 ]; then
+    export PATH=/usr/bin:$PATH
+    self_test; exit $?
+fi
 [ -n "$run_arg" ] || { sed -n '2,20p' "$0"; exit 2; }
 
 # isolated offline ROS (laptop): nothing reaches the car network
@@ -142,6 +185,12 @@ if cl is not None and cl < flag:
     print('FLAG: minimum wall clearance %.3f m < %.2f m (6 Dec: 0.33 m at the west hairpin -> 2 front-scan stops at 1.0 m/s)' % (cl, flag))
 PY
 cp "$FINAL/path/path_$tag.png" "$OUT/" 2>/dev/null
+if ! infeasible_report "$FINAL/path/path_$tag.json"; then
+    mv "$FINAL/path/path_$tag.csv" "$FINAL/path/INFEASIBLE_path_$tag.csv"
+    echo "   the csv is now $FINAL/path/INFEASIBLE_path_$tag.csv: NOT copied, session.sh race will not take it."
+    echo "   Re-drive the lap wider at that corner, or race_path.py --max-move-m / --clear-m by hand (Moatasem's call)."
+    exit 3
+fi
 done_step "4 racing line"
 
 # 5. to the Jetson

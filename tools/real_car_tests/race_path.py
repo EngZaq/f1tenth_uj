@@ -21,7 +21,19 @@ Track-independent, one command:
    vehicle_params: kappa = tan(d) / L) and REPORTED (feasible, kappa_max): the lap was driven by the car, so it is
    feasible by construction; forcing the limit by stiffening shrinks the loop and tightens the corners (6 Dec).
 4. Clearance of every path point to the nearest occupied map cell (min / mean; points under --flag-m are listed).
-Outputs in DIR: path_<tag>.csv (x,y,yaw,s,curvature; map frame, closed: the first point is not repeated),
+11 Dec (10 Dec map: path_20261210 needed 106 % of the right lock at the west corner; the push + widen loop above
+stopped at its 500-iteration cap infeasible, and neither more iterations, widen_max_m 1.0 nor a despecked map made
+it feasible: the local outward widening fights the spline and only moves toward the outer wall). --method fit
+(DEFAULT; --method push = the 6 Dec loop above, unchanged): minimal move from the driven lap. The smoothed lap is
+moved along its normal by offsets n_i inside the corridor [every offset whose point is >= --clear-m from an occupied
+cell (specks removed) and <= --max-move-m from the driven lap], least squares on (n_i + current offset from the lap)
++ smoothness (D2 n) + the linearised curvature (kappa + kappa^2 n + n'') pulled to KAPPA_TARGET x the per-side limit
+at every point that exceeded it; re-linearised FIT_OUTER times. Specks (occupied 8-connected blobs of <= --speck-cells
+cells, default 8) are ignored for the line, the clearance and the wall room, and listed. feasible / worst (side,
+s, % of the lock) in the summary; build_map.sh refuses an infeasible line.
+Outputs in DIR: path_<tag>.csv (x,y,yaw,s,curvature,wall_left_m,wall_right_m; map frame, closed: the first point is
+not repeated; 11 Dec wall_left/right_m = distance along the path normal to the first occupied cell, specks ignored,
+WALL_RAY_MAX_M when nothing within; the first five columns unchanged),
 track_poses.csv (every matched scan pose of the run), path_<tag>.json (summary, start pose = an AMCL seed for a lap
 from the same mark), path_<tag>.png (path on the map, curvature, clearance).
   race_path.py --self-test
@@ -45,6 +57,13 @@ LAP_CLOSE_M = 0.6
 MOVE_MPS = 0.2
 TRUNC_M = 0.25                                # scan residual truncation (outliers: people, doors, glass)
 SIGMA_BEAM_M = 0.05
+SPECK_CELLS = 8                               # 11 Dec: occupied blobs of <= this many cells (8-connected) = specks
+KAPPA_TARGET = 0.95                           # 11 Dec --method fit: pull curvature to this x the margin limit
+FIT_OUTER = 40                                # re-linearisations (each a sparse bounded least squares)
+FIT_W_SMOOTH = 3.0                            # weight of D2 n / ds^2 (offset smoothness; 3.0: dk/ds 1.9 1/m^2 on 10 Dec)
+FIT_W_KAPPA = 30.0                            # weight of the curvature rows (1/m) vs the move rows (m)
+FIT_W_CLEAR = 3.0                             # weight of the pull into the corridor where a point is < clear-m
+WALL_RAY_MAX_M = 10.0                         # wall_left/right_m when no occupied cell within this distance
 
 
 # ---------------------------------------------------------------- map
@@ -110,6 +129,38 @@ class GridMap:
     def cells(self, mask):
         j, i = np.nonzero(mask)
         return self.ox + (i + 0.5) * self.res, self.oy + (j + 0.5) * self.res
+
+    def without(self, mask):
+        """copy with the cells in mask no longer occupied (seen free instead) -> GridMap"""
+        g = GridMap(occ=self.occ & ~mask, res=self.res, origin=(self.ox, self.oy))
+        g.free = self.free | (self.occ & mask)
+        return g
+
+
+def speck_mask(occ, max_cells=SPECK_CELLS):
+    """11 Dec: occupied 8-connected blobs of at most max_cells cells (not connected to any wall) -> (mask, blobs:
+    [(cells, mean row, mean col)]). occ rows/cols as given (callers convert to x, y)."""
+    from scipy import ndimage
+    occ = np.asarray(occ, bool)
+    if max_cells <= 0 or not occ.any():
+        return np.zeros_like(occ), []
+    lab, n = ndimage.label(occ, structure=np.ones((3, 3), int))
+    sizes = np.bincount(lab.ravel(), minlength=n + 1)
+    small = np.nonzero((sizes <= max_cells) & (np.arange(n + 1) > 0))[0]
+    mask = np.isin(lab, small)
+    blobs = []
+    if small.size:
+        cen = ndimage.center_of_mass(occ, lab, small)
+        blobs = [(int(sizes[b]), float(c[0]), float(c[1])) for b, c in zip(small, cen)]
+    return mask, blobs
+
+
+def despeck(gm, max_cells=SPECK_CELLS):
+    """-> (GridMap without specks, [dict(cells, x, y)])"""
+    mask, blobs = speck_mask(gm.occ, max_cells)
+    sp = [dict(cells=c, x=round(gm.ox + (cc + 0.5) * gm.res, 3), y=round(gm.oy + (r + 0.5) * gm.res, 3))
+          for c, r, cc in blobs]
+    return (gm.without(mask) if mask.any() else gm), sp
 
 
 # ---------------------------------------------------------------- scan matching
@@ -326,7 +377,7 @@ def _d2(n):
 
 
 def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, max_shift_m=0.3, max_iter=500,
-               widen=True, widen_max_m=0.6):
+               widen=True, widen_max_m=0.6, method='push'):
     """Lap poses -> closed smooth path: periodic smoothing spline, min |p - t|^2 + lam |D2 p|^2, lam = (smooth_m/ds)^4,
     of the resampled lap (closure gap spread). With gm: the target t of every point closer than clear_des to an
     occupied cell is moved 2 cm per iteration down the distance gradient (at most max_shift_m from the lap), and
@@ -334,7 +385,13 @@ def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45,
     steering limit, the targets (+/- 0.4 m, tapered) move 1 cm per iteration AWAY from the centre of curvature
     (at most widen_max_m from the lap, never closer than clear_des to a wall): the corner gets a larger radius
     (stiffening instead shrinks a hairpin and tightens it). feasible = the limit is met in the end.
-    -> dict(x, y, yaw, s, kappa, gap, iters, feasible, kappa limits, length, max_dev_from_lap_m)"""
+    -> dict(x, y, yaw, s, kappa, gap, iters, feasible, kappa limits, length, max_dev_from_lap_m)
+    11 Dec: method 'fit' = fit_path() (minimal move inside the corridor, curvature constrained; widen_max_m = the
+    largest move from the lap); 'push' (default here, the self-tests' and the 6 Dec behaviour) = the loop below."""
+    if method == 'fit':
+        return fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m)
+    if method != 'push':
+        raise ValueError('method must be fit or push, got %r' % method)
     from scipy.sparse import diags
     from scipy.sparse.linalg import splu
     x0, y0, gap = resample_closed(np.asarray(px, float), np.asarray(py, float), ds)
@@ -390,6 +447,146 @@ def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45,
                 max_dev_from_lap_m=float(np.max(np.hypot(*(np.array(_nearest(x, y, x0, y0)))))))
 
 
+def _smooth_closed(px, py, ds, smooth_m):
+    """resampled lap (closure gap spread) + its periodic smoothing spline -> (x0, y0, gap, x, y)"""
+    from scipy.sparse import diags
+    from scipy.sparse.linalg import splu
+    x0, y0, gap = resample_closed(np.asarray(px, float), np.asarray(py, float), ds)
+    n = x0.size
+    D2 = _d2(n)
+    lu = splu((diags(np.ones(n)) + (smooth_m / ds) ** 4 * (D2.T @ D2)).tocsc())
+    return x0, y0, gap, lu.solve(x0), lu.solve(y0)
+
+
+def corridor(gm, x, y, nx, ny, lap_tree, clear_des, max_move, step=0.01):
+    """per point: the offsets n along (nx, ny) whose point is >= clear_des from an occupied cell and <= max_move from
+    the driven lap (lap_tree) -> (lo, hi, want, blocked):
+      0 feasible     -> [lo, hi] = the contiguous feasible interval around 0, want nan
+      0 infeasible   -> [lo, hi] spans 0 and the feasible interval nearest 0, want = its nearest offset (a soft pull:
+                        hard bounds there forced a jump next to a point that keeps 0 and made the line explode)
+      none feasible  -> lo = hi = 0 (the point stays on the driven lap, where the car did pass), blocked"""
+    offs = np.arange(-(max_move + 0.3), max_move + 0.3 + 1e-9, step)
+    X = x[:, None] + offs[None, :] * nx[:, None]
+    Y = y[:, None] + offs[None, :] * ny[:, None]
+    dl = lap_tree.query(np.c_[X.ravel(), Y.ravel()])[0].reshape(X.shape)
+    c = gm.lookup(X.ravel(), Y.ravel(), cap=50.0)[0].reshape(X.shape) if gm is not None else np.full(X.shape, 50.0)
+    ok = (c >= clear_des) & (dl <= max_move)
+    j0 = int(np.argmin(np.abs(offs)))
+    lo, hi, want = np.zeros(len(x)), np.zeros(len(x)), np.full(len(x), np.nan)
+    for i in range(len(x)):
+        row = ok[i]
+        if not row.any():
+            continue                                             # blocked: lo = hi = 0
+        if row[j0]:
+            m = j0
+        else:
+            k = np.nonzero(row)[0]
+            m = int(k[np.argmin(np.abs(k - j0))])
+            want[i] = offs[m]
+        a, b = m, m
+        while a > 0 and row[a - 1]:
+            a -= 1
+        while b < len(offs) - 1 and row[b + 1]:
+            b += 1
+        lo[i], hi[i] = min(offs[a], 0.0), max(offs[b], 0.0)
+    return lo, hi, want, ~ok.any(axis=1)
+
+
+def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, max_move=0.6, outer=FIT_OUTER,
+             target=KAPPA_TARGET):
+    """11 Dec --method fit: the smallest move of the smoothed lap that keeps |kappa| <= margin x the per-side limit,
+    every point >= clear_des from an occupied cell of gm (pass a despecked map) and <= max_move from the driven lap.
+    Each outer step: offsets n along the normal = bounded sparse least squares (scipy lsq_linear) of
+      move rows      n_i + d_i -> 0              (d_i = this point's offset from the driven lap along the normal)
+      smooth rows    FIT_W_SMOOTH x (D2 n)_i / ds^2 -> 0
+      curvature rows FIT_W_KAPPA x (kappa_i + kappa_i^2 n_i + (D2 n)_i / ds^2) -> target x limit, at every point that
+                     ever exceeded target x its side's limit (active set, kept)
+      pull rows      FIT_W_CLEAR x (n_i - want_i) where the point is closer than clear_des to a wall (corridor())
+    with bounds = corridor(); then the path is moved, resampled and re-linearised. Stops early once feasible with no
+    new point over the target for 5 steps. -> the build_path dict (+ kappa_lap = the smoothed lap's curvature)"""
+    from scipy import sparse
+    from scipy.optimize import lsq_linear
+    from scipy.spatial import cKDTree
+    x0, y0, gap, x, y = _smooth_closed(px, py, ds, smooth_m)
+    kap_lap = geometry(x, y)[2]
+    kl, kr = kappa_limits(wheelbase, margin)
+    tree = cKDTree(np.c_[x0, y0])
+    active, quiet, it, n_prev, blocked = {}, 0, 0, None, np.zeros(0, bool)
+    for it in range(1, outer + 1):
+        x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
+        n = x.size
+        yaw, _, kap = geometry(x, y)
+        nx, ny = -np.sin(yaw), np.cos(yaw)
+        if n != n_prev:                                          # resampling changed the count: restart the set
+            active, n_prev = {}, n
+        over = np.nonzero((kap > target * kl) | (kap < -target * kr))[0]
+        new = sum(1 for v in over if int(v) not in active)
+        for v in over:
+            active[int(v)] = target * (kl if kap[v] > 0 else -kr)
+        feasible = kap.max() <= kl + 1e-6 and -kap.min() <= kr + 1e-6
+        quiet = quiet + 1 if (feasible and new == 0) else 0
+        if quiet >= 5:
+            break
+        lo, hi, want, blocked = corridor(gm, x, y, nx, ny, tree, clear_des, max_move)
+        _, jj = tree.query(np.c_[x, y])
+        d = (x - x0[jj]) * nx + (y - y0[jj]) * ny
+        D2 = _d2(n)
+        rows, rhs = [sparse.identity(n, format='csr'), D2 * (FIT_W_SMOOTH / ds ** 2)], [-d, np.zeros(n)]
+        pull = np.nonzero(np.isfinite(want))[0]                 # too close to a wall: soft pull into the corridor
+        if pull.size:
+            rows.append(sparse.csr_matrix((np.full(pull.size, FIT_W_CLEAR), (np.arange(pull.size), pull)),
+                                          shape=(pull.size, n)))
+            rhs.append(want[pull] * FIT_W_CLEAR)
+        idx = np.array(sorted(active), dtype=int)
+        if idx.size:
+            K = D2[idx] / ds ** 2 + sparse.csr_matrix((kap[idx] ** 2, (np.arange(idx.size), idx)), shape=(idx.size, n))
+            rows.append(K * FIT_W_KAPPA)
+            rhs.append((np.array([active[k] for k in idx]) - kap[idx]) * FIT_W_KAPPA)
+        lo_b = np.minimum(lo, hi - 1e-6)
+        # dense + bvls (exact): the sparse trf / LSMR solve stopped at its iteration cap on these stiff rows (weights
+        # 1 .. 1.2e4) and returned kinks; n ~ 500 points -> ~1500 x 500, a few ms
+        res = lsq_linear(sparse.vstack(rows).toarray(), np.concatenate(rhs), bounds=(lo_b, np.maximum(hi, lo_b + 1e-6)),
+                         method='bvls')
+        x, y = x + res.x * nx, y + res.x * ny
+    x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
+    yaw, s, kap = geometry(x, y)
+    return dict(x=x, y=y, yaw=yaw, s=s, kappa=kap, gap=gap, iters=it, kappa_left_max=kl, kappa_right_max=kr,
+                feasible=bool(kap.max() <= kl + 1e-6 and -kap.min() <= kr + 1e-6),
+                length=float(s[-1] + math.hypot(x[0] - x[-1], y[0] - y[-1])),
+                max_dev_from_lap_m=float(np.max(np.hypot(*(np.array(_nearest(x, y, x0, y0)))))),
+                kappa_lap=dict(left=float(kap_lap.max()), right=float(-kap_lap.min())), method='fit',
+                blocked_points=int(blocked.sum()))
+
+
+def worst_point(path, wheelbase):
+    """-> dict(side, s, pct_of_lock, kappa) at the largest |kappa| as a share of that side's 100 % lock"""
+    kL, kR = kappa_limits(wheelbase, 1.0)
+    k = np.asarray(path['kappa'])
+    pct = np.where(k >= 0, k / kL, -k / kR) * 100.0
+    i = int(np.argmax(pct))
+    return dict(side='left' if k[i] >= 0 else 'right', s=round(float(path['s'][i]), 2),
+                pct_of_lock=round(float(pct[i]), 1), kappa=round(float(k[i]), 4))
+
+
+def wall_room(gm, x, y, yaw, max_m=WALL_RAY_MAX_M, step=None):
+    """11 Dec: per point the distance along the left / right normal to the first occupied cell of gm (a despecked
+    map) -> (left, right) arrays; max_m where nothing is within max_m"""
+    step = step or gm.res / 2.0
+    r = np.arange(0.0, max_m + 1e-9, step)
+    out = []
+    for sgn in (1.0, -1.0):
+        nx, ny = -np.sin(yaw) * sgn, np.cos(yaw) * sgn
+        X = np.asarray(x)[:, None] + r[None, :] * nx[:, None]
+        Y = np.asarray(y)[:, None] + r[None, :] * ny[:, None]
+        i = np.floor((X - gm.ox) / gm.res).astype(int)
+        j = np.floor((Y - gm.oy) / gm.res).astype(int)
+        inside = (i >= 0) & (j >= 0) & (i < gm.w) & (j < gm.h)
+        hit = inside & gm.occ[np.clip(j, 0, gm.h - 1), np.clip(i, 0, gm.w - 1)]
+        first = np.where(hit.any(axis=1), np.argmax(hit, axis=1), -1)
+        out.append(np.where(first >= 0, r[np.maximum(first, 0)], max_m))
+    return out[0], out[1]
+
+
 def _nearest(x, y, x0, y0):
     """per path point: offset to the nearest resampled lap point"""
     d = np.hypot(x[:, None] - x0[None, :], y[:, None] - y0[None, :])
@@ -437,10 +634,11 @@ def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
     out.mkdir(parents=True, exist_ok=True)
     with open(out / ('path_%s.csv' % tag), 'w', newline='') as fp:
         w = csv.writer(fp)
-        w.writerow(['x', 'y', 'yaw', 's', 'curvature'])
+        wl, wr = path.get('wall_left'), path.get('wall_right')
+        w.writerow(['x', 'y', 'yaw', 's', 'curvature'] + (['wall_left_m', 'wall_right_m'] if wl is not None else []))
         for i in range(len(path['x'])):
             w.writerow(['%.4f' % path['x'][i], '%.4f' % path['y'][i], '%.5f' % path['yaw'][i], '%.4f' % path['s'][i],
-                        '%.5f' % path['kappa'][i]])
+                        '%.5f' % path['kappa'][i]] + (['%.3f' % wl[i], '%.3f' % wr[i]] if wl is not None else []))
     with open(out / 'track_poses.csv', 'w', newline='') as fp:
         w = csv.writer(fp)
         w.writerow(['t', 'x', 'y', 'yaw', 'rms_m', 'inlier', 'info_min', 'info_max'])
@@ -466,6 +664,10 @@ def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
         ax.plot(path['x'][low], path['y'][low], 'o', mfc='none', color='#ec4647', ms=6,
                 label='clearance < %.2f m (%d points)' % (summary['flag_m'], int(low.sum())))
         ax.plot(path['x'][0], path['y'][0], '^', color='#008a17', ms=10, label='s = 0')
+        sp = summary.get('specks') or []
+        if sp:
+            ax.plot([q['x'] for q in sp], [q['y'] for q in sp], 'x', color='#b65c00', ms=6,
+                    label='specks ignored (<= %d cells): %d' % (summary.get('speck_cells', SPECK_CELLS), len(sp)))
         pad = 1.0
         ax.set_xlim(path['x'].min() - pad, path['x'].max() + pad)
         ax.set_ylim(path['y'].min() - pad, path['y'].max() + pad)
@@ -490,8 +692,10 @@ def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
         pass
 
 
-def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0.35, clear_des=0.45, start=None):
+def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0.35, clear_des=0.45, start=None,
+        method='fit', max_move=0.6, speck_cells=SPECK_CELLS):
     gm = GridMap(map_yaml)
+    gm_line, specks = despeck(gm, speck_cells)     # 11 Dec: specks ignored for the line, clearance and wall room
     scans, core, imu, lx = load_run(folder)
     gain = float(vp.get(vp.load(), 'drivetrain.speed_to_erpm_gain'))
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
@@ -505,8 +709,13 @@ def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0
     if lap is None:
         raise SystemExit('no full lap closing within %.1f m found after the car started driving' % LAP_CLOSE_M)
     i0, i1 = lap
-    path = build_path(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m, wheelbase, margin, gm, clear_des)
-    clear = clearance(gm, path['x'], path['y'])
+    path = build_path(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m, wheelbase, margin, gm_line, clear_des,
+                      widen_max_m=max_move, method=method)
+    clear = clearance(gm_line, path['x'], path['y'])
+    path['wall_left'], path['wall_right'] = wall_room(gm_line, path['x'], path['y'], path['yaw'])
+    lap_kappa = path.get('kappa_lap') or (lambda k: dict(left=float(k.max()), right=float(-k.min())))(
+        geometry(*_smooth_closed(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m)[3:5])[2])
+    lockL, lockR = kappa_limits(wheelbase, 1.0)
     k0 = int(np.searchsorted(tr[:, 0], t_move))
     summary = dict(map=str(map_yaml), run=str(folder), tag=tag, ds_m=ds, smooth_m=smooth_m, steer_margin=margin,
                    steer_limits_rad=dict(left=STEER_LEFT, right=STEER_RIGHT), wheelbase_m=wheelbase,
@@ -523,7 +732,20 @@ def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0
                                                 y=round(float(path['y'][i]), 3), clearance_m=round(float(clear[i]), 3))
                                            for i in np.nonzero(clear < flag_m)[0]],
                    feasible=path['feasible'], clearance_iterations=path['iters'], clearance_target_m=clear_des,
-                   max_deviation_from_lap_m=round(path['max_dev_from_lap_m'], 3))
+                   max_deviation_from_lap_m=round(path['max_dev_from_lap_m'], 3),
+                   # 11 Dec
+                   method=method, max_move_m=max_move, kappa_target=KAPPA_TARGET if method == 'fit' else None,
+                   kappa_pct_of_lock=dict(left=round(100 * float(path['kappa'].max()) / lockL, 1),
+                                          right=round(100 * float(-path['kappa'].min()) / lockR, 1)),
+                   kappa_lap_smoothed=dict(left=round(lap_kappa['left'], 4), right=round(lap_kappa['right'], 4),
+                                           left_pct_of_lock=round(100 * lap_kappa['left'] / lockL, 1),
+                                           right_pct_of_lock=round(100 * lap_kappa['right'] / lockR, 1)),
+                   worst=worst_point(path, wheelbase),
+                   speck_cells=speck_cells, specks_removed=len(specks), specks=specks,
+                   blocked_points=path.get('blocked_points'),
+                   clearance_min_with_specks_m=round(float(clearance(gm, path['x'], path['y']).min()), 3),
+                   wall_room_min_m=dict(left=round(float(path['wall_left'].min()), 3),
+                                        right=round(float(path['wall_right'].min()), 3)))
     write_outputs(Path(out), tag, gm, tr, lap, path, clear, summary)
     return summary
 
@@ -648,10 +870,111 @@ def self_test():
     assert find_lap(np.column_stack([np.arange(len(half)) * 0.02, half, np.zeros((len(half), 4))]), 0.0) is None
     lapped = find_lap(np.column_stack([np.arange(len(P)) * 0.02, P, np.zeros((len(P), 4))]), 0.0)
     assert lapped is not None and lapped[1] > 0.9 * len(P), lapped
+    self_test_11dec(wheelbase)
     print('PASS: race_path: closed path resampled at 0.05 m, closure gap spread, |kappa| checked against %.0f %% '
           'of the steering limits (left %.3f / right %.3f 1/m at 0.349 / 0.315 rad, wheelbase %.3f m), sharp corners '
           'reported not feasible, clearance push keeps > 0.4 m, straights ~0 and bends ~1/R; scan-to-map global search and tracking (2 %% odometry scale error) '
           'median < 3 cm, max < 8 cm (the straights are a corridor); an open trajectory has no lap. No ROS.' % (85, 0.85 * kl, 0.85 * kr, wheelbase))
+
+
+def _rounded_lap(r_end=0.7, hx=2.0, r=1.25, step=0.02):
+    """11 Dec: the synthetic track's lap with a too-tight right end (counter-clockwise): bottom straight to x = hx + a,
+    quarter circle r_end, straight up, quarter circle r_end, top straight back, round left end r = 1.25 (feasible)"""
+    a = r - r_end                                    # the rounded end reaches x = hx + a + r_end = hx + r
+    pts = []
+    for x in np.arange(-hx, hx + a, step):
+        pts.append((x, -r))
+    for t in np.arange(-math.pi / 2, 0.0, step / r_end):
+        pts.append((hx + a + r_end * math.cos(t), -a + r_end * math.sin(t)))
+    for y in np.arange(-a, a, step):
+        pts.append((hx + r, y))
+    for t in np.arange(0.0, math.pi / 2, step / r_end):
+        pts.append((hx + a + r_end * math.cos(t), a + r_end * math.sin(t)))
+    for x in np.arange(hx + a, -hx, -step):
+        pts.append((x, r))
+    for t in np.arange(math.pi / 2, 1.5 * math.pi, step / r):
+        pts.append((-hx + r * math.cos(t), r * math.sin(t)))
+    return np.array(pts)
+
+
+def self_test_11dec(wheelbase):
+    """11 Dec: speck removal, --method fit on a too-tight corner (feasible, clear, small move), wall room, CSV"""
+    import tempfile
+    gm = _synthetic_track()
+    kl, kr = kappa_limits(wheelbase, 0.85)
+    lockL, _ = kappa_limits(wheelbase, 1.0)
+    # specks: 3 isolated blobs (1, 3, 8 cells) are removed, a 9-cell blob and the walls stay
+    occ = gm.occ.copy()
+    j0, i0 = int((-0.3 - gm.oy) / gm.res), int((0.0 - gm.ox) / gm.res)       # inside the corridor (y -1.25 side)
+    occ[j0 - 20, i0] = True                                                  # 1 cell at (0.0, -1.3)
+    occ[j0 - 20, i0 + 30:i0 + 33] = True                                     # 3 cells
+    occ[j0 - 22:j0 - 20, i0 + 50:i0 + 54] = True                             # 8 cells (2 x 4)
+    occ[j0 - 23:j0 - 20, i0 - 40:i0 - 37] = True                             # 9 cells (3 x 3): kept
+    gs = GridMap(occ=occ, res=gm.res, origin=(gm.ox, gm.oy))
+    g2, sp = despeck(gs, 8)
+    assert len(sp) == 3 and sorted(q['cells'] for q in sp) == [1, 3, 8], sp
+    assert int(gs.occ.sum() - g2.occ.sum()) == 12 and g2.occ[j0 - 22, i0 - 39] and g2.free[j0 - 20, i0]
+    one = [q for q in sp if q['cells'] == 1][0]
+    assert abs(one['y'] - (gm.oy + (j0 - 20 + 0.5) * gm.res)) < 1e-3 and abs(one['x'] - (gm.ox + (i0 + 0.5) * gm.res)) < 1e-3
+    assert despeck(gs, 0)[1] == [] and despeck(gs, 9)[1].__len__() == 4
+    assert np.array_equal(despeck(gm, 8)[0].occ, gm.occ)                     # a clean map: nothing removed
+    # --method fit: right end with r 0.7 m (|kappa| 1.43 > the 85 % left limit 1.19, 100 %+ of the lock); the
+    # 6 Dec push + widen loop cannot round it, fit does: feasible, >= 0.45 m from every wall, closed, small move
+    lap = _rounded_lap(0.7)
+    raw = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, None, widen=False)
+    assert raw['kappa'].max() > kl * 1.05, raw['kappa'].max()                 # the smoothed lap: well over 85 %
+    push = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, gm, 0.45)
+    fit = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, gm, 0.45, widen_max_m=0.6, method='fit')
+    assert fit['blocked_points'] == 0
+    assert fit['feasible'] and fit['kappa'].max() <= kl + 1e-6 and -fit['kappa'].min() <= kr + 1e-6, \
+        (fit['kappa'].max(), fit['kappa'].min())
+    assert fit['kappa'].max() >= 0.9 * KAPPA_TARGET * kl                    # used the room, not a needless detour
+    cl = clearance(gm, fit['x'], fit['y'])
+    assert cl.min() >= 0.45 - 0.02 and fit['max_dev_from_lap_m'] <= 0.6 + 0.03, (cl.min(), fit['max_dev_from_lap_m'])
+    assert math.hypot(fit['x'][0] - fit['x'][-1], fit['y'][0] - fit['y'][-1]) < 0.06
+    assert abs(np.diff(fit['s']).mean() - 0.05) < 0.002
+    straight = (np.abs(fit['x']) < 1.0)
+    assert np.abs(np.hypot(*_nearest(fit['x'][straight], fit['y'][straight], lap[:, 0], lap[:, 1]))).max() < 0.05
+    wp = worst_point(fit, wheelbase)
+    assert wp['side'] == 'left' and wp['pct_of_lock'] <= 85.0 + 1e-6, wp
+    # a corridor too narrow for clear_des (1.5 m wide, clear 0.8 m) cannot be feasible: reported, not hidden
+    tight = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, gm, 0.8, widen_max_m=0.6, method='fit')
+    assert not tight['feasible'] and worst_point(tight, wheelbase)['pct_of_lock'] > 85.0
+    assert tight['blocked_points'] > 0 and np.abs(tight['kappa']).max() < 2.0 * lockL, np.abs(tight['kappa']).max()
+    # a 9-cell obstacle ON the driven lap (y -1.3 at x -2.0; no offset clears it by 0.45 m there): those points stay
+    # on the lap (blocked, reported) and the line stays smooth (no side-jumping; the bug found while writing this)
+    onlap = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, g2, 0.45, widen_max_m=0.6, method='fit')
+    assert onlap['blocked_points'] > 0 and onlap['feasible'], (onlap['blocked_points'], onlap['kappa'].max())
+    # the 6 Dec push path is still built and reported (default method of build_path stays push)
+    assert push.get('method') is None and 'kappa_lap' not in push
+    # wall room on the stadium centreline: island wall r 0.5 (+/- 0.05) and outer wall r 2.0 -> ~0.70 m each side
+    cen = np.array([_stadium_pose(v) for v in np.arange(0.0, 4 * 2.0 + 2 * math.pi * 1.25, 0.05)])
+    wl, wr = wall_room(gm, cen[:, 0], cen[:, 1], cen[:, 2])
+    st = np.abs(cen[:, 0]) < 1.8
+    assert np.all(np.abs(wl[st] - 0.70) <= 0.04) and np.all(np.abs(wr[st] - 0.70) <= 0.04), (wl[st].min(), wr[st].max())
+    far = wall_room(GridMap(occ=np.zeros((20, 20), bool), res=0.05), np.array([0.5]), np.array([0.5]), np.array([0.0]))
+    assert far[0][0] == WALL_RAY_MAX_M and far[1][0] == WALL_RAY_MAX_M
+    # CSV: the first five columns as before, then wall_left_m / wall_right_m; pure_pursuit_driver.load_path reads it
+    fit['wall_left'], fit['wall_right'] = wall_room(gm, fit['x'], fit['y'], fit['yaw'])
+    with tempfile.TemporaryDirectory() as td:
+        summ = dict(steer_margin=0.85, flag_m=0.35, clearance_min_m=float(cl.min()), clearance_mean_m=float(cl.mean()),
+                    specks=sp)
+        write_outputs(Path(td), 't', gm, np.column_stack([np.zeros(3), np.zeros((3, 7))]), (0, 2), fit, cl, summ)
+        head = open(Path(td) / 'path_t.csv').readline().strip().split(',')
+        assert head == ['x', 'y', 'yaw', 's', 'curvature', 'wall_left_m', 'wall_right_m'], head
+        import pure_pursuit_driver as ppd
+        lp = ppd.load_path(str(Path(td) / 'path_t.csv'))
+        assert len(lp['x']) == len(fit['x']) and abs(lp['kappa'].max() - fit['kappa'].max()) < 1e-4
+    print('PASS: race_path 11 Dec: specks (1 / 3 / 8-cell blobs) removed, 9-cell blob and walls kept; --method fit')
+    print('      rounds an r 0.7 m end (smoothed lap %.0f %% of the lock; push loop %s) to %.0f %% (<= 85 %%), clearance'
+          % (100 * raw['kappa'].max() / lockL, 'feasible' if push['feasible'] else 'INFEASIBLE',
+             100 * fit['kappa'].max() / lockL))
+    print('      >= 0.45 m, move %.2f m (straights < 5 cm), closed; a corridor too narrow is reported infeasible;'
+          % fit['max_dev_from_lap_m'])
+    print('      an obstacle on the driven lap: %d points blocked (kept on the lap), line still smooth.'
+          % onlap['blocked_points'])
+    print('      wall_left/right_m along the normal (0.70 m on the stadium), CSV first five columns unchanged and read')
+    print('      by pure_pursuit_driver.load_path.')
 
 
 def _square(side):
@@ -679,13 +1002,26 @@ def main():
     ap.add_argument('--steer-margin', type=float, default=0.85,
                     help='path curvature <= this x the steering limit (headroom for the controller)')
     ap.add_argument('--flag-m', type=float, default=0.35)
+    ap.add_argument('--method', choices=('fit', 'push'), default='fit',
+                    help='11 Dec: fit (default) = minimal move inside the corridor with the curvature limit; push = the '
+                         '6 Dec clearance push + widen loop')
+    ap.add_argument('--max-move-m', type=float, default=0.6, help='largest move of the line from the driven lap')
+    ap.add_argument('--speck-cells', type=int, default=SPECK_CELLS,
+                    help='ignore occupied blobs of <= this many cells (0 = keep every cell)')
     ap.add_argument('--start-pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
                     help='known pose of the car (map frame, rad) when it starts driving: skips the global search '
                          '(e.g. 0 0 0 on a map built from this run, whose origin is the start)')
     a = ap.parse_args()
     tag = a.tag or Path(a.run).expanduser().resolve().name[:8]
-    s = run(a.map_yaml, a.run, a.out, tag, a.ds, a.smooth_m, a.steer_margin, a.flag_m, a.clear_m, a.start_pose)
-    print(json.dumps({k: v for k, v in s.items() if k != 'flagged'}, indent=1))
+    s = run(a.map_yaml, a.run, a.out, tag, a.ds, a.smooth_m, a.steer_margin, a.flag_m, a.clear_m, a.start_pose,
+            a.method, a.max_move_m, a.speck_cells)
+    print(json.dumps({k: v for k, v in s.items() if k not in ('flagged', 'specks')}, indent=1))
+    print('specks ignored (<= %d cells): %d %s' % (a.speck_cells, s['specks_removed'],
+                                                   ' '.join('(%.2f, %.2f)' % (q['x'], q['y']) for q in s['specks'])))
+    if not s['feasible']:
+        w = s['worst']
+        print('INFEASIBLE: the line needs %.0f %% of the %s steering lock at s = %.2f m (limit %.0f %%)'
+              % (w['pct_of_lock'], w['side'], w['s'], 100 * a.steer_margin))
     print('flagged points (clearance < %.2f m): %d' % (a.flag_m, len(s['flagged'])))
     print('-> %s/path_%s.csv / .json / .png, track_poses.csv' % (a.out, tag))
     return 0
