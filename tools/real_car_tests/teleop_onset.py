@@ -23,7 +23,22 @@ brake command until the VESC reads stopped), a wheel-lock flag (|ERPM| < 100 whi
 RF2O path still moves > 0.05 m/s for > 0.1 s before rest) and the mean deceleration v^2 / (2 d), d = brake -> rest.
 Written to teleop_brake.md / .json (in --out DIR, default the run folder; with --out teleop_onset.* go there too).
 
-  python3 teleop_onset.py <run folder> [--brake-detail] [--out DIR]
+11 Dec (10 Dec analysis: RF2O reads ~17 % long, the LiDAR front median jumped on 3 of 11 stops, while the wheels and
+the time to rest agreed at 0.61-0.65 m): every stop that was moving (L1, and DEADMAN_RELEASED / STICK_STOP / KILL /
+CONTROLLER_LOST with the converter in DRIVE) also gets, from the brake command:
+  time_to_rest_m = speed x rest_s / 2 (constant deceleration; rest_s as before = the later of LiDAR / RF2O rest)
+  vesc_brake_m   = VESC distance from the brake command to |ERPM| < 100 (vesc_distance_m stays from the press)
+  ekf_rest_m     = /ekf/odom path from the brake command to rest (only when the bag has /ekf/odom)
+  gate_stop_m    = the larger of vesc_brake_m and time_to_rest_m when they agree within --agree-frac (0.15 of the
+                   larger), gate_source "wheels+ttr"; otherwise the largest of every measure, gate_source
+                   "max (disagree)", disagree true. auto_supervisor.auto_brake_gate uses it (old runs: brake_stop_m).
+The 'gate' column (brake_stop_m) and the new 'AUTO gate' column (gate_stop_m) judge against the gate of the stop's
+own speed, auto_supervisor.brake_gate_limit_m(speed) (0.50 m up to 0.70 m/s, as before; above: guard travel - 0.15).
+--tape CSV (columns wall, tape_m: the filmed stop distance): each tape row is matched to the nearest moving stop
+(event wall time, within --tape-window s) and every measure's error against the tape is printed (teleop_tape.md /
+.json). wall = epoch seconds or HH:MM:SS[.f] local time on the run's date.
+
+  python3 teleop_onset.py <run folder> [--brake-detail] [--out DIR] [--agree-frac 0.15] [--tape CSV]
   python3 teleop_onset.py --self-test
 """
 import argparse
@@ -42,6 +57,9 @@ STOP_EVENTS = ('DEADMAN_RELEASED', 'BRAKE_BUTTON', 'STICK_STOP', 'KILL', 'CONTRO
 PASS_S, USB_S = 0.3, 0.5
 STOPPED_ERPM = 100.0
 BRAKE_GATE_M = 0.50          # Moatasem 5 Dec: at 0.7 m/s the stop (brake command -> rest) must be <= 0.50 m
+                             # 11 Dec: kept for speed None only; the table uses auto_supervisor.brake_gate_limit_m(v)
+AGREE_FRAC = 0.15            # 11 Dec: wheels and time to rest agree when |a - b| <= AGREE_FRAC x max(a, b)
+TAPE_WINDOW_S = 5.0          # --tape: a tape row matches the nearest stop within this many seconds
 REST_STILL_M, REST_STILL_S = 0.01, 0.3
 REST_HORIZON_S = 6.0   # 6 Dec: was 3.0 s; a 2.5 m/s stop at 0.9 m/s^2 takes 2.8 s (+ onset + 0.3 s still), at 0.5 m/s^2 5 s.
                        # The first still moment is taken, so every stop that came to rest within 3 s is unchanged.
@@ -124,10 +142,39 @@ def rest_after(series, t0, decreasing=False):
     return None, None
 
 
-def brake_gate(d):
+def gate_limit_m(speed):
+    """11 Dec: the AUTO gate of the stop's own speed (auto_supervisor.brake_gate_limit_m; 0.50 m without a speed)"""
+    if not speed:
+        return BRAKE_GATE_M
+    from auto_supervisor import brake_gate_limit_m
+    return brake_gate_limit_m(speed)
+
+
+def brake_gate(d, speed=None):
     if d is None:
         return 'NO MEASUREMENT'
-    return 'PASS (<= %.2f m)' % BRAKE_GATE_M if d <= BRAKE_GATE_M else 'FAIL (> %.2f m)' % BRAKE_GATE_M
+    lim = gate_limit_m(speed)
+    return 'PASS (<= %.2f m)' % lim if d <= lim else 'FAIL (> %.2f m)' % lim
+
+
+def gate_measure(vesc_m, ttr_m, others, agree_frac=AGREE_FRAC):
+    """11 Dec: -> (gate_stop_m, gate_source, disagree, detail). Wheels and time to rest agree within agree_frac of
+    the larger -> the larger of the two; else (or one missing) the largest of every available measure, flagged.
+    others = the remaining measures {name: m or None} (LiDAR, RF2O, EKF)."""
+    if vesc_m is not None and ttr_m is not None:
+        big = max(vesc_m, ttr_m)
+        rel = abs(vesc_m - ttr_m) / big if big > 0 else 0.0
+        if rel <= agree_frac + 1e-12:
+            return big, 'wheels+ttr', False, 'wheels %.3f / ttr %.3f m agree (%.0f %%)' % (vesc_m, ttr_m, 100 * rel)
+        detail = 'wheels %.3f / ttr %.3f m differ %.0f %% > %.0f %%' % (vesc_m, ttr_m, 100 * rel, 100 * agree_frac)
+    else:
+        detail = 'wheels %s / ttr %s: one missing' % (fmt(vesc_m), fmt(ttr_m))
+    vals = dict(others, wheels=vesc_m, ttr=ttr_m)
+    vals = {k: v for k, v in vals.items() if v is not None}
+    if not vals:
+        return None, 'none', True, detail
+    k = max(vals, key=vals.get)
+    return vals[k], 'max (disagree)', True, detail + '; max = %s %.3f m' % (k, vals[k])
 
 
 def nearest_scan(scans, t, before=False):
@@ -153,7 +200,9 @@ def verdict(onset):
     return 'FAIL (>= %.1f s): use the USB cable for floor runs' % USB_S
 
 
-def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None, rf2o=None):
+def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None, rf2o=None, ekf=None,
+            agree_frac=AGREE_FRAC):
+    """ekf = [(t, /ekf/odom path length)] or None (no topic in the bag: ekf_rest_m None)"""
     rows = []
     for ev in events:
         if ev['event'] not in STOP_EVENTS:
@@ -164,24 +213,112 @@ def analyse(events, joy_times, conv, erpm, scans, gain, decel, heartbeat=None, r
         onset = brake_onset(conv, t_ref)
         row = dict(event=ev['event'], wall=float(ev['wall']), detail=ev['detail'], reference=src,
                    reference_wall=t_ref, onset_s=onset, verdict=verdict(onset))
-        if ev['event'] == 'BRAKE_BUTTON' and onset is not None:
+        l1 = ev['event'] == 'BRAKE_BUTTON'
+        if l1 and onset is not None:
             v0, dist, t_stop = stop_distance(erpm, gain, t_ref)
             r0, r1 = nearest_scan(scans, t_ref, before=True), (nearest_scan(scans, t_stop) if t_stop else None)
             row.update(speed_mps=v0, vesc_distance_m=dist,
                        lidar_distance_m=(r0 - r1) if (r0 is not None and r1 is not None) else None,
                        estimate_m=(v0 * (onset if math.isfinite(onset) else 0.0) + v0 * v0 / (2 * decel))
                        if v0 is not None else None)
-            if math.isfinite(onset):                       # 5 Dec: brake command -> rest
-                tb = t_ref + onset
-                dl, tl = rest_after(scans, tb, decreasing=True)
-                dr, tr = rest_after(rf2o or [], tb)
-                worst = max([d for d in (dl, dr) if d is not None], default=None)
-                rest_t = max([x for x in (tl, tr) if x is not None], default=None)
-                row.update(lidar_rest_m=dl, rf2o_rest_m=dr, rest_s=(rest_t - tb) if rest_t else None,
-                           brake_stop_m=worst, gate=brake_gate(worst),
+        if onset is not None and math.isfinite(onset):     # 5 Dec: brake command -> rest (11 Dec: every stop)
+            tb = t_ref + onset
+            dl, tl = rest_after(scans, tb, decreasing=True)
+            dr, tr = rest_after(rf2o or [], tb)
+            worst = max([d for d in (dl, dr) if d is not None], default=None)
+            rest_t = max([x for x in (tl, tr) if x is not None], default=None)
+            rest_s = (rest_t - tb) if rest_t else None
+            if l1:
+                v0 = row['speed_mps']
+                row.update(lidar_rest_m=dl, rf2o_rest_m=dr, rest_s=rest_s,
+                           brake_stop_m=worst, gate=brake_gate(worst, v0),
                            at_0p7_m=worst * (0.7 / v0) ** 2 if (worst is not None and v0) else None)
+            else:                                          # 11 Dec: a moving DEADMAN_RELEASED / STICK_STOP / ...
+                v0 = stop_distance(erpm, gain, t_ref)[0]
+                row.update(speed_mps=v0, lidar_rest_m=dl, rf2o_rest_m=dr, rest_s=rest_s)
+            _, vb, tvb = stop_distance(erpm, gain, tb)     # 11 Dec: wheels from the brake command
+            de = rest_after(ekf, tb)[0] if ekf else None
+            ttr = v0 * rest_s / 2.0 if (v0 is not None and rest_s is not None) else None
+            g, gsrc, dis, gdet = gate_measure(vb if tvb is not None else None, ttr,
+                                              dict(lidar=dl, rf2o=dr, ekf=de), agree_frac)
+            row.update(time_to_rest_m=ttr, vesc_brake_m=vb if tvb is not None else None, ekf_rest_m=de,
+                       gate_stop_m=g, gate_source=gsrc, disagree=dis, gate_detail=gdet, agree_frac=agree_frac,
+                       gate_limit_m=gate_limit_m(v0), auto_gate=brake_gate(g, v0))
         rows.append(row)
     return rows
+
+
+def parse_tape_wall(text, day_of):
+    """tape 'wall' -> epoch s: a float, or HH:MM:SS[.f] local time on the date of epoch day_of"""
+    text = text.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    import datetime as dt
+    h, m, sec = text.split(':')
+    d = dt.datetime.fromtimestamp(day_of).replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    return d.timestamp() + float(sec)
+
+
+TAPE_MEASURES = (('wheels', 'vesc_brake_m'), ('time to rest', 'time_to_rest_m'), ('RF2O', 'rf2o_rest_m'),
+                 ('LiDAR', 'lidar_rest_m'), ('EKF', 'ekf_rest_m'), ('gate_stop_m', 'gate_stop_m'))
+
+
+def tape_compare(rows, tape, window=TAPE_WINDOW_S):
+    """tape = [(wall, tape_m)] -> (matches, summary). Each tape row -> the moving stop (time_to_rest_m or
+    vesc_brake_m known) whose event wall time is nearest, within window s; error = measure - tape per measure.
+    summary = {measure: dict(n, mean_m, rms_m, mean_pct, max_abs_m)}."""
+    moving = [r for r in rows if r.get('gate_source') is not None]
+    matches = []
+    for wall, tape_m in tape:
+        best = min(moving, key=lambda r: abs(r['wall'] - wall), default=None)
+        if best is None or abs(best['wall'] - wall) > window:
+            matches.append(dict(tape_wall=wall, tape_m=tape_m, event=None, dt_s=None, errors={}))
+            continue
+        err = {name: (best[k] - tape_m) if best.get(k) is not None else None for name, k in TAPE_MEASURES}
+        matches.append(dict(tape_wall=wall, tape_m=tape_m, event=best['event'], event_wall=best['wall'],
+                            dt_s=best['wall'] - wall, speed_mps=best.get('speed_mps'),
+                            values={name: best.get(k) for name, k in TAPE_MEASURES}, errors=err))
+    summary = {}
+    for name, _ in TAPE_MEASURES:
+        e = [(m['errors'][name], m['tape_m']) for m in matches if m['errors'].get(name) is not None]
+        if e:
+            summary[name] = dict(n=len(e), mean_m=sum(x for x, _ in e) / len(e),
+                                 rms_m=math.sqrt(sum(x * x for x, _ in e) / len(e)),
+                                 mean_pct=100.0 * sum(x / t for x, t in e if t) / len(e),
+                                 max_abs_m=max(abs(x) for x, _ in e))
+    return matches, summary
+
+
+def tape_report(matches, summary):
+    names = [n for n, _ in TAPE_MEASURES]
+    out = ['| tape wall | event (dt s) | speed m/s | tape m | ' + ' | '.join('%s m (err)' % n for n in names) + ' |',
+           '|' + '---|' * (4 + len(names))]
+    for m in matches:
+        if m['event'] is None:
+            out.append('| %.2f | NO STOP within the window | - | %.3f |' % (m['tape_wall'], m['tape_m'])
+                       + ' - |' * len(names))
+            continue
+        cells = ['%s (%s)' % (fmt(m['values'][n]), ('%+.3f' % m['errors'][n]) if m['errors'][n] is not None else '-')
+                 for n in names]
+        out.append('| %.2f | %s (%+.2f) | %s | %.3f | %s |' % (m['tape_wall'], m['event'], m['dt_s'],
+                                                              fmt(m.get('speed_mps'), 2), m['tape_m'],
+                                                              ' | '.join(cells)))
+    out += ['', '| measure | stops | mean error m | RMS m | mean error % | max abs m |', '|---|---|---|---|---|---|']
+    for n in names:
+        s_ = summary.get(n)
+        out.append('| %s | %s |' % (n, ' | '.join(['-'] * 5)) if not s_ else '| %s | %d | %+.3f | %.3f | %+.1f | %.3f |'
+                   % (n, s_['n'], s_['mean_m'], s_['rms_m'], s_['mean_pct'], s_['max_abs_m']))
+    return '\n'.join(out)
+
+
+def load_tape(path, day_of):
+    with open(path) as fp:
+        rows = list(csv.DictReader(fp))
+    if not rows or 'wall' not in rows[0] or 'tape_m' not in rows[0]:
+        raise SystemExit('%s: needs the columns wall, tape_m' % path)
+    return [(parse_tape_wall(r['wall'], day_of), float(r['tape_m'])) for r in rows if r.get('tape_m', '').strip()]
 
 
 LOCK_SPEED_MPS, LOCK_MIN_S = 0.05, 0.1
@@ -265,15 +402,24 @@ def fmt(x, nd=3):
 
 
 def report(rows):
+    """11 Dec: the first 12 columns as before; then wheels / time to rest / EKF from the brake command, gate_stop_m
+    (source) and the AUTO gate verdict (auto_supervisor uses gate_stop_m), and the flagged disagreements below"""
     out = ['| event | reference | brake onset s | verdict | speed m/s | VESC stop m | LiDAR stop m | estimate m | '
-           'brake -> rest LiDAR / RF2O m | rest s | at 0.7 m/s m | gate |',
-           '|---|---|---|---|---|---|---|---|---|---|---|---|']
+           'brake -> rest LiDAR / RF2O m | rest s | at 0.7 m/s m | gate | wheels / ttr / EKF m | gate_stop_m (source) | '
+           'AUTO gate |',
+           '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for r in rows:
-        out.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s | %s | %s |' % (
+        out.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s | %s | %s | %s / %s / %s | %s | %s |' % (
             r['event'], r['reference'], fmt(r['onset_s']), r['verdict'], fmt(r.get('speed_mps'), 2),
             fmt(r.get('vesc_distance_m')), fmt(r.get('lidar_distance_m')), fmt(r.get('estimate_m')),
             fmt(r.get('lidar_rest_m')), fmt(r.get('rf2o_rest_m')), fmt(r.get('rest_s'), 2), fmt(r.get('at_0p7_m')),
-            r.get('gate', '-')))
+            r.get('gate', '-'), fmt(r.get('vesc_brake_m')), fmt(r.get('time_to_rest_m')), fmt(r.get('ekf_rest_m')),
+            ('%s (%s)' % (fmt(r.get('gate_stop_m')), r['gate_source'])) if r.get('gate_source') else '-',
+            r.get('auto_gate', '-')))
+    flagged = [r for r in rows if r.get('disagree')]
+    if flagged:
+        out.append('')
+        out += ['DISAGREE %s at %.2f: %s' % (r['event'], r['wall'], r.get('gate_detail')) for r in flagged]
     return '\n'.join(out)
 
 
@@ -295,13 +441,8 @@ def load_run(folder, extras=None):
     erpm = [(t, float(m.state.speed)) for t, m in data.get('/sensors/core', [])]
     scans = [(t, front_range(m, 3.0)) for t, m in data.get('/scan', [])]
     scans = [(t, r) for t, r in scans if math.isfinite(r)]
-    rf2o, path, last = [], 0.0, None                 # RF2O path length along the run
-    for t, m in data.get('/odom_rf2o', []):
-        xy = (m.pose.pose.position.x, m.pose.pose.position.y)
-        if last is not None:
-            path += math.hypot(xy[0] - last[0], xy[1] - last[1])
-        last = xy
-        rf2o.append((t, path))
+    rf2o = odom_path(data.get('/odom_rf2o', []))     # RF2O path length along the run
+    ekf = odom_path(data.get('/ekf/odom', [])) or None   # 11 Dec: None = no /ekf/odom in the bag
     if extras is not None:
         cv = []
         for t, m in data.get('/t1b_stop_converter/status', []):
@@ -312,7 +453,19 @@ def load_run(folder, extras=None):
             cv.append((t, d.get('phase'), d.get('value')))
         extras['conv_values'] = cv
         extras['current'] = [(t, float(m.state.current_motor)) for t, m in data.get('/sensors/core', [])]
-    return events, joy, conv, erpm, scans, run_heartbeat(folder), rf2o
+    return events, joy, conv, erpm, scans, run_heartbeat(folder), rf2o, ekf
+
+
+def odom_path(msgs):
+    """[(t, Odometry)] -> [(t, path length m)]"""
+    out, path, last = [], 0.0, None
+    for t, m in msgs:
+        xy = (m.pose.pose.position.x, m.pose.pose.position.y)
+        if last is not None:
+            path += math.hypot(xy[0] - last[0], xy[1] - last[1])
+        last = xy
+        out.append((t, path))
+    return out
 
 
 def run_heartbeat(folder):
@@ -439,6 +592,7 @@ def self_test():
     bl = brake_detail([l7], cv7, cur7, erpm_lock, scans7, rf7, gain)[0]
     assert bl['wheel_lock'] and bl['wheel_lock_s'] > 0.3, bl
     assert 'YES' in brake_report([bl]) and '| no |' in brake_report([b])
+    self_test_11dec(gain, joy)
     print('PASS: teleop_onset: reference per event (last /ps4/joy, last link report, event time), brake onset from')
     print('      the converter STOP_BRAKE, verdict < 0.3 / 0.3-0.5 / >= 0.5 s (USB), L1 stop distance (VESC, LiDAR,')
     print('      estimate), not-moving events, released-L1 rows skipped; hidraw heartbeat run: CONTROLLER_LOST from')
@@ -450,6 +604,123 @@ def self_test():
     print('      RF2O move > 0.05 m/s for > 0.1 s = wheel lock only above the sensorless floor + 0.1 (~0.34 m/s), v^2/2d.')
 
 
+def _stop_scene(v, a, gain, lidar_jump_m=0.0, rf2o_scale=1.0, lock_at=None, t_press=10.95, tb=11.0, seed=5):
+    """synthetic stop at v m/s, decel a from the brake command tb: conv, erpm (sensorless below SENSORLESS_ERPM; reads
+    0 from lock_at = a wheel lock), LiDAR front median (wall 8 m ahead; lidar_jump_m = a false range drop from
+    tb + 0.3 s on), RF2O path x rf2o_scale, EKF path (true) -> (conv, erpm, scans, rf2o, ekf, true distance)"""
+    import random
+    rnd = random.Random(seed)
+    stop_t = v / a
+
+    def x(t):
+        if t <= tb:
+            return v * (t - 10.0)
+        tt = min(t - tb, stop_t)
+        return v * (tb - 10.0) + v * tt - 0.5 * a * tt * tt
+    n = int((tb - 10.0 + stop_t + 2.0) * 100)
+    conv = [(10.0 + 0.02 * k, 'DRIVE') for k in range(int((tb - 10.0) / 0.02))] + \
+           [(tb + 0.02 * k, 'STOP_BRAKE') for k in range(n // 2)]
+    erpm = []
+    for k in range(n):
+        t = 10.0 + 0.01 * k
+        e = max(0.0, (v - a * max(0.0, t - tb))) * gain
+        if e < SENSORLESS_ERPM or (lock_at is not None and t >= lock_at):
+            e = 0.0
+        erpm.append((t, e))
+    scans = [(10.0 + k / 30.0, 8.0 - x(10.0 + k / 30.0) - (lidar_jump_m if 10.0 + k / 30.0 >= tb + 0.3 else 0.0)
+              + rnd.uniform(-0.002, 0.002)) for k in range(n * 3 // 10)]
+    rf2o = [(10.0 + k / 20.0, x(10.0 + k / 20.0) * rf2o_scale) for k in range(n // 5)]
+    ekf = [(10.0 + k / 50.0, x(10.0 + k / 50.0)) for k in range(n // 2)]
+    return conv, erpm, scans, rf2o, ekf, v * v / (2 * a)
+
+
+def self_test_11dec(gain, joy):
+    """11 Dec: wheels / time to rest / EKF per stop, gate_stop_m, per-speed table gate, --tape, old rows"""
+    l1 = [dict(wall='10.95', event='BRAKE_BUTTON', detail='L1 pressed: brake 5 A')]
+    # (a) 10 Dec 162531-like 5 A stop from 1.5 m/s, 0.62 m: the LiDAR front median jumps 0.68 m (1.30 m), RF2O 17 %
+    #     long; wheels + time to rest agree -> gate_stop_m ~0.62 m passes the 1.5 m/s gate (1.275 m)
+    conv, erpm, scans, rf2o, ekf, true_m = _stop_scene(1.5, 1.5 ** 2 / (2 * 0.62), gain, lidar_jump_m=0.68,
+                                                         rf2o_scale=1.17)
+    r = analyse(l1, joy, conv, erpm, scans, gain, 0.9, None, rf2o, ekf)[0]
+    assert r['lidar_rest_m'] > 1.2 and abs(r['rf2o_rest_m'] - 1.17 * true_m) < 0.03, r
+    assert r['brake_stop_m'] > 1.275 and r['gate'].startswith('FAIL (> 1.27'), r       # old measure: refused
+    assert abs(r['vesc_brake_m'] - true_m) < 0.04 and abs(r['time_to_rest_m'] - true_m) < 0.06, r
+    assert abs(r['ekf_rest_m'] - true_m) < 0.02, r
+    assert r['gate_source'] == 'wheels+ttr' and not r['disagree'], r
+    assert abs(r['gate_stop_m'] - max(r['vesc_brake_m'], r['time_to_rest_m'])) < 1e-12, r
+    assert r['auto_gate'].startswith('PASS (<= 1.27') and abs(r['gate_limit_m'] - 1.275) < 1e-9, r
+    from auto_supervisor import auto_brake_gate
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        run = Path(td) / '20261210_162531_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        run.mkdir()
+        (run / 'teleop_onset.json').write_text(json.dumps([r] * 3, default=str))
+        ok, why = auto_brake_gate(td, 1.5)
+        assert ok and 'wheels+ttr' in why, why
+    # (b) wheels and time to rest disagree (a wheel lock from tb + 0.15 s: the VESC reads 0 while the car rolls)
+    #     -> the largest of all measures, flagged, named in the table
+    cb, eb, sb, rb, kb, true_b = _stop_scene(1.5, 1.5 ** 2 / (2 * 0.62), gain, rf2o_scale=1.17, lock_at=11.15)
+    rbad = analyse(l1, joy, cb, eb, sb, gain, 0.9, None, rb, kb)[0]
+    assert rbad['vesc_brake_m'] < 0.3 and rbad['disagree'] and rbad['gate_source'] == 'max (disagree)', rbad
+    allm = [rbad[k] for k in ('vesc_brake_m', 'time_to_rest_m', 'lidar_rest_m', 'rf2o_rest_m', 'ekf_rest_m')]
+    assert rbad['gate_stop_m'] == max(allm) and abs(rbad['gate_stop_m'] - rbad['rf2o_rest_m']) < 1e-12, rbad
+    assert 'differ' in rbad['gate_detail'] and 'max = rf2o' in rbad['gate_detail'], rbad
+    assert 'DISAGREE BRAKE_BUTTON' in report([rbad]) and 'max (disagree)' in report([rbad])
+    # agree_frac: a looser value accepts the same pair
+    assert gate_measure(0.5, 0.56, {}, 0.15)[1] == 'wheels+ttr' and gate_measure(0.5, 0.6, {}, 0.15)[2]
+    assert gate_measure(0.5, 0.6, {}, 0.2)[1] == 'wheels+ttr'
+    assert gate_measure(None, 0.6, dict(lidar=0.7, ekf=None), 0.15)[:3] == (0.7, 'max (disagree)', True)
+    assert gate_measure(None, None, dict(lidar=None))[0] is None
+    # no /ekf/odom in the bag -> ekf_rest_m None, gate unchanged
+    r_noekf = analyse(l1, joy, conv, erpm, scans, gain, 0.9, None, rf2o, None)[0]
+    assert r_noekf['ekf_rest_m'] is None and r_noekf['gate_source'] == 'wheels+ttr', r_noekf
+    # (c) a moving DEADMAN_RELEASED stop gets the same measures; a not-moving one none
+    dm = analyse([dict(wall='10.98', event='DEADMAN_RELEASED', detail='')], joy, conv, erpm, scans, gain, 0.9, None,
+                 rf2o, ekf)[0]
+    assert dm['gate_source'] == 'wheels+ttr' and abs(dm['time_to_rest_m'] - true_m) < 0.06, dm
+    assert 'gate' not in dm and 'brake_stop_m' not in dm and 'vesc_distance_m' not in dm, dm     # L1-only fields
+    still = analyse([dict(wall='14.5', event='DEADMAN_RELEASED', detail='')], joy, conv, erpm, scans, gain, 0.9,
+                    None, rf2o, ekf)[0]
+    assert still['verdict'] == 'not moving' and 'gate_stop_m' not in still
+    # per-speed table gate (auto_supervisor.brake_gate_limit_m): 0.50 m <= 0.70 m/s, 0.65 m at 1.0 m/s
+    assert brake_gate(0.55, 0.7).startswith('FAIL (> 0.50') and brake_gate(0.55, 1.0).startswith('PASS (<= 0.65')
+    assert brake_gate(0.55).startswith('FAIL (> 0.50')
+    # (d) old JSON rows (before 11 Dec): no new fields -> report, tape and the AUTO gate still work
+    old = dict(event='BRAKE_BUTTON', wall=10.95, reference='event', onset_s=0.03, verdict='PASS', speed_mps=1.5,
+               brake_stop_m=0.70, gate='FAIL (> 0.50 m)')
+    assert '| BRAKE_BUTTON |' in report([old]) and tape_compare([old], [(10.95, 0.6)])[0][0]['event'] is None
+    # (e) --tape: rows matched to the nearest moving stop, error per measure; a tape row with no stop near is shown
+    rows = [dict(r, wall=100.0), dict(rbad, wall=130.0), dict(still, wall=115.0)]
+    matches, summ = tape_compare(rows, [(100.8, 0.60), (129.5, 0.64), (200.0, 0.5)], window=5.0)
+    assert [m['event'] for m in matches] == ['BRAKE_BUTTON', 'BRAKE_BUTTON', None], matches
+    assert abs(matches[0]['errors']['LiDAR'] - (r['lidar_rest_m'] - 0.60)) < 1e-12
+    assert summ['wheels']['n'] == 2 and summ['EKF']['n'] == 2 and summ['RF2O']['mean_m'] > 0.05, summ
+    txt = tape_report(matches, summ)
+    assert 'NO STOP within the window' in txt and '| time to rest |' in txt
+    assert abs(parse_tape_wall('1765380000.5', 0) - 1765380000.5) < 1e-9
+    t0 = parse_tape_wall('16:25:31.5', 1765380000.0)
+    import datetime as dt
+    d0 = dt.datetime.fromtimestamp(t0)
+    assert (d0.hour, d0.minute, d0.second, d0.microsecond) == (16, 25, 31, 500000)
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / 'tape.csv'
+        f.write_text('wall,tape_m\n100.8,0.60\n129.5,0.64\n')
+        assert load_tape(f, 0) == [(100.8, 0.60), (129.5, 0.64)]
+        f.write_text('time,m\n1,2\n')
+        try:
+            load_tape(f, 0)
+            raise AssertionError('bad tape header accepted')
+        except SystemExit:
+            pass
+    print('PASS: 11 Dec: per stop wheels (VESC from the brake command), time to rest (v x rest / 2), EKF path;')
+    print('      gate_stop_m = larger of wheels / ttr when within 15 %%: a 1.5 m/s stop with a 1.30 m LiDAR jump and')
+    print('      RF2O 17 %% long passes the 1.275 m gate on wheels+ttr (old brake_stop_m fails), also through')
+    print('      auto_brake_gate; a wheel lock (wheels %.2f vs ttr %.2f m) -> max of all, flagged; moving DEADMAN stops'
+          % (rbad['vesc_brake_m'], rbad['time_to_rest_m']))
+    print('      measured; no /ekf/odom = EKF none; table gate per speed (0.50 / 0.65 m); old rows work; --tape matching')
+    print('      (nearest stop within 5 s, error per measure, HH:MM:SS or epoch).')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('folder', nargs='?')
@@ -457,7 +728,14 @@ def main():
     ap.add_argument('--brake-detail', action='store_true', help='6 Dec: commanded vs real brake current, wheel lock, '
                                                                 'deceleration (teleop_brake.md / .json)')
     ap.add_argument('--out', help='write the outputs here instead of the run folder')
+    ap.add_argument('--agree-frac', type=float, default=AGREE_FRAC,
+                    help='11 Dec: wheels and time to rest agree within this fraction of the larger (default 0.15)')
+    ap.add_argument('--tape', help='11 Dec: CSV with columns wall, tape_m (filmed stops) -> error of every measure')
+    ap.add_argument('--tape-window', type=float, default=TAPE_WINDOW_S,
+                    help='--tape: match within this many seconds of the event (default 5)')
     args = ap.parse_args()
+    if not 0.0 < args.agree_frac < 1.0:
+        ap.error('--agree-frac must be in (0, 1)')
     if args.self_test:
         self_test()
         return
@@ -465,10 +743,11 @@ def main():
         ap.error('run folder or --self-test')
     p, ps4 = vp.load(), vp.load_ps4()
     extras = {} if args.brake_detail else None
-    events, joy, conv, erpm, scans, heartbeat, rf2o = load_run(args.folder, extras)
+    events, joy, conv, erpm, scans, heartbeat, rf2o, ekf = load_run(args.folder, extras)
     rows = analyse(events, joy, conv, erpm, scans, float(vp.get(p, 'drivetrain.speed_to_erpm_gain')),
-                   float(ps4['floor_decel_mps2']), heartbeat, rf2o)
-    print('heartbeat source: %s' % heartbeat)
+                   float(ps4['floor_decel_mps2']), heartbeat, rf2o, ekf, args.agree_frac)
+    print('heartbeat source: %s; /ekf/odom: %s; agree_frac %.2f' % (heartbeat, 'yes' if ekf else 'NOT in the bag',
+                                                                    args.agree_frac))
     text = report(rows)
     print(text)
     out = Path(args.out) if args.out else Path(args.folder)
@@ -484,6 +763,15 @@ def main():
         (out / 'teleop_brake.md').write_text(bt + '\n')
         (out / 'teleop_brake.json').write_text(json.dumps(b, indent=2, default=str))
         print('written: %s' % (out / 'teleop_brake.md'))
+    if args.tape:
+        day = min((r['wall'] for r in rows), default=0.0)
+        matches, summary = tape_compare(rows, load_tape(args.tape, day), args.tape_window)
+        tt = tape_report(matches, summary)
+        print(tt)
+        (out / 'teleop_tape.md').write_text(tt + '\n')
+        (out / 'teleop_tape.json').write_text(json.dumps(dict(matches=matches, summary=summary), indent=2,
+                                                         default=str))
+        print('written: %s' % (out / 'teleop_tape.md'))
 
 
 if __name__ == '__main__':

@@ -133,6 +133,16 @@ BAG_TOPICS = [
     '/manual/drive', '/joy', '/control/request_mode', '/tf', '/tf_static',
     '/t1b_stop_converter/status', '/ps4/joy',
 ]
+# 11 Dec: teleop_ps4 (brake tests) also records /ekf/odom (session.sh brake launches odom_source:=ekf), so
+# teleop_onset.py can measure each stop on the EKF path too. Other tests unchanged.
+TELEOP_EXTRA_BAG_TOPICS = ['/ekf/odom']
+
+
+def bag_topics_for(test):
+    """topics the runner records for this test (BAG_TOPICS; teleop_ps4 adds TELEOP_EXTRA_BAG_TOPICS)"""
+    return BAG_TOPICS + (TELEOP_EXTRA_BAG_TOPICS if test == 'teleop_ps4' else [])
+
+
 PROTECTED_TOPICS = ('/drive', '/drive_calibrated')
 PROTECTED_PREFIXES = ('/commands/',)
 
@@ -2789,6 +2799,12 @@ def self_test_ramp_override(p):
             raise AssertionError('accepted --ramp-accel %r for %s' % (bad_v, bad_test))
         except SystemExit:
             pass
+    # 11 Dec: teleop_ps4 records /ekf/odom; every other test keeps BAG_TOPICS exactly
+    assert bag_topics_for('teleop_ps4') == BAG_TOPICS + ['/ekf/odom'] and '/ekf/odom' not in BAG_TOPICS
+    for t_ in ('t1b_stop', 't3_circle', 't4_straight', 'teleop'):
+        assert bag_topics_for(t_) == BAG_TOPICS, t_
+    assert not any(is_protected(t_) for t_ in bag_topics_for('teleop_ps4'))
+    print('PASS: 11 Dec: teleop_ps4 bag adds /ekf/odom (not protected); other tests unchanged')
     print('PASS: --ramp-accel: teleop_ps4 only, (0.5, 1.5] m/s^2, in memory (vehicle_params.yaml %.2f unchanged), '
           'Machine ramp follows it; other tests / out of range refused' % base)
 
@@ -3452,7 +3468,7 @@ def self_test_old_servo(p):
     st = interval_stats([0.02] * 99 + [0.25])
     assert st['over_0.20_s'] == 1 and st['p50_s'] == 0.02
     # The bag must never subscribe to the actuator chain (dry run 14 Nov: drive_subscriber_count=2).
-    bad = [t for t in BAG_TOPICS if is_protected(t)]
+    bad = [t for t in BAG_TOPICS + TELEOP_EXTRA_BAG_TOPICS if is_protected(t)]
     assert not bad, 'protected topics in BAG_TOPICS: %s' % bad
     assert all(is_protected(t) for t in ('/drive', '/drive_calibrated', '/commands/motor/speed',
                                          '/commands/motor/brake', '/commands/servo/position'))
@@ -4155,7 +4171,7 @@ def run(args):
         def vesc_speed_max(self):
             return self.get_params('vesc_driver', ['speed_max']).get('speed_max')
 
-    if any(is_protected(t) for t in BAG_TOPICS):
+    if any(is_protected(t) for t in bag_topics_for(args.test)):
         raise SystemExit('BAG_TOPICS contains an actuator-chain topic: refusing.')
     # Every exit below (return, refusal, SystemExit, Ctrl+C) leaves through RosSession,
     # which stops the spin thread before rclpy shuts down.
@@ -4646,7 +4662,7 @@ def drive_session(args, p, prof, r, node):
                 vesc_speed_max_erpm=speed_max, publish_hz=r['publish_hz'], circle=circle_info,
                 ramp_accel_mps2=r['ramp_accel_mps2'], ramp_accel_override_mps2=prof.get('ramp_accel_override_mps2'),
                 ramp_accel_vehicle_params_mps2=prof.get('ramp_accel_vehicle_params_mps2'), vehicle_params=p,
-                bag_topics=BAG_TOPICS)
+                bag_topics=bag_topics_for(args.test))
     (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
     (out / 'README.md').write_text(
         '# %s (%s)\n\n%s\n\n- Place: %s; target %.2f m/s, steer %.2f rad, steady %.1f s, %d repeats\n'
@@ -4675,7 +4691,7 @@ def drive_session(args, p, prof, r, node):
     audit_pid, t_run0 = (vesc_driver_pid() if in_graph else None), time.time()
     bag_log = open(out / 'bag.log', 'w')
     # stdin DEVNULL: the bag must never share the terminal that carries the SPACE deadman.
-    bag = subprocess.Popen(bag_command(out / 'bag', BAG_TOPICS),
+    bag = subprocess.Popen(bag_command(out / 'bag', bag_topics_for(args.test)),
                            stdin=subprocess.DEVNULL, stdout=bag_log, stderr=subprocess.STDOUT,
                            start_new_session=True)
 

@@ -19,7 +19,8 @@ brake; exactly one /exploration/drive publisher (reactive_driver) with a fresh /
 speed = the mux max_speed_mps and its per-side steering limits = the mux per-side caps, each within the converter
 table end; vesc_driver speed_max covers the speed; VESC timeout verified (vesc_timeout_check); above 0.30 m/s (5 Dec,
 armed only) >= 3 floor L1 stops from that speed with brake command -> rest <= 0.50 m (teleop_onset.json under the
-evidence root; 6 Dec: above 0.70 m/s the distance must be <= the speed-dependent guard travel at that speed - 0.15 m
+evidence root; 11 Dec: the distance is gate_stop_m = wheels + time to rest when they agree, else the max of every
+measure, flagged; runs analysed before 11 Dec: brake_stop_m; 6 Dec: above 0.70 m/s the distance must be <= the speed-dependent guard travel at that speed - 0.15 m
 (physical_path_guard.speed_dependent_travel: 0.65 m at 1.0 m/s, 1.28 m at 1.5 m/s); run the mux with
 guard_speed_dependent:=true above 1.0 m/s, where that travel exceeds the fixed 0.80 m); one /ps4/joy publisher
 with the teleop joy_node parameters + the controller check. enable_real_actuation false = a DISARMED rehearsal (the
@@ -155,12 +156,26 @@ def brake_gate_limit_m(speed):
     return speed_dependent_travel(speed) - AUTO_BRAKE_GATE_GUARD_MARGIN_M
 
 
+def stop_measure(r):
+    """11 Dec: the distance the gate judges for one teleop_onset.json row -> (m, source, disagreement text or None):
+    gate_stop_m (teleop_onset.py 11 Dec: wheels + time to rest when they agree, else the max of every measure,
+    flagged) when present, else brake_stop_m (the larger of LiDAR / RF2O; runs analysed before 11 Dec)."""
+    if r.get('gate_stop_m') is not None:
+        return float(r['gate_stop_m']), str(r.get('gate_source') or 'gate_stop_m'), \
+            (str(r.get('gate_detail') or 'disagree') if r.get('disagree') else None)
+    if r.get('brake_stop_m') is not None:
+        return float(r['brake_stop_m']), 'brake_stop_m (LiDAR/RF2O max)', None
+    return None, None, None
+
+
 def auto_brake_gate(root, speed):
     """5 Dec: AUTO above 0.30 m/s only after the floor brake test at that speed: >= 3 L1 stops (teleop_onset.json
     of armed teleop_ps4 runs under root) from >= speed - 0.05 m/s, measured brake command -> rest.
     6 Dec: EACH stop is judged against the gate for ITS OWN braking speed, brake_gate_limit_m(v_stop) (0.50 m for
     v_stop <= 0.70 m/s, as before), not the gate of the AUTO speed: a 1.40 m/s stop of 0.69 m passes its 1.12 m
-    gate and counts for 1.0 m/s. One counted stop over its own gate = refused. -> (ok, reason)."""
+    gate and counts for 1.0 m/s. One counted stop over its own gate = refused. -> (ok, reason).
+    11 Dec: the distance is stop_measure(row): gate_stop_m when present, else brake_stop_m (old runs). The reason
+    names the source of each counted stop and every flagged wheels / time-to-rest disagreement."""
     if speed <= AUTO_BRAKE_GATE_FREE_MPS + 1e-9:
         return True, '%.2f m/s <= %.2f m/s: no floor brake gate' % (speed, AUTO_BRAKE_GATE_FREE_MPS)
     stops = []
@@ -170,22 +185,31 @@ def auto_brake_gate(root, speed):
         except (OSError, ValueError):
             continue
         for r in rows if isinstance(rows, list) else []:
-            if r.get('event') == 'BRAKE_BUTTON' and r.get('brake_stop_m') is not None and \
-                    (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
-                stops.append((f.parent.name[:15], float(r['speed_mps']), float(r['brake_stop_m'])))
+            if not isinstance(r, dict) or r.get('event') != 'BRAKE_BUTTON':
+                continue
+            d, src, dis = stop_measure(r)
+            if d is not None and (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
+                stops.append((f.parent.name[:15], float(r['speed_mps']), d, src, dis))
+    srcs = sorted(set(x[3] for x in stops))
+    flags = ['%s %.2f m/s: %s' % (x[0], x[1], x[4]) for x in stops if x[4]]
+    tail = ''
+    if stops:
+        tail = '; source %s' % ', '.join('%s x%d' % (k, sum(1 for x in stops if x[3] == k)) for k in srcs)
+    if flags:
+        tail += '; DISAGREE (max of all measures used) %d: %s' % (len(flags), ' | '.join(flags))
     bad = [x for x in stops if x[2] > brake_gate_limit_m(x[1])]
     if bad:
         return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m at '
-                       'its own %.2f m/s)' % (speed, bad[0][0], bad[0][2], bad[0][1], brake_gate_limit_m(bad[0][1]),
-                                              bad[0][1]))
+                       'its own %.2f m/s; %s)' % (speed, bad[0][0], bad[0][2], bad[0][1], brake_gate_limit_m(bad[0][1]),
+                                                  bad[0][1], bad[0][3])) + tail
     if len(stops) < AUTO_BRAKE_GATE_N:
         return False, ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
                        '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>)'
-                       % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed))
+                       % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed)) + tail
     w = min(stops, key=lambda x: brake_gate_limit_m(x[1]) - x[2])          # least margin to its own gate
     return True, ('%d L1 stops from >= %.2f m/s, each within the gate of its own speed; worst %.2f m <= %.2f m '
-                  '(%s, %.2f m/s)' % (len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, w[2], brake_gate_limit_m(w[1]),
-                                      w[0], w[1]))
+                  '(%s, %.2f m/s, %s)' % (len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, w[2],
+                                          brake_gate_limit_m(w[1]), w[0], w[1], w[3])) + tail
 
 
 def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_max, gain, brake_gate=(True, ''),
@@ -358,6 +382,33 @@ def self_test():
         assert not bad1[0] and '0.70 m from 1.00 m/s (gate 0.65 m' in bad1[1], bad1    # 1.0 m/s stop of 0.70 m
         (r3 / 'teleop_onset.json').write_text(json.dumps([dict(s2, speed_mps=0.69, brake_stop_m=0.52)]))
         assert 'FAILED' in auto_brake_gate(td, 0.7)[1] and auto_brake_gate(td, 1.0)[0]   # <= 0.70: 0.50 m kept
+    # 11 Dec: gate_stop_m (teleop_onset.py) decides when present; old rows fall back to brake_stop_m
+    with tempfile.TemporaryDirectory() as td:
+        r4 = Path(td) / '20261210_162531_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        r4.mkdir()
+        g = dict(event='BRAKE_BUTTON', speed_mps=1.50)
+        jump = dict(g, brake_stop_m=1.304, gate_stop_m=0.63, gate_source='wheels+ttr', disagree=False)  # LiDAR 1.30
+        (r4 / 'teleop_onset.json').write_text(json.dumps([jump, dict(jump, gate_stop_m=0.61), dict(jump,
+                                                                                                   brake_stop_m=0.77)]))
+        ok4, why4 = auto_brake_gate(td, 1.5)
+        assert ok4 and 'wheels+ttr x3' in why4 and 'DISAGREE' not in why4, why4
+        assert not auto_brake_gate(td, 1.5)[1].startswith('floor brake test FAILED')
+        dis = dict(g, brake_stop_m=0.77, gate_stop_m=0.80, gate_source='max (disagree)', disagree=True,
+                   gate_detail='wheels 0.400 / ttr 0.630 m differ 37 % > 15 %; max = rf2o 0.800 m')
+        (r4 / 'teleop_onset.json').write_text(json.dumps([jump, jump, dis]))
+        ok5, why5 = auto_brake_gate(td, 1.5)
+        assert ok5 and 'DISAGREE (max of all measures used) 1' in why5 and 'differ 37 %' in why5, why5
+        assert 'max (disagree) x1' in why5 and 'wheels+ttr x2' in why5, why5
+        (r4 / 'teleop_onset.json').write_text(json.dumps([jump, jump, dict(dis, gate_stop_m=1.40)]))
+        bad5 = auto_brake_gate(td, 1.5)
+        assert not bad5[0] and '1.40 m from 1.50 m/s' in bad5[1] and 'max (disagree)' in bad5[1], bad5
+        old = [dict(g, brake_stop_m=0.75)] * 3                                 # analysed before 11 Dec
+        (r4 / 'teleop_onset.json').write_text(json.dumps(old))
+        ok6, why6 = auto_brake_gate(td, 1.5)
+        assert ok6 and 'brake_stop_m (LiDAR/RF2O max) x3' in why6, why6
+        (r4 / 'teleop_onset.json').write_text(json.dumps([dict(g, brake_stop_m=1.304)] + old[:2]))
+        assert not auto_brake_gate(td, 1.5)[0]                                 # old run with the jump: refused as before
+    assert stop_measure(dict(brake_stop_m=None)) == (None, None, None)
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -366,6 +417,8 @@ def self_test():
     print('      6 Dec: each stop against the gate of ITS OWN speed (0.50 m <= 0.70 m/s, else guard travel - 0.15):')
     print('      145249 (1.40/0.69, 1.24/0.56, 1.30/0.61) passes 1.0 m/s; a 1.0 m/s stop of 0.70 m fails.')
     print('PASS: above 0.70 m/s (6 Dec): limit = speed-dependent guard travel - 0.15 m (0.65 m at 1.0, 1.28 m at 1.5).')
+    print('PASS: 11 Dec: gate_stop_m decides when present (a 1.30 m LiDAR jump with wheels+ttr 0.63 m passes 1.5 m/s);')
+    print('      reason names the source per stop and every flagged disagreement; old rows use brake_stop_m.')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
     print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
     print('      re-arm needed; circle / laptop key -> KILL (STOP 0.5 s, latched until options with R1 released);')

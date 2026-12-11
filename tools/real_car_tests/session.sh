@@ -77,11 +77,12 @@ brake_files() {   # speed current -> "VESC CONVERTER" (BRAKE_TABLE_TEST_PLAN.md 
     echo "$vesc $conv"
 }
 
-brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line
+brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line (11 Dec: + odom_source:=ekf, so the
+                       # EKF runs and the teleop bag's /ekf/odom gives teleop_onset.py a third stop measure)
     local f
     f=$(brake_files "$1" "$2") || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5 and current 5 / 8 / 10 / 12 / 15 A only"
     set -- "$1" "$2" $f
-    echo "ros2 launch $REPO/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=$1 max_steer_rad:=0.28 vesc_yaml:=$CFG/$3 converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=$CFG/$4"
+    echo "ros2 launch $REPO/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=$1 max_steer_rad:=0.28 vesc_yaml:=$CFG/$3 converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=$CFG/$4 odom_source:=ekf"
 }
 
 JOY_CMD="ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false"
@@ -365,8 +366,8 @@ self_test() {
     got=$(auto_launch_cmd 0.7); [[ "$got" == *vesc_t3_erpm6480.yaml*guard_speed_dependent:=false ]] || { echo "FAIL 0.7"; fail=1; }
     ( auto_launch_cmd 1.5 ) >/dev/null 2>&1 && { echo "FAIL 1.5 AUTO accepted"; fail=1; }
     ( auto_launch_cmd 1.2 ) >/dev/null 2>&1 && { echo "FAIL 1.2 AUTO accepted"; fail=1; }
-    # the 6 Dec brake example (SESSION_PLAN step 1: 1.0 m/s, 12 A)
-    want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=1.0 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm13880_brake15.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec_brake12A.yaml"
+    # the 6 Dec brake example (SESSION_PLAN step 1: 1.0 m/s, 12 A); 11 Dec: + odom_source:=ekf (EKF in brake tests)
+    want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=1.0 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm13880_brake15.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec_brake12A.yaml odom_source:=ekf"
     got=$(brake_launch_cmd 1.0 12); [ "$got" = "$want" ] || { echo "FAIL brake 1.0/12"; echo " got  $got"; fail=1; }
     [ "$(brake_files 1.5 5)" = "vesc_teleop_erpm13880.yaml t1b_converter_teleop_t3_2dec.yaml" ] || { echo "FAIL brake 1.5/5"; fail=1; }
     [ "$(brake_files 2.0 5)" = "vesc_teleop_erpm18510_brake15.yaml t1b_converter_teleop_t3_2dec.yaml" ] || { echo "FAIL brake 2.0/5"; fail=1; }
@@ -380,7 +381,7 @@ self_test() {
     done
     [[ "$(pp_cmd /x.csv 0.7)" != *max_amcl_age_s* ]] || { echo "FAIL PP age override"; fail=1; }
     [[ "$JOY_CMD" == *"deadzone:=0.0"* ]] || { echo "FAIL joy deadzone"; fail=1; }
-    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 / 1.5 AUTO refused; brake lines and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. No ROS."
+    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 / 1.5 AUTO refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. No ROS."
     return $fail
 }
 
