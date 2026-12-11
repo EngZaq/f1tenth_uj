@@ -1,0 +1,152 @@
+"""Planner driver on the car contract (N3c, S7). NumPy, no ROS.
+
+Same shape as the team's pure_pursuit_driver: one object, one step per tick, one command for the mux AUTO input
+(/exploration/drive on the car). Per tick:
+  1. boxes: obstacle detector (car rules) on the scan -> map frame with the car pose AT THE SCAN STAMP (not the pose
+     now: at 0.7 m/s a 50 ms old scan would place a box 3.5 cm wrong) -> confirmed in 2 scans in a row -> memory
+     (2 s) -> Frenet (s, d) on the global path (the team's race_path.py file, F7c);
+  2. local plan: our planner (F10-F21) around the global path; offsets limited to the lane (`max_offset`);
+  3. follow: the team's pure_pursuit_driver.Tracker on the chosen local path (its lookahead law, ramp, pose checks);
+  4. guard pre-check: the team's reactive_driver.select (the same swept_path_guard the mux runs): the steering is
+     kept, moved to the nearest passing one, or DEAD_END.
+BLOCKED (no free candidate) and DEAD_END latch speed 0 until the mux leaves AUTO_ACTIVE (as the team's drivers).
+
+The team code (Tracker, make_path, select) is passed in, so this file does not import the car repo.
+"""
+from dataclasses import dataclass, field
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from follow_core import EMPTY_MEMORY, confirm_obstacles, remember_obstacles, speed_command, stitch_start  # noqa: E402
+from frenet_core import xy_to_sd  # noqa: E402
+from local_planner_core import PlannerParams, frenet_slope, plan  # noqa: E402
+from obstacle_detector_core import DetectorParams, detect  # noqa: E402
+
+LATCHING = ('BLOCKED', 'DEAD_END')
+
+
+@dataclass
+class PlanDriverParams:
+    speed_mps: float = 0.3          # on the racing line
+    v_avoid: float = 0.3            # while off the line (capped by speed_mps)
+    lane_half: float = 0.55         # m, half lane width (team lane 1.1 m)
+    wall_margin: float = 0.05       # m kept between the car side and the lane edge
+    half_width: float = 0.155       # m, car half-width incl. wheels
+    margin: float = 0.10            # m, planner clearance to a box
+    inflate: float = 0.07           # m added to the detector radius (it sees one face)
+    confirm_tol: float = 0.3        # m
+    memory_s: float = 2.0           # s
+    stitch_tol: float = 0.20        # m
+    max_steer: float = 0.315        # rad, smaller lock (decision 004) for feasibility
+    wheelbase: float = 0.26         # m
+    lidar_x: float = 0.215          # m ahead of the rear axle
+    latch_blocked: bool = True      # BLOCKED latches until re-arm (alone, like the team drivers); the behaviour
+                                    # driver (F16c) sets False and lets its FSM wait / fall back instead
+    detector: DetectorParams = field(default_factory=lambda: DetectorParams(max_detect_range=4.0,
+                                                                            no_return_is_open=False))
+
+    @property
+    def max_offset(self):
+        return self.lane_half - self.half_width - self.wall_margin
+
+
+def planner_params(p):
+    """PlannerParams for the car: offsets limited to the lane, car steering and wheelbase."""
+    base = PlannerParams()
+    offs = tuple(o for o in base.offsets if abs(o) <= p.max_offset + 1e-9)
+    return PlannerParams(offsets=offs, max_steer=p.max_steer, wheelbase=p.wheelbase, half_width=p.half_width,
+                         margin=p.margin, max_abs_d=max(p.lane_half, 0.1))
+
+
+def scan_boxes_to_map(scan, pose, p):
+    """Detector on a LaserScan-like object -> (x, y, r) of boxes in the map frame, using the rear-axle pose
+    (x, y, yaw) at the scan stamp; r includes `inflate`."""
+    r = np.asarray(scan.ranges, float)
+    obs, _ = detect(r, float(scan.angle_min), float(scan.angle_increment), float(scan.range_min),
+                    float(scan.range_max), p.detector)
+    if not obs:
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    x, y, th = pose
+    lx, ly = x + p.lidar_x * math.cos(th), y + p.lidar_x * math.sin(th)
+    ox = np.array([o.x for o in obs])
+    oy = np.array([o.y for o in obs])
+    c, s = math.cos(th), math.sin(th)
+    return lx + c * ox - s * oy, ly + s * ox + c * oy, np.array([o.radius for o in obs]) + p.inflate
+
+
+class PlanDriver:
+    """step(...) -> dict(publish, speed, steer, state, reason, latch, selection, ...)."""
+
+    def __init__(self, path, p, tracker, make_path, select):
+        self.path, self.p = path, p
+        self.pp = planner_params(p)
+        self.tracker, self.make_path, self.select = tracker, make_path, select
+        self.prev_xy = (np.zeros(0), np.zeros(0))
+        self.mem = EMPTY_MEMORY
+        self.prev_plan = (np.zeros(0), np.zeros(0))
+        self.last_offset = 0.0
+        self.latch = None
+
+    # -------------------------------------------------------------- boxes
+    def update_boxes(self, scan, pose_at_scan, now):
+        mx, my, mr = scan_boxes_to_map(scan, pose_at_scan, self.p)
+        ok = confirm_obstacles(*self.prev_xy, mx, my, self.p.confirm_tol)
+        self.prev_xy = (mx, my)
+        self.mem = remember_obstacles(self.mem, mx[ok], my[ok], mr[ok], now, self.p.memory_s, self.p.confirm_tol)
+        if self.mem[0].size == 0:
+            return np.zeros(0), np.zeros(0), np.zeros(0)
+        s, d = xy_to_sd(self.path, self.mem[0], self.mem[1])
+        return np.atleast_1d(s), np.atleast_1d(d), self.mem[2]
+
+    # -------------------------------------------------------------- tick
+    def step(self, scan, pose_at_scan, pose, v_meas, now, mux_mode='AUTO_ACTIVE', mux_fresh=True,
+             std_xy=None, std_yaw_deg=None, pose_age=0.0):
+        p = self.p
+        active = mux_fresh and mux_mode == 'AUTO_ACTIVE'
+        if not active:
+            self.latch = None
+        stop = dict(publish=True, speed=0.0, steer=0.0, latch=self.latch, selection=None)
+        if pose is None or scan is None or pose_at_scan is None:
+            return dict(stop, publish=False, state='STOP', reason='NO_POSE' if pose is None else 'NO_SCAN')
+        os_, od, orr = self.update_boxes(scan, pose_at_scan, now)
+        x, y, yaw = pose
+        s0, d0 = xy_to_sd(self.path, x, y)
+        s0, d0 = float(s0), float(d0)
+        slope_car = frenet_slope(self.path, s0, yaw)
+        d_start, slope, stitched = stitch_start(*self.prev_plan, s0, d0, slope_car, self.path.length,
+                                                self.path.closed, p.stitch_tol)
+        res = plan(self.path, s0, d_start, self.last_offset, os_, od, orr, self.pp, slope0=slope)
+        if res.index < 0 and stitched:
+            res = plan(self.path, s0, d0, self.last_offset, os_, od, orr, self.pp, slope0=slope_car)
+        if res.index < 0:
+            self.prev_plan = (np.zeros(0), np.zeros(0))
+            if active and self.latch is None and p.latch_blocked:
+                self.latch = 'BLOCKED'
+            return dict(stop, latch=self.latch, state='BLOCKED', reason='BLOCKED', s=s0, d=d0, n_obs=int(os_.size))
+        self.last_offset = res.offset
+        self.prev_plan = (res.s, res.d)
+        avoiding = abs(res.offset) > 1e-6 or abs(d0) > 0.25
+        self.tracker.p.speed_mps = speed_command(None, p.speed_mps, avoiding, min(p.v_avoid, p.speed_mps))
+        self.tracker.path = self.make_path(res.x, res.y, closed=False)
+        self.tracker.idx = None
+        out = self.tracker.step(pose, v_meas, now, pose_age=pose_age, std_xy=std_xy, std_yaw_deg=std_yaw_deg,
+                                mux_mode=mux_mode, mux_fresh=mux_fresh)
+        state = 'AVOID' if avoiding else 'FOLLOW'
+        if not out['publish']:
+            return dict(stop, publish=False, state='STOP', reason=out['reason'], s=s0, d=d0)
+        steer, sel, g, checks = self.select(scan, out['speed'] if out['speed'] > 0 else p.speed_mps, out['steer'])
+        if sel == 'DEAD_END' and active and self.latch is None and p.latch_blocked:
+            self.latch = 'DEAD_END'
+        if sel == 'DEAD_END' and not p.latch_blocked:
+            # inside the behaviour driver: no latch here; the FSM stops and waits like BLOCKED (Gym S9, 9 Dec:
+            # a latched planner left the FSM in STOP for good)
+            return dict(stop, steer=float(steer), state='BLOCKED', reason='DEAD_END', selection=sel,
+                        guard=g.get('reason'), offset=res.offset, s=s0, d=d0, n_obs=int(os_.size))
+        speed = 0.0 if (self.latch or not active) else out['speed']
+        return dict(publish=True, speed=speed, steer=float(steer), latch=self.latch, selection=sel,
+                    guard=g.get('reason'), state='STOP' if self.latch else state, reason=self.latch,
+                    offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'])
