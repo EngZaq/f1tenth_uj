@@ -19,6 +19,19 @@ frame (5 Dec 143551: seed 0.59 m / 175 deg off, residual looked small). When the
 the tape mark that is the saved map's origin (6 Dec: final/clean/map_clean.yaml), the slam -> AMCL offset must be ~0:
 --same-mark expects (0, 0, 0); --expect-offset gives another expected offset. Beyond OFFSET_TOL_M / OFFSET_TOL_DEG:
 FRAME MISMATCH and the judgement FAILs.
+
+11 Dec (race without live SLAM; 10 Dec: the slam frame was ~10 deg off the tape although AMCL sat on the tape):
+the judgement no longer uses live SLAM (slam / odom rigid fits and the slam frame check stay in the JSON as info).
+  placement: the AMCL pose(s) BEFORE the car moves (the last standing pose; AMCL has matched the scan to the saved
+    map by then) against the taped start: distance and heading. --same-mark expects (0, 0, 0), --expect-offset X Y
+    YAW_DEG another start; beyond OFFSET_TOL_M / OFFSET_TOL_DEG: PLACEMENT OFF -> FAIL.
+  drift vs EKF: the EKF track (/ekf/odom when recorded, else the recorded TF odom -> base_link, which the EKF owns
+    with odom_source:=ekf; a TF that equals /odom_rf2o is labelled RF2O and not used) moved onto the AMCL pose at
+    motion start (no fit), then AMCL - EKF over the rest: end / max / RMS position, end / max yaw, distance. Not a
+    FAIL: DRIFT CHECK when max > max(DRIFT_CHECK_M, DRIFT_CHECK_FRAC x distance).
+  drift vs RF2O: the same, reported only, never the reference (10 Dec: RF2O 2.1-2.4 m off after 46 m, EKF 0.27).
+  Judgement (proposed, Moatasem decides): placement OK (when an expected start is given), no AMCL jump, AMCL xy std
+  max <= XY_STD_MAX_M (= pure_pursuit max_xy_std_m).
   python3 amcl_compare.py <amcl record dir> [--out DIR] [--same-mark | --expect-offset X Y YAW_DEG]
   python3 amcl_compare.py --self-test
 """
@@ -38,6 +51,9 @@ JUMP_M, JUMP_DEG = 0.30, 15.0
 CONVERGED_M, CONVERGED_HOLD_S = 0.15, 2.0
 JUDGE = dict(rms_m=0.10, max_m=0.25, yaw_rms_deg=3.0, converge_s=5.0)
 OFFSET_TOL_M, OFFSET_TOL_DEG = 0.15, 5.0     # 6 Dec --same-mark / --expect-offset: tape-mark placement tolerance
+XY_STD_MAX_M = 0.20                          # 11 Dec judgement: = pure_pursuit_driver max_xy_std_m
+DRIFT_CHECK_M, DRIFT_CHECK_FRAC = 0.30, 0.02  # 11 Dec: AMCL - EKF max beyond max(0.30 m, 2 % of the distance) = CHECK
+SAME_TRACK_M = 0.01                          # TF odom -> base_link within 1 cm of /odom_rf2o everywhere = RF2O's TF
 
 
 def yaw_of(q):
@@ -100,6 +116,76 @@ def tracks_from(data):
         odom.append((t,) + ob)
         slam.append((t,) + compose(mo, ob) if mo is not None else None)
     return amcl, slam, odom
+
+
+def stamp(h):
+    return h.stamp.sec + h.stamp.nanosec * 1e-9
+
+
+def odom_series(msgs):
+    s = Series()
+    for _, m in msgs or []:
+        s.add(stamp(m.header), (m.pose.pose.position.x, m.pose.pose.position.y, yaw_of(m.pose.pose.orientation)))
+    s.finish()
+    return s
+
+
+def extra_tracks(data, amcl, odom_tf):
+    """11 Dec: -> (ekf track, its source label, rf2o track), each matched to the AMCL times (entries may be None).
+    EKF = /ekf/odom when recorded; else the TF odom -> base_link unless that TF is RF2O's own (same track)."""
+    rf, ek = odom_series(data.get('/odom_rf2o')), odom_series(data.get('/ekf/odom'))
+    rf2o = [((a[0],) + rf.at(a[0], 0.2)) if rf.at(a[0], 0.2) is not None else None for a in amcl]
+    if ek.t:
+        return [((a[0],) + ek.at(a[0], 0.2)) if ek.at(a[0], 0.2) is not None else None for a in amcl], \
+            '/ekf/odom', rf2o
+    d = [math.hypot(o[1] - r[1], o[2] - r[2]) for o, r in zip(odom_tf, rf2o) if r is not None and o is not None]
+    if d and max(d) <= SAME_TRACK_M:
+        return [None] * len(amcl), 'none (TF odom -> base_link = RF2O)', rf2o
+    return list(odom_tf), 'TF odom -> base_link (EKF with odom_source:=ekf)', rf2o
+
+
+def inverse(p):
+    c, s = math.cos(p[2]), math.sin(p[2])
+    return (-(c * p[0] + s * p[1]), -(-s * p[0] + c * p[1]), wrap(-p[2]))
+
+
+def placement(amcl, ms, expect=None):
+    """11 Dec: the last AMCL pose before motion start vs the taped start (expect, default (0, 0, 0))"""
+    e = expect or (0.0, 0.0, 0.0)
+    st = [a for a in amcl if ms is None or a[0] < ms]
+    if not st:
+        return dict(n_standing=0, problem='no AMCL pose before the car moved')
+    a = st[-1]
+    d = math.hypot(a[1] - e[0], a[2] - e[1])
+    dy = math.degrees(wrap(a[3] - math.radians(e[2])))
+    return dict(n_standing=len(st), pose=dict(x=round(a[1], 3), y=round(a[2], 3), yaw_deg=round(math.degrees(a[3]), 2)),
+                first_pose=dict(x=round(st[0][1], 3), y=round(st[0][2], 3), yaw_deg=round(math.degrees(st[0][3]), 2)),
+                expected=dict(x=e[0], y=e[1], yaw_deg=e[2]), distance_m=round(d, 3), heading_deg=round(dy, 2),
+                xy_std_m=round(a[4], 3), ok=bool(d <= OFFSET_TOL_M and abs(dy) <= OFFSET_TOL_DEG))
+
+
+def drift(amcl, ref, ms):
+    """11 Dec: ref track moved onto the AMCL pose at motion start (no fit); AMCL - ref afterwards"""
+    if ms is None:
+        return None
+    pairs = [(a, r) for a, r in zip(amcl, ref) if r is not None and a[0] >= ms]
+    if len(pairs) < 5:
+        return None
+    a0, r0 = pairs[0]
+    T = compose(a0[1:4], inverse(r0[1:4]))
+    d, dy, dist = [], [], 0.0
+    for i, (a, r) in enumerate(pairs):
+        q = compose(T, r[1:4])
+        d.append(math.hypot(a[1] - q[0], a[2] - q[1]))
+        dy.append(math.degrees(wrap(a[3] - q[2])))
+        if i:
+            dist += math.hypot(a[1] - pairs[i - 1][0][1], a[2] - pairs[i - 1][0][2])
+    d, dy = np.array(d), np.array(dy)
+    lim = max(DRIFT_CHECK_M, DRIFT_CHECK_FRAC * dist)
+    return dict(n=len(pairs), distance_m=round(dist, 2), end_m=round(float(d[-1]), 3), max_m=round(float(d.max()), 3),
+                rms_m=round(float(np.sqrt(np.mean(d ** 2))), 3), end_pct=round(100.0 * float(d[-1]) / dist, 2) if dist > 0
+                else None, yaw_end_deg=round(float(dy[-1]), 2), yaw_max_deg=round(float(np.abs(dy).max()), 2),
+                check_limit_m=round(lim, 3), check=bool(d.max() > lim))
 
 
 def fit_rigid(src, dst):
@@ -175,25 +261,64 @@ def offset_problem(fit, expect):
     return None
 
 
-def analyse(amcl, slam, odom, expect_offset=None):
-    ms = motion_start(odom)
+def analyse(amcl, slam, odom, expect_offset=None, ekf=None, ekf_source='TF odom -> base_link', rf2o=None):
+    """11 Dec: judgement = placement (when expect_offset) + jumps + xy std; slam only as info. ekf None = odom."""
+    ekf = odom if ekf is None else ekf
+    ekf_ok = [e for e in ekf if e is not None]
+    ms = motion_start(ekf_ok) if ekf_ok else motion_start(odom)
     res = dict(amcl_poses=len(amcl), motion_start_s=None if ms is None or not amcl else round(ms - amcl[0][0], 2),
-               slam=compare(amcl, slam, ms), odom=compare(amcl, odom, ms), jumps=jumps(amcl),
+               jumps=jumps(amcl),
                xy_std_median_m=round(float(np.median([a[4] for a in amcl])), 3) if amcl else None,
-               xy_std_max_m=round(float(np.max([a[4] for a in amcl])), 3) if amcl else None)
-    s = res['slam']
-    res['judgement'] = 'NO DATA' if s is None else (
-        'PASS (proposed rule)' if (s['rms_m'] <= JUDGE['rms_m'] and s['max_m'] <= JUDGE['max_m'] and
-                                   s['yaw_rms_deg'] <= JUDGE['yaw_rms_deg'] and not res['jumps'] and
-                                   s['converged_s'] is not None and s['converged_s'] <= JUDGE['converge_s'])
-        else 'FAIL (proposed rule): see the numbers')
+               xy_std_max_m=round(float(np.max([a[4] for a in amcl])), 3) if amcl else None,
+               placement=placement(amcl, ms, expect_offset) if amcl else None,
+               ekf_source=ekf_source, drift_ekf=drift(amcl, ekf, ms) if amcl else None,
+               drift_rf2o_info=drift(amcl, rf2o, ms) if amcl and rf2o is not None else None,
+               slam_info=compare(amcl, slam, ms), odom_rigid_fit_info=compare(amcl, odom, ms))
+    if not amcl:
+        res['judgement'] = 'NO DATA'
+        return res
+    why = []
+    pl = res['placement']
     if expect_offset is not None:
-        res['expected_offset'] = dict(x=expect_offset[0], y=expect_offset[1], yaw_deg=expect_offset[2])
-        res['frame_check'] = offset_problem(s, expect_offset) or 'OK (within %.2f m / %.0f deg)' % (
-            OFFSET_TOL_M, OFFSET_TOL_DEG)
-        if res['frame_check'].startswith('FRAME MISMATCH'):
-            res['judgement'] = 'FAIL (proposed rule): ' + res['frame_check']
+        if pl.get('n_standing', 0) == 0:
+            why.append('PLACEMENT UNKNOWN: ' + pl['problem'])
+        elif not pl['ok']:
+            why.append('PLACEMENT OFF: standing AMCL pose %.2f m / %+.1f deg from the taped start (tolerance %.2f m / '
+                       '%.0f deg)' % (pl['distance_m'], pl['heading_deg'], OFFSET_TOL_M, OFFSET_TOL_DEG))
+    if res['jumps']:
+        why.append('%d AMCL jump(s)' % len(res['jumps']))
+    if res['xy_std_max_m'] > XY_STD_MAX_M:
+        why.append('AMCL xy std max %.3f > %.2f m' % (res['xy_std_max_m'], XY_STD_MAX_M))
+    res['judgement'] = 'FAIL (proposed rule): ' + '; '.join(why) if why else 'PASS (proposed rule)'
+    de = res['drift_ekf']
+    if de is None:
+        res['judgement'] += '; drift vs EKF: %s' % ('the car did not move' if ms is None else
+                                                    'no EKF track (%s)' % ekf_source)
+    elif de['check']:
+        res['judgement'] += '; DRIFT CHECK: AMCL - EKF max %.2f m > %.2f m' % (de['max_m'], de['check_limit_m'])
+    if expect_offset is not None and res['slam_info'] is not None:
+        res['frame_check_slam_info'] = offset_problem(res['slam_info'], expect_offset) or 'OK'
     return res
+
+
+def summary_lines(res):
+    """11 Dec: the human-readable lines session.sh judge prints"""
+    out = []
+    pl = res.get('placement') or {}
+    if pl.get('n_standing'):
+        out.append('placement: standing AMCL pose (%.3f, %.3f, %+.1f deg) -> %.3f m / %+.1f deg from the start (%s)' % (
+            pl['pose']['x'], pl['pose']['y'], pl['pose']['yaw_deg'], pl['distance_m'], pl['heading_deg'],
+            'ok' if pl['ok'] else 'OFF'))
+    elif pl:
+        out.append('placement: %s' % pl.get('problem'))
+    for key, name in (('drift_ekf', 'drift vs EKF (%s)' % res.get('ekf_source')), ('drift_rf2o_info', 'drift vs RF2O (info, not the reference)')):
+        d = res.get(key)
+        out.append('%s: %s' % (name, 'n/a' if not d else 'end %.3f m (%.2f %% of %.1f m), max %.3f, RMS %.3f m, yaw end %+.1f / max %.1f deg' % (
+            d['end_m'], d['end_pct'] or 0.0, d['distance_m'], d['max_m'], d['rms_m'], d['yaw_end_deg'], d['yaw_max_deg'])))
+    out.append('jumps %d, xy std median %s / max %s m' % (len(res.get('jumps') or []), res.get('xy_std_median_m'),
+                                                          res.get('xy_std_max_m')))
+    out.append('judgement: %s' % res.get('judgement'))
+    return out
 
 
 def self_test():
@@ -212,35 +337,53 @@ def self_test():
     amcl = [(t, x + rng.normal(0, 0.03), y + rng.normal(0, 0.03), wrap(yw + rng.normal(0, 0.01)), 0.05)
             for t, x, y, yw in truth]
     r = analyse(amcl, slam, odom)
-    assert r['slam']['rms_m'] < 0.06 and r['jumps'] == [] and r['judgement'].startswith('PASS'), r
-    assert abs(abs(r['slam']['offset']['yaw_deg']) - 2.0) < 0.3, r['slam']
-    assert r['odom']['rms_m'] < 0.2 and abs(r['motion_start_s'] - 5.2) < 0.3, r
+    assert r['slam_info']['rms_m'] < 0.06 and r['jumps'] == [] and r['judgement'].startswith('PASS'), r
+    assert abs(abs(r['slam_info']['offset']['yaw_deg']) - 2.0) < 0.3, r['slam_info']
+    assert r['odom_rigid_fit_info']['rms_m'] < 0.2 and abs(r['motion_start_s'] - 5.2) < 0.3, r
     # a 1.5 m jump for 3 s in the middle: jumps found, FAIL
     bad = [(a[0], a[1] + (1.5 if 25 <= a[0] < 28 else 0.0)) + a[2:] for a in amcl]
     rb = analyse(bad, slam, odom)
-    assert len(rb['jumps']) == 2 and rb['judgement'].startswith('FAIL') and rb['slam']['max_m'] > 1.0, rb
-    # lost at the start (2 m off for 8 s of motion): converged late -> FAIL; no slam -> NO DATA
+    assert len(rb['jumps']) == 2 and rb['judgement'].startswith('FAIL') and rb['slam_info']['max_m'] > 1.0, rb
+    # 11 Dec: no live SLAM -> the judgement still comes from AMCL + EKF (was NO DATA)
+    ns = analyse(amcl, [None] * len(amcl), odom, (0.0, 0.0, 0.0))
+    assert ns['judgement'].startswith('PASS') and ns['slam_info'] is None, ns
+    # placement: the standing poses are at the start (noise 3 cm) -> ok; the car 2 m off the tape while standing
+    # (AMCL lost at the start) -> PLACEMENT OFF -> FAIL; an expected start 0.6 m / 175 deg away -> FAIL
+    pl = r['placement']
+    assert pl['n_standing'] > 20 and pl['distance_m'] < 0.1 and pl['ok'], pl
     late = [(a[0], a[1] + (2.0 * max(0.0, 1 - (a[0] - 5.0) / 8.0) if a[0] < 13 else 0.0)) + a[2:] for a in amcl]
-    rl = analyse(late, slam, odom)
-    assert rl['slam']['converged_s'] is not None and rl['slam']['converged_s'] > 5.0, rl['slam']
-    assert rl['judgement'].startswith('FAIL')
-    assert analyse(amcl, [None] * len(amcl), odom)['judgement'] == 'NO DATA'
-    # 6 Dec frame check: the self-test slam frame is offset (0.1, -0.05, 2 deg) from AMCL's
-    assert 'frame_check' not in r
-    fit_off = r['slam']['offset']
-    ok = analyse(amcl, slam, odom, (fit_off['x'], fit_off['y'], fit_off['yaw_deg']))
-    assert ok['frame_check'].startswith('OK') and ok['judgement'].startswith('PASS'), ok
-    assert analyse(amcl, slam, odom, (0.0, 0.0, 0.0))['frame_check'].startswith('OK')      # 0.11 m / 2 deg
+    rl = analyse(late, slam, odom, (0.0, 0.0, 0.0))
+    assert rl['judgement'].startswith('FAIL') and 'PLACEMENT OFF' in rl['judgement'], rl['judgement']
+    assert analyse(late, slam, odom)['placement']['ok'] is False            # reported without an expected start too
     mis = analyse(amcl, slam, odom, (0.6, 0.0, 175.0))
-    assert mis['frame_check'].startswith('FRAME MISMATCH') and mis['judgement'].startswith('FAIL'), mis
+    assert 'PLACEMENT OFF' in mis['judgement'] and mis['frame_check_slam_info'].startswith('FRAME MISMATCH'), mis
+    rot = [(a[0], a[1], a[2], wrap(a[3] + math.radians(7.0)), a[4]) for a in amcl]   # heading 7 deg off the tape
+    assert 'PLACEMENT OFF' in analyse(rot, slam, odom, (0.0, 0.0, 0.0))['judgement']
+    ms_ = motion_start(odom)
+    assert placement([a for a in amcl if a[0] >= ms_], ms_)['n_standing'] == 0             # no pose before motion
+    # drift vs EKF anchored at motion start (no fit): odom 1 % scale + 0.5 deg/min -> small; RF2O 8 % -> large but
+    # only reported; an EKF drifting 8 % -> DRIFT CHECK, still PASS (not a FAIL by itself)
+    rf2o = [(t, 1.08 * x, 1.08 * y, yw) for t, x, y, yw in truth]
+    r2 = analyse(amcl, slam, odom, (0.0, 0.0, 0.0), ekf=odom, ekf_source='/ekf/odom', rf2o=rf2o)
+    de, dr = r2['drift_ekf'], r2['drift_rf2o_info']
+    assert de['max_m'] < 0.25 and not de['check'] and 20.0 < de['distance_m'] < 27.0, de   # 22.4 m + AMCL noise
+    assert dr['max_m'] > 0.5 and r2['judgement'] == 'PASS (proposed rule)', (dr, r2['judgement'])
+    r3 = analyse(amcl, slam, odom, (0.0, 0.0, 0.0), ekf=rf2o, ekf_source='/ekf/odom')
+    assert r3['drift_ekf']['check'] and r3['judgement'].startswith('PASS') and 'DRIFT CHECK' in r3['judgement'], r3
+    # xy std above the PP limit -> FAIL
+    wide = [a[:4] + (0.25 if a[0] > 30 else 0.05,) for a in amcl]
+    assert 'xy std' in analyse(wide, slam, odom)['judgement']
+    assert len(summary_lines(r2)) == 5 and summary_lines(r2)[0].startswith('placement: standing AMCL pose')
     y, tx, ty = fit_rigid(np.array([[0, 0], [1, 0], [0, 1.0]]), np.array([[1, 1], [1, 2], [0, 1.0]]))
     assert abs(math.degrees(y) - 90) < 1e-6 and abs(tx - 1) < 1e-9 and abs(ty - 1) < 1e-9
-    print('PASS: AMCL vs live SLAM / odom after a rigid fit (frame offset 2 deg / 0.1 m recovered), residual RMS / '
-          'max / yaw, jumps (> %.2f m or > %.0f deg per update), convergence (< %.2f m for %.0f s), proposed '
-          'judgement PASS on a clean lap, FAIL with a jump or late convergence, NO DATA without SLAM. No ROS.'
+    print('PASS: AMCL vs live SLAM / odom after a rigid fit (info only since 11 Dec; frame offset 2 deg / 0.1 m '
+          'recovered), residual RMS / max / yaw, jumps (> %.2f m or > %.0f deg per update), convergence (< %.2f m '
+          'for %.0f s); judgement PASS on a clean lap, FAIL with a jump. No ROS.'
           % (JUMP_M, JUMP_DEG, CONVERGED_M, CONVERGED_HOLD_S))
-    print('PASS: 6 Dec frame check (--same-mark / --expect-offset): offset within %.2f m / %.0f deg OK; 0.6 m / 175 deg '
-          'off -> FRAME MISMATCH -> FAIL; not asked -> no check (unchanged).' % (OFFSET_TOL_M, OFFSET_TOL_DEG))
+    print('PASS: 11 Dec judgement without live SLAM: placement = the last standing AMCL pose vs the taped start (2 m '
+          'off / 7 deg / expected start 0.6 m 175 deg away -> PLACEMENT OFF; no standing pose -> UNKNOWN); drift vs '
+          'EKF anchored at the motion start (1 %% scale: small; 8 %% -> DRIFT CHECK, not a FAIL); RF2O reported only; '
+          'xy std > %.2f m -> FAIL; no SLAM -> still judged; slam frame check kept as info.' % XY_STD_MAX_M)
 
 
 def main():
@@ -258,8 +401,10 @@ def main():
     expect = (0.0, 0.0, 0.0) if a.same_mark else (tuple(a.expect_offset) if a.expect_offset else None)
     import analyze as A
     rec = Path(a.record).expanduser()
-    amcl, slam, odom = tracks_from(A.read_bag(rec))
-    res = analyse(amcl, slam, odom, expect)
+    data = A.read_bag(rec)
+    amcl, slam, odom = tracks_from(data)
+    ekf, ekf_source, rf2o = extra_tracks(data, amcl, odom)
+    res = analyse(amcl, slam, odom, expect, ekf=ekf, ekf_source=ekf_source, rf2o=rf2o)
     txt = json.dumps(res, indent=1)
     print(txt)
     out = Path(a.out).expanduser() if a.out else rec.parent / (rec.name + '_compare')
@@ -272,7 +417,7 @@ def main():
         fig, (ax, bx) = plt.subplots(1, 2, figsize=(13, 5.5))
         ax.plot([p[1] for p in amcl], [p[2] for p in amcl], '-', lw=1.2, label='AMCL (saved map)')
         for name, ref in (('slam', slam), ('odom', odom)):
-            fit = res[name]
+            fit = res['slam_info' if name == 'slam' else 'odom_rigid_fit_info']
             if not fit:
                 continue
             yw, tx, ty = math.radians(fit['offset']['yaw_deg']), fit['offset']['x'], fit['offset']['y']
@@ -294,6 +439,7 @@ def main():
         fig.savefig(out / 'amcl_compare.png', dpi=110)
     except ImportError:
         pass
+    print('\n'.join(summary_lines(res)))
     print('-> %s/amcl_compare.json / .png' % out)
     return 0
 

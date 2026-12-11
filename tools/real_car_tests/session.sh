@@ -419,6 +419,21 @@ amcl_for_run() {   # run dir -> the AMCL record that ran with it: newest *_amcl_
     return 1
 }
 
+wait_bag() {   # bag dir [max s] -> 0 once metadata.yaml exists and no `ros2 bag record -o <dir>` runs (11 Dec: the
+               # 154530 replay read a bag still being closed: "No storage could be initialized")
+    local d="${1%/}" n="${2:-${SESSION_BAG_WAIT_S:-90}}" i
+    for i in $(seq 1 "$n"); do
+        if [ -f "$d/metadata.yaml" ] && ! pgrep -f -- "bag record -o $d( |\$)" >/dev/null 2>&1; then
+            [ "$i" -gt 1 ] && echo "  $d: closed after ~$i s"
+            return 0
+        fi
+        [ "$i" = 1 ] && echo "  waiting for $d: metadata.yaml + recorder exit (max $n s)"
+        sleep 1
+    done
+    echo "  $d: $([ -f "$d/metadata.yaml" ] && echo 'recorder still running' || echo 'no metadata.yaml') after $n s"
+    return 1
+}
+
 phase_judge() {
     local cur="${1:-}" run amcl verdicts=() out s
     run=$(ls -d "$EVID"/real_car_tests/*_armed 2>/dev/null | sort | tail -1)
@@ -428,13 +443,21 @@ phase_judge() {
     *_auto_pp_*|*_auto_reactive_*)
         amcl=$(amcl_for_run "$run")
         [ -n "$amcl" ] || echo "no AMCL record started within 30 min before this run: AMCL / PP replay skipped"
+        if [ -n "$amcl" ] && ! wait_bag "$amcl"; then
+            verdicts+=("AMCL $(basename "$amcl"): SKIPPED (record not closed: session.sh stop first, then judge again)")
+            amcl=""
+        fi
         if [ -n "$amcl" ]; then
+            # 11 Dec: placement vs the taped start (standing AMCL poses), drift vs EKF anchored at motion start, RF2O
+            # info only; no live SLAM in the judgement
             say "[amcl] python3 tools/real_car_tests/amcl_compare.py $amcl --same-mark"
-            python3 tools/real_car_tests/amcl_compare.py "$amcl" --same-mark | tail -8
+            python3 tools/real_car_tests/amcl_compare.py "$amcl" --same-mark 2>/dev/null | tail -6 | head -5 | sed 's/^/  /'
             s=$(python3 -c "import json,sys; j=json.load(open(sys.argv[1])); print(j.get('judgement','?'))" "${amcl}_compare/amcl_compare.json" 2>/dev/null)
             verdicts+=("AMCL $(basename "$amcl"): ${s:-no amcl_compare.json}")
         fi
-        if [[ "$run" == *_auto_pp_* ]] && [ -n "$amcl" ]; then
+        if [[ "$run" == *_auto_pp_* ]] && [ -n "$amcl" ] && ! wait_bag "$run/bag"; then
+            verdicts+=("PP replay: SKIPPED (run bag not closed: quit the supervisor with q, then judge again)")
+        elif [[ "$run" == *_auto_pp_* ]] && [ -n "$amcl" ]; then
             . "$STATE" 2>/dev/null
             local p="${PATH_CSV:-$(ls -t "$(newest_map_dir)"/path/path_*.csv 2>/dev/null | head -1)}"
             out="$EVID/session/pp_replay/$(basename "$run")"
@@ -444,8 +467,10 @@ phase_judge() {
             s=$(python3 -c "
 import json,sys
 j=json.load(open(sys.argv[1]))
-m=j.get('not_published_while_moving',{}); ok=not m and j['xte_max']<=0.15
-print('%s: XTE max %.3f m (clean lap <= 0.15), RMS %.3f; not published while moving %s; steering corr %s' % ('PASS' if ok else 'FAIL', j['xte_max'], j['xte_rms'], m or 'none', j['steer_corr']))" "$out/pp_replay.json" 2>&1 | tail -1)
+m=j.get('not_published_while_moving',{}); x=j.get('xte_moving')
+ok=not m and x is not None and x['xte_max']<=0.15
+mv='XTE max %.3f m / RMS %.3f at speed (from %.1f s, v >= 0.9 x %.2f)' % (x['xte_max'], x['xte_rms'], x['from_s'], x['target_mps']) if x else 'never reached 0.9 x target speed'
+print('%s: %s (clean lap <= 0.15); whole run incl. the standing start: max %.3f / RMS %.3f; not published while moving %s; steering corr %s' % ('PASS' if ok else 'FAIL', mv, j['xte_max'], j['xte_rms'], m or 'none', j['steer_corr']))" "$out/pp_replay.json" 2>&1 | tail -1)
             verdicts+=("PP replay: $s")
         fi
         s=$(python3 -c "
@@ -584,8 +609,20 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
 " "$t"
     out=$(cd "$REPO_LOCAL" && profile_report "$t/c05.csv" 1.0 2>&1); [[ "$out" == *"minimum 0.87 m/s"* ]] || { echo "FAIL profile R 0.5: $out"; fail=1; }
     out=$(cd "$REPO_LOCAL" && profile_report "$t/c10.csv" 1.0 2>&1); [[ "$out" == *"minimum 1.00 m/s"*"(flat"* ]] || { echo "FAIL profile R 1.0: $out"; fail=1; }
+    # wait_bag: no metadata -> wait fails; metadata + a recorder still writing that dir -> fails; recorder gone -> ok;
+    # a recorder of ANOTHER dir (<run>/ftg_shadow vs <run>/bag) does not block
+    mkdir -p "$t/run/bag"
+    wait_bag "$t/run/bag" 1 >/dev/null && { echo "FAIL wait_bag without metadata.yaml"; fail=1; }
+    touch "$t/run/bag/metadata.yaml"
+    bash -c "exec -a 'ros2 bag record -o $t/run/bag' sleep 30" & local rp=$!
+    bash -c "exec -a 'ros2 bag record -o $t/run/ftg_shadow' sleep 30" & local rp2=$!
+    sleep 0.3
+    wait_bag "$t/run/bag" 2 >/dev/null && { echo "FAIL wait_bag with the recorder running"; fail=1; }
+    kill $rp; wait $rp 2>/dev/null
+    wait_bag "$t/run/bag" 2 >/dev/null || { echo "FAIL wait_bag after the recorder exited"; fail=1; }
+    kill $rp2; wait $rp2 2>/dev/null
     rm -rf "$t"
-    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 / 1.5 AUTO refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks). No ROS."
+    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 / 1.5 AUTO refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). No ROS."
     return $fail
 }
 

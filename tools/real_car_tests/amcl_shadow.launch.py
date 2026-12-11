@@ -76,6 +76,11 @@ def stack_running():
     return [ln for ln in out.splitlines() if 'pgrep' not in ln]
 
 
+def record_cmd(out):
+    """record:= -> the bag command. 11 Dec: + /ekf/odom (amcl_compare.py drift vs EKF; older records use the TF)"""
+    return ['ros2', 'bag', 'record', '-o', out, '/amcl_shadow/pose', '/tf', '/tf_static', '/odom_rf2o', '/ekf/odom']
+
+
 def bag_play_cmd(bag, rate):
     if not rate > 0.0:
         raise ValueError('rate must be > 0')
@@ -104,6 +109,9 @@ def self_test():
     assert 'LOCALHOST' in replay_problem({'ROS_DOMAIN_ID': '89'}, [])
     msg = replay_problem(ok, ['6830 /x/vesc_driver_node --ros-args', '6816 /x/rf2o_laser_odometry_node'])
     assert 'vesc_driver_node' in msg and 'rf2o_laser_odometry_node' in msg, msg
+    assert record_cmd('/r') == ['ros2', 'bag', 'record', '-o', '/r', '/amcl_shadow/pose', '/tf', '/tf_static',
+                                '/odom_rf2o', '/ekf/odom']
+    assert not any(t.startswith('/drive') or t.startswith('/commands') for t in record_cmd('/r'))
     c = bag_play_cmd('/b/bag', 1.0)
     assert c[:4] == ['ros2', 'bag', 'play', '/b/bag'] and '--clock' in c and c[-4:] == ['--topics', '/scan', '/tf',
                                                                                        '/tf_static'], c
@@ -189,8 +197,7 @@ def setup(context):
                                                                               'amcl_shadow']}, sim]),
     ]
     if a['record']:
-        actions.append(ExecuteProcess(cmd=['ros2', 'bag', 'record', '-o', a['record'], '/amcl_shadow/pose',
-                                           '/tf', '/tf_static', '/odom_rf2o'], output='screen'))
+        actions.append(ExecuteProcess(cmd=record_cmd(a['record']), output='screen'))
     # -w 1: wait until AMCL subscribes; 3 copies 0.5 s apart (AMCL takes the last; harmless while still)
     seeder = ExecuteProcess(cmd=['ros2', 'topic', 'pub', '-w', '1', '-t', '3', '-r', '2', SEED_TOPIC,
                                  'geometry_msgs/msg/PoseWithCovarianceStamped', seed], output='screen')

@@ -535,6 +535,21 @@ def motion_triggered(am, odom_at, min_d=0.025, min_a=0.03):
     return am[keep]
 
 
+def xte_split(t, v, xte, target, frac=0.9):
+    """11 Dec: XTE without the standing start: from the first tick with |v| >= frac x target to the end.
+    -> dict(target_mps, from_s, xte_rms, xte_max, ticks) or None when the speed never got there."""
+    t, v, xte = np.asarray(t, float), np.abs(np.asarray(v, float)), np.asarray(xte, float)
+    if not (target and target > 0):
+        return None
+    k = np.nonzero(v >= frac * target)[0]
+    if not k.size:
+        return None
+    e = xte[k[0]:]
+    return dict(target_mps=round(float(target), 3), frac=frac, from_s=round(float(t[k[0]]), 2),
+                xte_rms=round(float(np.sqrt(np.mean(e ** 2))), 3), xte_max=round(float(np.abs(e).max()), 3),
+                ticks=int(e.size))
+
+
 def replay(folder, amcl_bag, path_csv, out_dir, params=None, no_refresh=False):
     """The run's odometry TF (odom -> base_link) + the AMCL record (/amcl_shadow/pose) -> composed pose at 20 Hz
     over the run's AUTO_ACTIVE time; the tracker's steering vs the car's /exploration/drive steering.
@@ -609,6 +624,11 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None, no_refresh=False):
             if abs(r[11]) > MOVING_MPS:
                 moving_reasons[r[10]] = moving_reasons.get(r[10], 0) + 1
     vv = np.abs(np.array([r[11] for r in rows]))
+    # 11 Dec: the run's target speed = the largest speed the car's driver commanded while AUTO_ACTIVE (the replay
+    # tracker's own speed parameter is not the run's); else the tracker's
+    cmd = drv[(drv[:, 0] >= t0) & (drv[:, 0] <= t1), 1] if len(drv) else np.array([])
+    target = float(cmd.max()) if cmd.size and cmd.max() > 0 else (tr.p.v_max_mps if tr.p.speed_profile
+                                                                    else tr.p.speed_mps)
     starts = int(np.sum((vv[1:] > MOVING_MPS) & (vv[:-1] <= MOVING_MPS)))
     st_starts = sum(1 for i in range(1, len(rows)) if rows[i][10] == 'AMCL_STALE' and rows[i - 1][10] != 'AMCL_STALE')
     s = dict(ticks=len(rows), duration_s=round(float(a[-1, 0]), 1),
@@ -617,6 +637,7 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None, no_refresh=False):
              xte_rms=round(float(np.sqrt(np.mean(a[:, 6] ** 2))), 3), xte_max=round(float(np.abs(a[:, 6]).max()), 3),
              not_published_ticks=reasons, not_published_while_moving=moving_reasons,
              motion_starts=starts, amcl_stale_events=st_starts, no_refresh=bool(no_refresh),
+             xte_moving=xte_split(a[:, 0], vv, a[:, 6], target),
              amcl_poses_used=int(len(am)), amcl_age_from_motion_start=bool(tr.p.amcl_age_from_motion_start))
     json.dump(s, open(Path(out_dir) / 'pp_replay.json', 'w'), indent=1)
     fig, axs = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
@@ -788,6 +809,14 @@ def self_test():
     assert m['xte_max'] > 0.2 or m['clamp_s'] > 0.5, ('0.35 s late without compensation should fail the bounds', m)
     m = dl[(0.35, 0.25)]
     assert m['xte_rms'] <= 0.05 and m['xte_max'] <= 0.12 and m['clamp_s'] == 0.0, m
+    # 11 Dec: XTE without the standing start (replay / judge): from v >= 0.9 x target on
+    tt = np.arange(0.0, 10.0, 0.05)
+    vv_ = np.minimum(1.0, 0.5 * np.maximum(0.0, tt - 1.0))           # stands 1 s, 0.5 m/s^2 to 1.0 at t = 3 s
+    xe = np.where(tt < 2.8, 0.25, 0.03 * np.sin(tt))                 # 0.25 m off the line at the start
+    xs = xte_split(tt, vv_, xe, 1.0)
+    assert abs(xs['from_s'] - 2.8) < 0.051 and xs['xte_max'] <= 0.03 + 1e-9, xs
+    assert np.abs(xe).max() == 0.25                                  # the full-run number keeps the start
+    assert xte_split(tt, 0.5 * vv_, xe, 1.0) is None and xte_split(tt, vv_, xe, 0.0) is None
     # 6 Dec: supervisor fields (auto_supervisor --driver pure_pursuit)
     assert supervisor_fields(validate({})) == dict(mode='pure_pursuit', speed_param=0.3, limits=[0.349, -0.315])
     assert supervisor_fields(validate(dict(speed_profile=True, v_max_mps=1.5)))['speed_param'] == 1.5
@@ -800,7 +829,8 @@ def self_test():
           'restart it; the 6 Dec rule reproduces the start failure); zero speed unless AUTO_ACTIVE; clamp left 0.349 '
           '/ right 0.315 rad; steer_delay_s (default 0 = identical steering; projection exact on a line and an arc; '
           'oval R 1.0 m at 1.0 m/s: steering 0.15 s late XTE RMS %.3f / max %.3f m; 0.35 s late without compensation '
-          'max %.3f m, clamp %.2f s; with steer_delay_s 0.25 RMS %.3f / max %.3f m, clamp %.2f s). No ROS.' % (
+          'max %.3f m, clamp %.2f s; with steer_delay_s 0.25 RMS %.3f / max %.3f m, clamp %.2f s); replay XTE without '
+          'the standing start (from v >= 0.9 x target; never reached -> none). No ROS.' % (
               dl[(0.15, 0.0)]['xte_rms'], dl[(0.15, 0.0)]['xte_max'], dl[(0.35, 0.0)]['xte_max'],
               dl[(0.35, 0.0)]['clamp_s'], dl[(0.35, 0.25)]['xte_rms'], dl[(0.35, 0.25)]['xte_max'],
               dl[(0.35, 0.25)]['clamp_s']))
