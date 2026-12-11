@@ -75,7 +75,7 @@ DEFAULTS = dict(
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
     ftg_fov_deg=180.0, ftg_max_range_m=10.0, ftg_smooth_n=5, ftg_fill_unknown_max=6, ftg_car_radius_m=0.25,
-    ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2,
+    ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2, ftg_unknown_speed_mps=0.0,
 )
 # mode ftg: the vendored ftg_core.py is a byte-identical copy of this commit of Ahmad's sim branch (checked by
 # f1tenth_uj_sim tests/behavior/test_car_contract.py). Change it there first, then copy it here and update this line.
@@ -116,6 +116,13 @@ def validate(p):
         if isinstance(q[k], bool) or int(q[k]) != q[k] or not lo <= int(q[k]) <= hi:
             raise ValueError('%s %r must be an integer in [%d, %d]' % (k, q[k], lo, hi))
         q[k] = int(q[k])
+    # 10 Dec (Moatasem, review of the FTG branch): mode ftg only - when the swept-path check finds no full PASS and
+    # only unknown (silent) beams block the path (selection UNKNOWN_ONLY), the driver itself caps the speed here
+    # (default 0 = stop; the mux would latch STOP on it anyway). Wall / gap modes ignore it.
+    v = float(q['ftg_unknown_speed_mps'])
+    if not (math.isfinite(v) and 0.0 <= v <= q['speed_mps']):
+        raise ValueError('ftg_unknown_speed_mps %r outside [0, speed_mps %.2f]' % (q['ftg_unknown_speed_mps'], q['speed_mps']))
+    q['ftg_unknown_speed_mps'] = v
     if not isinstance(q['adaptive_lane'], bool):
         raise ValueError('adaptive_lane must be true or false, got %r' % (q['adaptive_lane'],))
     # 10 Dec (opt-in, default gain 0 = the fixed lookahead_m exactly as before): wall-mode lookahead grows with the
@@ -319,6 +326,7 @@ class Driver:
         self.active_since = None
         self.lane_est = None          # adaptive_lane: smoothed live lane width (m), None until both walls seen
         self.v_cmd = 0.0              # last commanded speed (lookahead_gain_s)
+        self.unknown_t = None         # mode ftg: last time the path held only unknowns (ftg_unknown_speed_mps)
 
     def lookahead(self):
         """wall-mode lookahead for this tick: lookahead_m, or with lookahead_gain_s > 0 the speed-dependent one"""
@@ -368,6 +376,13 @@ class Driver:
             speed = 0.0
         else:
             speed = min(p.speed_mps, p.accel_mps2 * (now - self.active_since))
+            if p.mode == 'ftg':
+                if sel == 'UNKNOWN_ONLY':
+                    self.unknown_t = now
+                if self.unknown_t is not None:     # capped while unknown, then the normal ramp from the cap
+                    speed = min(speed, p.ftg_unknown_speed_mps + p.accel_mps2 * max(0.0, now - self.unknown_t))
+        if not active:
+            self.unknown_t = None
         self.v_cmd = speed
         return dict(speed=speed, steer=steer, desired=d0, raw=d_raw, selection=sel, stop=stop, latch=self.latch,
                     guard=g.get('reason'), guard_checks=checks, info=info, active=active)
@@ -584,7 +599,8 @@ def self_test():
           'corners R 1.2 steer the right way; dead end -> DEAD_END stop, latched until the mux leaves AUTO_ACTIVE, '
           'ramp 0.5 m/s^2 after re-arm; no speed outside AUTO_ACTIVE or with a stale mux status; walls lost -> '
           'latched stop; open end (no return) is not a dead end; limits held; closed-loop laps both ways, both modes; '
-          'mode ftg (6 Dec): straight with 0 / 1 / 3 silent beams, corners, dead end and all-unknown latch, laps at '
+          'mode ftg (6 Dec): straight with 0 / 1 / 3 silent beams, silent patch in the path -> speed '
+          'ftg_unknown_speed_mps (default 0) then the ramp, corners, dead end and all-unknown latch, laps at '
           '0.3 / 0.5 / 0.7 / 1.0 m/s both ways with the steering 0.15 s late; '
           'ramp to 0.7 m/s in 1.4 s; laps at 0.5 / 0.7 m/s with the steering 0.15 s late, lookahead 0.8 '
           '(%.0f s); adaptive_lane (default off; lanes 1.2 / 1.8 / 2.5 m losing one wall, a bend with only the '
@@ -878,7 +894,8 @@ def ftg_mode_test():
     rows = []
     assert validate(dict(mode='ftg')).mode == 'ftg'
     for bad in (dict(ftg_fill_unknown_max=-1), dict(ftg_fill_unknown_max=2.5), dict(ftg_smooth_n=0),
-                dict(ftg_car_radius_m=0.0), dict(ftg_min_free_m=9.0), dict(ftg_pursuit_max_dist_m=0.1)):
+                dict(ftg_car_radius_m=0.0), dict(ftg_min_free_m=9.0), dict(ftg_pursuit_max_dist_m=0.1),
+                dict(ftg_unknown_speed_mps=-0.1), dict(ftg_unknown_speed_mps=0.4)):
         try:
             validate(bad)
         except ValueError:
@@ -899,6 +916,27 @@ def ftg_mode_test():
         o = Driver(dict(mode='ftg')).decide(sc, 0.0, 'AUTO_ACTIVE')
         assert abs(o['steer']) < 0.03 and o['selection'] == 'GUARD_PASS' and o['stop'] is None, (k, o)
         rows.append('ftg straight centred, %d silent beams ahead: %+.3f' % (k, o['steer']))
+    for k, cap in ((8, 0.0), (60, 0.0), (60, 0.2)):   # 10 Dec: silent patch in the path -> speed capped (Moatasem)
+        sc = raycast(corr, (0.0, 0.0, 0.0))
+        a0 = sc.angle_min + sc.angle_increment * np.arange(len(sc.ranges))
+        i = int(np.argmin(np.abs(a0)))
+        rr = list(sc.ranges)
+        rr[i - k // 2:i - k // 2 + k] = [math.inf] * k
+        sc.ranges = rr
+        d = Driver(dict(mode='ftg', speed_mps=0.5, ftg_unknown_speed_mps=cap))
+        clear = raycast(corr, (0.0, 0.0, 0.0))
+        for t in np.arange(0.0, 2.0, 0.05):
+            o = d.decide(clear, float(t), 'AUTO_ACTIVE')
+        assert o['speed'] == 0.5, o
+        o = d.decide(sc, 2.0, 'AUTO_ACTIVE')
+        assert o['selection'] == 'UNKNOWN_ONLY' and o['speed'] == cap, (k, cap, o)
+        o = d.decide(clear, 2.05, 'AUTO_ACTIVE')       # clear again: ramp from the cap, no jump
+        assert o['selection'] == 'GUARD_PASS' and abs(o['speed'] - (cap + 0.5 * 0.05)) < 1e-9, o
+        rows.append('ftg %d silent beams in the path at 0.5 m/s: speed %.1f, then the 0.5 m/s^2 ramp' % (k, cap))
+    w = Driver(dict(mode='wall', speed_mps=0.5, ftg_unknown_speed_mps=0.0))    # wall mode ignores the cap
+    for t in np.arange(0.0, 2.05, 0.05):
+        o = w.decide(sc, float(t), 'AUTO_ACTIVE')
+    assert o['speed'] == 0.5, o
     segs, off = oval()
     o = Driver(dict(mode='ftg')).decide(raycast(segs, (3.2, 0.0, 0.1)), 0.0, 'AUTO_ACTIVE')
     mo = raycast(segs, (3.2, 0.0, 0.1))
