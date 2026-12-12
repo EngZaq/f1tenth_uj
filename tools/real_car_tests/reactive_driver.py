@@ -21,6 +21,10 @@ Per tick (publish_hz, default 20 Hz >= the 10 Hz rule for the 250 ms VESC timeou
      here). Unknown = blocked; runs of <= ftg_fill_unknown_max silent beams with returns on both sides take the
      nearer neighbour; disparity extender + bubble (ftg_car_radius); widest run > ftg_min_free_m; centre of it; pure
      pursuit from the rear axle to that point (<= ftg_pursuit_max_dist_m). NO_GAP latches like gap mode.
+     12 Dec (live run 20261212_140041: 0.13-0.16 rad in the first hairpin, the guard passes from 0.20): try
+     ftg_pursuit_max_dist_m 0.6 (0.21 / 0.22 rad at the two stop poses). ftg_wall_push_m (default 0 = off): a
+     two-sided push of up to ftg_wall_push_rad away from side walls closer than that distance (cancels when centred
+     in a narrow lane). Sim: f1tenth_uj_sim results/ftg-live-20261212.md, tests/behavior/test_ftg_hairpin_20261212.py.
    Then steer_rate_rad_s limits the change of the desired value.
 2. the SAME swept-path check the mux runs in AUTO (physical_path_guard.swept_path_guard: body + 8 cm along 0.8 m of
    the arc; a measured return inside = obstacle; no-return rays inside = unknown, > 2 cm unknown width = refused):
@@ -91,10 +95,11 @@ DEFAULTS = dict(
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
     ftg_fov_deg=180.0, ftg_max_range_m=10.0, ftg_smooth_n=5, ftg_fill_unknown_max=6, ftg_car_radius_m=0.25,
     ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2, ftg_unknown_speed_mps=0.0,
+    ftg_wall_push_m=0.0, ftg_wall_push_rad=0.35,
 )
 # mode ftg: the vendored ftg_core.py is a byte-identical copy of this commit of Ahmad's sim branch (checked by
 # f1tenth_uj_sim tests/behavior/test_car_contract.py). Change it there first, then copy it here and update this line.
-FTG_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ftg_core.py sha256 6660e0a76930'
+FTG_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ftg_core.py sha256 8513081e03f9'
 LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
 ADAPTIVE_PARALLEL_DEG = 10.0   # adaptive_lane: both wall fits within this of each other -> a lane-width sample
 ADAPTIVE_MIN_WIDTH_M = 0.4
@@ -127,6 +132,14 @@ def validate(p):
         if not (math.isfinite(v) and lo < v <= hi):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    v = float(q['ftg_wall_push_m'])                                  # 12 Dec: 0 = off; else (0.3, 2.0] m
+    if not (math.isfinite(v) and (v == 0.0 or 0.3 < v <= 2.0)):
+        raise ValueError('ftg_wall_push_m %r: 0 (off) or in (0.3, 2.0]' % (q['ftg_wall_push_m'],))
+    q['ftg_wall_push_m'] = v
+    v = float(q['ftg_wall_push_rad'])
+    if not (math.isfinite(v) and 0.0 < v <= 0.5):            # the result is clamped to the steering caps anyway
+        raise ValueError('ftg_wall_push_rad %r outside (0, 0.5]' % (q['ftg_wall_push_rad'],))
+    q['ftg_wall_push_rad'] = v
     for k, lo, hi in (('ftg_smooth_n', 1, 15), ('ftg_fill_unknown_max', 0, 30)):
         if isinstance(q[k], bool) or int(q[k]) != q[k] or not lo <= int(q[k]) <= hi:
             raise ValueError('%s %r must be an integer in [%d, %d]' % (k, q[k], lo, hi))
@@ -339,7 +352,8 @@ def ftg_params(p):
         min_free=p.ftg_min_free_m, aim_mode='centre', max_steer=max(p.max_steer_left_rad, p.max_steer_right_rad),
         disparity_threshold=p.ftg_disparity_threshold_m, disparity_half_width=p.ftg_disparity_half_width_m,
         no_return_free=False, fill_unknown_max=p.ftg_fill_unknown_max, steer_mode='pursuit', lidar_x=LIDAR_X_M,
-        wheelbase=WHEELBASE_M, pursuit_max_dist=p.ftg_pursuit_max_dist_m)
+        wheelbase=WHEELBASE_M, pursuit_max_dist=p.ftg_pursuit_max_dist_m,
+        wall_push_dist=p.ftg_wall_push_m, wall_push_gain=p.ftg_wall_push_rad)
 
 
 def ftg_mode_desired(a, r, p):
@@ -1076,7 +1090,8 @@ def ftg_mode_test():
     assert validate(dict(mode='ftg')).mode == 'ftg'
     for bad in (dict(ftg_fill_unknown_max=-1), dict(ftg_fill_unknown_max=2.5), dict(ftg_smooth_n=0),
                 dict(ftg_car_radius_m=0.0), dict(ftg_min_free_m=9.0), dict(ftg_pursuit_max_dist_m=0.1),
-                dict(ftg_unknown_speed_mps=-0.1), dict(ftg_unknown_speed_mps=0.4)):
+                dict(ftg_unknown_speed_mps=-0.1), dict(ftg_unknown_speed_mps=0.4), dict(ftg_wall_push_m=0.2),
+                dict(ftg_wall_push_m=2.5), dict(ftg_wall_push_rad=0.0), dict(ftg_wall_push_rad=0.6)):
         try:
             validate(bad)
         except ValueError:
@@ -1084,6 +1099,9 @@ def ftg_mode_test():
         raise AssertionError('accepted %r' % bad)
     fp = ftg_params(validate(dict(mode='ftg')))
     assert (fp.no_return_free, fp.steer_mode, fp.lidar_x, fp.wheelbase) == (False, 'pursuit', LIDAR_X_M, WHEELBASE_M)
+    assert fp.wall_push_dist == 0.0, 'wall push must default to off'
+    fp2 = ftg_params(validate(dict(mode='ftg', ftg_wall_push_m=1.0, ftg_wall_push_rad=0.3, ftg_pursuit_max_dist_m=0.6)))
+    assert (fp2.wall_push_dist, fp2.wall_push_gain, fp2.pursuit_max_dist) == (1.0, 0.3, 0.6), fp2
     W = 1.1
     corr = np.array(poly([(-2.0, W / 2), (10.0, W / 2)]) + poly([(-2.0, -W / 2), (10.0, -W / 2)]) +
                     poly([(10.0, -W / 2), (10.0, W / 2)]))

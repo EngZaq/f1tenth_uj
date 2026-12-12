@@ -191,6 +191,31 @@ def steer_to_target(angle, dist, p):
     return float(np.clip(st, -p.max_steer, p.max_steer))
 
 
+def wall_push(angles, ranges, p):
+    """F5c (12 Dec, live run 20261212_140041): steering (rad, + = left) away from close side walls.
+
+    Two-sided: the nearest return on the left (angle wall_push_min_deg .. max_deg) and on the right (the same,
+    negative) each push
+    gain * (d0 - r) / d0 when closer than d0 = wall_push_dist; the result is right push - left push, so in a lane
+    narrower than 2 * d0 the two pushes cancel when the car is centred (a one-sided push would flip sides there).
+    0 when wall_push_dist <= 0 (off). Raw scan (angles, ranges), invalid = inf / NaN / <= 0."""
+    d0 = float(p.wall_push_dist)
+    if d0 <= 0:
+        return 0.0
+    a = np.asarray(angles, dtype=float)
+    r = np.asarray(ranges, dtype=float)
+    ok = np.isfinite(r) & (r > 0.05)
+    lo, hi = math.radians(p.wall_push_min_deg), math.radians(p.wall_push_max_deg)
+    out = 0.0
+    for sign in (1.0, -1.0):                       # +1 left wall, -1 right wall
+        m = ok & (sign * a >= lo) & (sign * a <= hi)
+        if m.any():
+            near = float(r[m].min())
+            if near < d0:
+                out -= sign * p.wall_push_gain * (d0 - near) / d0
+    return out
+
+
 def speed_rule(steer, closest, v_min, v_max, stop_dist, slow_dist, max_steer):
     """F6: forward speed (m/s) from the steering angle and the closest obstacle.
 
@@ -244,6 +269,10 @@ class FtgParams:
     wheelbase: float = 0.33      # m, pursuit only (car 0.26)
     pursuit_max_dist: float = 1.2  # m, pursuit target at most this far (team gap mode: 1.5 x 0.8)
     unknown_ahead_slow: bool = False  # unknown beams in the path cone -> speed <= v_min (car, P4 / review W2)
+    wall_push_dist: float = 0.0  # m, 12 Dec: push away from a side wall closer than this (0 = off, sim + car default)
+    wall_push_gain: float = 0.35  # rad, push at contact (side wall at 0 m); linear to 0 at wall_push_dist
+    wall_push_min_deg: float = 10.0  # side sectors: |angle| from this ...
+    wall_push_max_deg: float = 100.0  # ... to this, left and right separately
 
 
 @dataclass
@@ -301,6 +330,10 @@ def ftg_step(ranges, angle_min, inc, p):
         steer = steer_from_index(i0 + a, angle_min, inc, p.max_steer)
     else:
         steer = steer_to_target(angle_min + (i0 + a) * inc, r[a], p)
+        if p.wall_push_dist > 0:
+            raw = np.asarray(ranges, dtype=float)
+            steer = float(np.clip(steer + wall_push(angle_min + inc * np.arange(raw.size), raw, p),
+                                  -p.max_steer, p.max_steer))
     speed = speed_rule(steer, closest, p.v_min, p.v_max, p.stop_dist, p.slow_dist, p.max_steer)
     if p.unknown_ahead_slow and unknown_ahead and speed > 0.0:
         speed = min(speed, p.v_min)       # cannot see the path: crawl (review W2)
@@ -324,6 +357,8 @@ def ftg_desired(angles, ranges, p):
         return None, dict(reason="NO_GAP")
     r, i0, closest, (s, e), k, _ = pl
     st = steer_to_target(a[i0 + k], r[k], p)
+    if p.wall_push_dist > 0:
+        st = float(np.clip(st + wall_push(a, ranges, p), -p.max_steer, p.max_steer))
     return st, dict(reason="FTG", aim_deg=round(math.degrees(a[i0 + k]), 1),
                     gap_deg=[round(math.degrees(a[i0 + s]), 1), round(math.degrees(a[i0 + e]), 1)],
                     closest_m=round(closest, 3))
