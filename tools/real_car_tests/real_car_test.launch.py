@@ -236,6 +236,32 @@ def ekf_degeneracy_args(txt):
     raise RuntimeError('ekf_degeneracy_mode must be true or false, got %r' % txt)
 
 
+EKF_INPUTS_IMPLS = ('python', 'cpp')
+EKF_INPUTS_RESPAWN_DELAY_S = 0.5
+
+
+def ekf_inputs_plan(impl_txt, degeneracy_txt):
+    """14 Dec: launch ekf_inputs python (default: ekf_shadow_inputs.py exactly as before) | cpp (package
+    f1tenth_ekf_inputs, ekf_inputs_node, node name ekf_shadow_inputs: same topics, types, frames, QoS). cpp +
+    ekf_degeneracy_mode:=true refused (degeneracy_mode is not ported). -> dict(impl, python_args)."""
+    impl = str(impl_txt).strip().lower() or 'python'
+    if impl not in EKF_INPUTS_IMPLS:
+        raise RuntimeError('ekf_inputs must be python or cpp, got %r' % impl_txt)
+    deg = ekf_degeneracy_args(degeneracy_txt)
+    if impl == 'cpp' and deg:
+        raise RuntimeError('ekf_inputs:=cpp with ekf_degeneracy_mode:=true refused: degeneracy_mode is not ported to '
+                           'the C++ node (use ekf_inputs:=python for it)')
+    return dict(impl=impl, python_args=deg)
+
+
+def new_launch_id():
+    """14 Dec: one id per launch (the C++ EKF input node reuses its still calibration only after a respawn inside
+    the same launch, i.e. same launch_id)."""
+    import time
+    import uuid
+    return '%s_%d_%s' % (time.strftime('%Y%m%d_%H%M%S'), os.getpid(), uuid.uuid4().hex[:8])
+
+
 def auto_low_visibility_flag(flag, safety_mode, max_speed_txt, cap_txt=''):
     """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
     max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 2.00). The mux
@@ -370,6 +396,19 @@ def self_test():
         raise AssertionError('ekf_degeneracy_mode 1 accepted')
     except RuntimeError:
         pass
+    # 14 Dec: ekf_inputs python (default, args as before) | cpp; cpp + degeneracy refused; launch ids differ
+    assert ekf_inputs_plan('', 'false') == dict(impl='python', python_args=[])
+    assert ekf_inputs_plan('python', 'true') == dict(impl='python', python_args=['--degeneracy-mode'])
+    assert ekf_inputs_plan(' CPP ', 'false') == dict(impl='cpp', python_args=[])
+    for bad in (('cpp', 'true'), ('rust', 'false'), ('cpp', 'maybe')):
+        try:
+            ekf_inputs_plan(*bad)
+            raise AssertionError('ekf_inputs %r accepted' % (bad,))
+        except RuntimeError:
+            pass
+    assert new_launch_id() != new_launch_id()
+    print('PASS: 14 Dec ekf_inputs: python default (ekf_shadow_inputs.py args unchanged), cpp; cpp +')
+    print('      ekf_degeneracy_mode:=true and other values refused; a new launch_id per launch.')
     try:
         guard_speed_params('yes')
         raise AssertionError('guard_speed_dependent yes accepted')
@@ -478,8 +517,31 @@ def generate_launch_description():
                 LogInfo(msg='ODOM SOURCE EKF (C1): odom -> base_link from ekf_node %s (VESC + gyro + RF2O vx); '
                             'RF2O publishes /odom_rf2o without TF. Keep the car STILL ~3 s after start (gyro '
                             'calibration in ekf_shadow_inputs.py).' % EKF_NODE),
-                ExecuteProcess(cmd=['python3', '-u', os.path.join(here, 'ekf_shadow_inputs.py')] + ekf_degeneracy_args(
-                    LaunchConfiguration('ekf_degeneracy_mode').perform(context)), output='screen'),
+            ]
+            # 14 Dec: ekf_inputs python (default) | cpp; respawn 0.5 s in both modes (the 12 / 13 Dec lock-ups were
+            # this node stopping); cpp reuses its still calibration only after a respawn (same launch_id)
+            ei = ekf_inputs_plan(LaunchConfiguration('ekf_inputs').perform(context),
+                                 LaunchConfiguration('ekf_degeneracy_mode').perform(context))
+            if ei['impl'] == 'cpp':
+                lid = new_launch_id()
+                gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
+                acts += [
+                    LogInfo(msg='EKF INPUTS cpp (14 Dec): f1tenth_ekf_inputs/ekf_inputs_node as ekf_shadow_inputs, '
+                                'speed_to_erpm_gain %.1f, launch_id %s; respawn after %.1f s if it exits (calibration '
+                                'reused after a respawn only).' % (gain, lid, EKF_INPUTS_RESPAWN_DELAY_S)),
+                    Node(package='f1tenth_ekf_inputs', executable='ekf_inputs_node', name='ekf_shadow_inputs',
+                         output='screen', parameters=[{'speed_to_erpm_gain': gain, 'launch_id': lid}],
+                         respawn=True, respawn_delay=EKF_INPUTS_RESPAWN_DELAY_S),
+                ]
+            else:
+                acts += [
+                    LogInfo(msg='EKF INPUTS python (default): ekf_shadow_inputs.py; respawn after %.1f s if it exits '
+                                '(14 Dec; a respawn calibrates again: car still ~3 s).' % EKF_INPUTS_RESPAWN_DELAY_S),
+                    ExecuteProcess(cmd=['python3', '-u', os.path.join(here, 'ekf_shadow_inputs.py')]
+                                   + ei['python_args'],
+                                   output='screen', respawn=True, respawn_delay=EKF_INPUTS_RESPAWN_DELAY_S),
+                ]
+            acts += [
                 Node(package='robot_localization', executable='ekf_node', name=EKF_NODE, output='screen',
                      parameters=[os.path.join(cfg, 'ekf_real_shadow.yaml'), {'publish_tf': True}],
                      remappings=[('odometry/filtered', '/ekf/odom')]),
@@ -614,6 +676,10 @@ def generate_launch_description():
         DeclareLaunchArgument('ekf_degeneracy_mode', default_value='false',
                               description='6 Dec: odom_source:=ekf only: true = ekf_shadow_inputs --degeneracy-mode '
                                           '(RF2O vx de-weighted in corridors). Default false = unchanged.'),
+        DeclareLaunchArgument('ekf_inputs', default_value='python',
+                              description='14 Dec: odom_source:=ekf only: EKF input node python (default, '
+                                          'ekf_shadow_inputs.py as before) or cpp (f1tenth_ekf_inputs ekf_inputs_node, '
+                                          'same node name and topics). Respawn 0.5 s in both.'),
         DeclareLaunchArgument('slam', default_value='true',
                               description='11 Dec: true (default) = live slam_toolbox as before; false = no SLAM '
                                           '(race on a saved map; /map from map_republisher.py)'),

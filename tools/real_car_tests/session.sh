@@ -116,6 +116,16 @@ brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line (
     echo "ros2 launch $REPO/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=$1 max_steer_rad:=0.28 vesc_yaml:=$CFG/$3 converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=$CFG/$4 odom_source:=ekf"
 }
 
+# 14 Dec: opt-in implementation switches of the launch, chosen by environment variables; the defaults are today's
+# behaviour. Always printed on the launch line. Validated before anything starts (check_switches).
+SESSION_EKF_INPUTS="${SESSION_EKF_INPUTS:-python}"     # python (ekf_shadow_inputs.py) | cpp (f1tenth_ekf_inputs)
+check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
+    case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
+}
+stack_switches() {   # -> the launch arguments of the switches (appended to every stack launch line)
+    echo " ekf_inputs:=$SESSION_EKF_INPUTS"
+}
+
 JOY_CMD="ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false"
 odom_monitor_cmd() { echo "mkdir -p $EVID/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log $EVID/odom_consistency/\$(date +%Y%m%d).jsonl"; }
 wall_driver_cmd() {   # speed -> the 6 Dec wall driver (153820 / 154502 driver_params)
@@ -276,7 +286,7 @@ env_up() {
     set -u
 }
 
-PKILL_LIST="joy_node pure_pursuit amcl t1b_stop_converter bmi160 static_transform_publisher vesc_driver vesc_to_odom rf2o slam_toolbox physical_drive_mux richbeam real_car_test.launch ekf_node ekf_shadow_inputs reactive_driver odom_consistency_monitor map_republisher behavior_driver"
+PKILL_LIST="joy_node pure_pursuit amcl t1b_stop_converter bmi160 static_transform_publisher vesc_driver vesc_to_odom rf2o slam_toolbox physical_drive_mux richbeam real_car_test.launch ekf_node ekf_shadow_inputs ekf_inputs_node reactive_driver odom_consistency_monitor map_republisher behavior_driver"
 
 do_clean() {
     say "clean: pkill -f each of: $PKILL_LIST; sleep 3; ros2 daemon stop; preflight.sh clean"
@@ -328,10 +338,11 @@ phase_map() {
     local v="${1:-}"
     [ -n "$v" ] || die "usage: session.sh map <speed>"
     auto_vesc "$v" >/dev/null || die "map speed $v: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
+    check_switches
     power_gate map
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
-    start launch "$(auto_launch_cmd "$v")"
+    start launch "$(auto_launch_cmd "$v")$(stack_switches)"
     after_launch || { echo "preflight FAILED: no driver started. Fix, then session.sh stop / session.sh map $v"; return 1; }
     start joy "$JOY_CMD"
     start odom_monitor "$(odom_monitor_cmd)"
@@ -359,13 +370,14 @@ phase_race() {
     map="$md/clean/map_clean.yaml"
     path=$(ls -t "$md"/path/path_*.csv 2>/dev/null | head -1)
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
+    check_switches
     power_gate race
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
     say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$v" = 2.0 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
     begin_phase "race_v$v"
     say "RACE phase $v m/s on $map, path $path. Car ON THE TAPED FOOTPRINT (= map origin) before this; never carry it after."
     echo "No live SLAM in the race (slam:=false): /map = the saved map from map_republisher, AMCL on the same file."
-    start launch "$(auto_launch_cmd "$v" noslam $prof)"
+    start launch "$(auto_launch_cmd "$v" noslam $prof)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no AMCL / PP started. Fix, then session.sh stop / session.sh race $v"; return 1; }
     start map_pub "$(map_pub_cmd "$map")"
     if [ "$DRY" != 1 ]; then
@@ -430,9 +442,10 @@ phase_brake() {
     local v="${1:-}" a="${2:-}" ramp="${3:-}"
     [ -n "$a" ] || die "usage: session.sh brake <speed> <current A> [ramp m/s^2]"
     brake_files "$v" "$a" >/dev/null || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5, current 5 / 8 / 10 / 12 / 15 A"
+    check_switches
     power_gate brake
     begin_phase "brake_v${v}_${a}A"
-    start launch "$(brake_launch_cmd "$v" "$a")"
+    start launch "$(brake_launch_cmd "$v" "$a")$(stack_switches)"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
     if [ "$DRY" != 1 ]; then
         echo "== converter / VESC parameters (brake_table must be [0.0, $a.0] above 5 A; brake_max 15.0 for 12 / 15 A and 2.0 / 2.5 m/s)"
@@ -715,6 +728,15 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     kill $rp; wait $rp 2>/dev/null
     wait_bag "$t/run/bag" 2 >/dev/null || { echo "FAIL wait_bag after the recorder exited"; fail=1; }
     kill $rp2; wait $rp2 2>/dev/null
+    # 14 Dec: implementation switches: defaults = today (python), printed on the launch line; bad values refused
+    [ "$(SESSION_EKF_INPUTS=python; stack_switches)" = " ekf_inputs:=python" ] || { echo "FAIL default switches: $(stack_switches)"; fail=1; }
+    [[ "$(SESSION_EKF_INPUTS=cpp; stack_switches)" == *" ekf_inputs:=cpp"* ]] || { echo "FAIL ekf_inputs cpp"; fail=1; }
+    out=$( SESSION_EKF_INPUTS=rust; check_switches 2>&1 ); [ $? = 2 ] && [[ "$out" == *"SESSION_EKF_INPUTS must be python or cpp"* ]] || { echo "FAIL SESSION_EKF_INPUTS rust accepted: $out"; fail=1; }
+    out=$( SESSION_EKF_INPUTS=cpp; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"slam:=false ekf_inputs:=cpp"* ]] || { echo "FAIL race dry run ekf_inputs: $out"; fail=1; }
+    out=$( SESSION_EKF_INPUTS=bad; DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [ $? = 2 ] || { echo "FAIL map with a bad switch not refused"; fail=1; }
+    [[ " $PKILL_LIST " == *" ekf_inputs_node "* ]] || { echo "FAIL PKILL_LIST ekf_inputs_node"; fail=1; }
+    local sw_fail=$fail
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail

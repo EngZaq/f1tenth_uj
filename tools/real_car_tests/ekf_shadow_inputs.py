@@ -179,6 +179,29 @@ class Rf2oFreshness:
         return out
 
 
+def guarded(fn):
+    """14 Dec (A7): a live callback never kills the node. Any exception is counted (self.cb_errors) and its traceback
+    logged at most once per second (self.cb_error_logged, monotonic); the node keeps running. The 12 / 13 Dec EKF
+    lock-ups were this node stopping while its inputs kept coming."""
+    import functools
+    import time
+    import traceback
+
+    @functools.wraps(fn)
+    def wrapper(self, *args):
+        try:
+            return fn(self, *args)
+        except Exception:  # noqa: BLE001 (every error: log and keep running)
+            self.cb_errors = getattr(self, 'cb_errors', 0) + 1
+            now = time.monotonic()
+            if now - getattr(self, 'cb_error_logged', -1e9) >= 1.0:
+                self.cb_error_logged = now
+                self.get_logger().error('ERROR in %s (errors so far %d; still running):\n%s'
+                                        % (fn.__name__, self.cb_errors, traceback.format_exc()))
+            return None
+    return wrapper
+
+
 # ---------------------------------------------------------------- messages (ROS imported lazily)
 
 def _diag(cov, n, big=BIG):
@@ -315,6 +338,33 @@ def self_test():
             raise AssertionError('rf2o_stamp %r accepted' % (bad,))
         except ValueError:
             pass
+    class _Log:
+        def __init__(self):
+            self.lines = []
+
+        def error(self, txt):
+            self.lines.append(txt)
+
+    class _Node:
+        def __init__(self):
+            self.log, self.calls = _Log(), 0
+
+        def get_logger(self):
+            return self.log
+
+        @guarded
+        def bad(self, m):
+            self.calls += 1
+            return 1 / m
+
+    nd = _Node()
+    for _ in range(5):
+        assert nd.bad(0) is None                           # ZeroDivisionError caught, node keeps running
+    assert nd.bad(2) == 0.5 and nd.calls == 6 and nd.cb_errors == 5
+    assert len(nd.log.lines) == 1 and 'ZeroDivisionError' in nd.log.lines[0] and 'errors so far 1' in nd.log.lines[0]
+    assert nd.bad.__name__ == 'bad'
+    print('PASS: 14 Dec callback guard: an exception is counted, its traceback logged at most once per second, the')
+    print('      node keeps running (5 errors -> 1 log line, next call served).')
     print('PASS: 13 Dec rf2o_stamp: source (default) keeps the RF2O stamp; arrival only replaces the stamp (twist and')
     print('      covariance identical); other values refused.')
     print('PASS: degeneracy_mode: RF2O vx variance x %.0f while degenerate, default unchanged (%s).'
@@ -388,19 +438,23 @@ def main():
             self.get_logger().warning('SHADOW ONLY: publishes /ekf_shadow/in/* only. gain %.0f. '
                                       'Keep the car still: IMU still calibration %.0f s.' % (gain, StillCalib.SECONDS))
 
+        @guarded
         def on_status(self, msg):
             self.braking, self.status_at = brake_active(msg.data), self.get_clock().now()
 
+        @guarded
         def check_status(self):
             if self.status_at is None or (self.get_clock().now() - self.status_at).nanoseconds > 1e9:
                 self.get_logger().warning('No /t1b_stop_converter/status: brake de-weighting OFF '
                                           '(|ERPM| < %.0f rule only).' % SENSORLESS_ERPM)
                 self.braking = False
 
+        @guarded
         def on_core(self, m):
             for key, dw in (('vesc', False), ('vesc_dw', True)):
                 self.pub[key].publish(vesc_msg(m.header.stamp, m.state.speed, self.braking, gain, dw))
 
+        @guarded
         def on_imu(self, m):
             g, a = m.angular_velocity, m.linear_acceleration
             if self.cal is None:
@@ -418,15 +472,18 @@ def main():
                 return
             self.pub['imu'].publish(imu_msg(m.header.stamp, (g.x, g.y, g.z), (a.x, a.y, a.z), self.cal))
 
+        @guarded
         def on_scan(self, m):
             info = self.sd.scan_msg_info(m, self.laser_yaw)
             self.degenerate.update(self.now_s(), info['degenerate'])
 
+        @guarded
         def report_degeneracy(self):
             n, d = self.deg_counts
             self.get_logger().info('degeneracy_mode: %d of %d RF2O messages (10 s) de-weighted' % (d, n))
             self.deg_counts = [0, 0]
 
+        @guarded
         def on_rf2o(self, m):
             self.fresh.add(self.now_s(), m.header.stamp.sec + m.header.stamp.nanosec * 1e-9)
             deg = self.degenerate.at(self.now_s()) if self.degenerate else False
@@ -439,6 +496,7 @@ def main():
         def now_s(self):
             return self.get_clock().now().nanoseconds * 1e-9
 
+        @guarded
         def check_rf2o(self):
             n0 = self.fresh.stale_events
             age = self.fresh.check(self.now_s())
@@ -450,6 +508,7 @@ def main():
                 self.get_logger().warning('RF2O STALE: no /odom_rf2o for %.2f s (> %.1f s = EKF sensor_timeout): '
                                           'C1 has no fallback while the VESC is de-weighted.' % (age, RF2O_STALE_S))
 
+        @guarded
         def report_rf2o(self):
             r = self.fresh.report(self.now_s())
             lat = '-' if r['lat_med_ms'] is None else '%.0f / %.0f ms' % (r['lat_med_ms'], r['lat_max_ms'])
