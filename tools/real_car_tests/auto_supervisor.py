@@ -606,6 +606,7 @@ def self_test():
         (bt_in / 'teleop_onset.json').write_text(json.dumps([s15]))
         assert len(gate_files(rct, 15.0)[0]) == 2                               # root and root.parent both searched
     self_test_13dec()
+    self_test_14dec_link()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -649,6 +650,56 @@ def check_bags(run_dir, wait_s=rt.BAG_EXIT_WAIT_S):
         return 1
     rt.write_bag_check(run_dir, checks)
     return 0 if all(v['verdict'] == 'PASS' for v in checks.values()) else 1
+
+
+def self_test_14dec_link():
+    """14 Dec (G3): --ps4-link-source cpp gives the supervisor the same CONTROLLER_LOST events as python: AUTO_ACTIVE
+    with R1 held and joy_node autorepeating, then the hidraw reports stop (0.12 s) -> CONTROLLER_LOST 'PS4_LINK_LOST(no
+    report for 0.10 s)' at the same tick for LinkWatch (python) and RosLinkWatch (cpp, /ps4/hidraw_link messages);
+    the C++ node dead (no message) -> CONTROLLER_LOST as well (fail-safe)."""
+    cfg = vp.load_ps4()
+    ttl = float(cfg['hidraw_ttl_s'])
+    btn = [0] * 13
+    btn[int(cfg['deadman_button'])] = 1
+    rest = [0.0] * 8
+
+    def drive(impl, stop_reports_at, stop_msgs_at=None):
+        link = rt.LinkWatch(ttl, 'hidraw', min_rate=50.0) if impl == 'python' else rt.RosLinkWatch(
+            ttl, min_rate=50.0, path='/dev/hidraw2')
+        pad = rt.Ps4Pad(cfg, link)
+        m = AutoHold()
+        last, count, t = None, 0, 0.0
+        held_at = None
+        for k in range(0, 1001):                       # 1 ms simulation steps, 1 s
+            t = k * 0.001
+            if k % 2 == 0 and t < stop_reports_at:     # reports at 500 Hz
+                last, count = t, count + 1
+                if impl == 'python':
+                    link.event(t, data=bytes([1] + [0] * 9))
+            if impl == 'cpp' and k % 10 == 0 and (stop_msgs_at is None or t < stop_msgs_at):
+                link.on_msg(json.dumps(dict(path='/dev/hidraw2', open=True, count=count,
+                                            last_report_mono_ns=None if last is None else int(round(last * 1e9)),
+                                            max_gap_ms=2.0, reports={'10:1': count}, error=None)), t)
+            if k % 20 == 0:                            # joy_node autorepeat 50 Hz (fresh, R1 held)
+                pad.update(t, btn, rest, 0.002)
+            if k % 20 == 0:                            # supervisor tick 50 Hz
+                key = 'n' if k == 20 else None
+                mux = dict(mode='AUTO_ACTIVE' if held_at is not None else ('AUTO_READY' if k >= 40 else 'STOP'))
+                held = pad.held(t) if k >= 60 else False
+                if k >= 60 and held_at is None:
+                    held_at = t
+                m.step(t, pad.problem(t), held, key, mux)
+        lost = [e for e in m.events if e['event'] == 'CONTROLLER_LOST']
+        return [(round(e['mono'], 3), e['detail']) for e in lost]
+    py = drive('python', 0.5)
+    cpp = drive('cpp', 0.5)
+    assert py and cpp and py[0] == cpp[0] and py[0][1] == 'PS4_LINK_LOST(no report for 0.10 s)', (py, cpp)
+    assert abs(py[0][0] - (0.498 + ttl)) <= 0.021, py                  # within one 50 Hz supervisor tick
+    dead = drive('cpp', 2.0, stop_msgs_at=0.5)                          # ps4_link_node dead, reports would go on
+    assert dead and dead[0][1].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.1'), dead
+    print('PASS: 14 Dec --ps4-link-source cpp: report gap -> CONTROLLER_LOST %r at %.3f s, the same event and tick as'
+          % (cpp[0][1], cpp[0][0]))
+    print('      python (LinkWatch); ps4_link_node silent -> CONTROLLER_LOST %r (fail-safe).' % dead[0][1])
 
 
 def self_test_13dec():
@@ -800,6 +851,8 @@ def main_run(args):
                 self.create_subscription(String, '/control/status', self.on_status, 10)
                 self.create_subscription(String, DRIVERS[args.driver]['status'], self.on_drv, 10)
                 self.create_subscription(Joy, cfg['topic'], self.on_ps4, qos_profile_sensor_data)
+                if args.ps4_link_source == 'cpp':          # 14 Dec: hidraw heartbeat from ps4_link_node (C++)
+                    self.create_subscription(String, rt.PS4_LINK_TOPIC, self.on_link, 10)
                 self.ekf = EkfRate()                        # 13 Dec EKF watchdog (used with odom_source ekf)
                 self.create_subscription(Odometry, EKF_TOPIC, self.on_ekf, 10)
 
@@ -828,6 +881,11 @@ def main_run(args):
                 ns = int(msg.header.stamp.sec) * 1000000000 + int(msg.header.stamp.nanosec)
                 lag = (self.get_clock().now().nanoseconds - ns) / 1e9 if ns > 0 else None
                 self.pad.update(time.monotonic(), msg.buttons, msg.axes, lag, time.time())
+
+            def on_link(self, msg):
+                link = self.pad.link
+                if isinstance(link, rt.RosLinkWatch):
+                    link.on_msg(msg.data, time.monotonic(), time.time())
 
             def get_params(self, name, keys):
                 return rt.get_node_params(self, name, keys)
@@ -887,7 +945,7 @@ def main_run(args):
         if len(jp) != 1:
             raise SystemExit('%d publishers on %s (need exactly 1 joy_node): see SESSION_HANDOFF PS4' %
                              (len(jp), cfg['topic']))
-        link = rt.ps4_link_setup(node.pad, cfg, False)
+        link = rt.ps4_link_setup(node.pad, cfg, False, source=args.ps4_link_source)
         rt.say('PS4 link: %s (controller %s, bus %s)' % (link['link'], link['gamepad'], link['bus']))
         check = rt.ps4_controller_check(node.pad, cfg, time.monotonic, time.sleep, rt.say)
         real = bool(st.get('real_actuation_enabled'))
@@ -1019,6 +1077,9 @@ def main():
     ap.add_argument('--driver', choices=sorted(DRIVERS), default='reactive',
                     help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); default reactive')
     ap.add_argument('--check-bags', metavar='RUN_DIR', help='13 Dec: bag check of a finished run (no ROS)')
+    ap.add_argument('--ps4-link-source', choices=rt.PS4_LINK_SOURCES, default='python',
+                    help='14 Dec: hidraw link heartbeat: python (default, LinkWatch reader thread) or cpp '
+                         '(ps4_link_node, /ps4/hidraw_link; session.sh SESSION_PS4_LINK); same rules and events')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:

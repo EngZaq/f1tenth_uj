@@ -365,6 +365,90 @@ class LinkWatch:
                                  for (n, i), c in sorted(self.reports.items())})
 
 
+PS4_LINK_TOPIC = '/ps4/hidraw_link'    # 14 Dec: f1tenth_ps4_link ps4_link_node (C++ hidraw reader), JSON at 100 Hz
+PS4_LINK_SOURCES = ('python', 'cpp')
+
+
+class RosLinkWatch:
+    """14 Dec (G3): the hidraw link heartbeat from ps4_link_node (C++, /ps4/hidraw_link at 100 Hz) instead of the
+    LinkWatch reader thread (13 Dec 163012: 5 false CONTROLLER_LOST from that thread under CPU load). Same interface
+    and rules as LinkWatch (problem / stats / count / min_rate / at / wall / path), plus fail-safe checks:
+      - no /ps4/hidraw_link message for ttl (node dead or stuck)       -> lost
+      - the node reads another path than the one found here           -> lost
+      - open false (device lost / read error; the node retries 0.5 s) -> lost while false
+      - no report yet / now - last_report_mono >= ttl                 -> lost (LinkWatch's own rule, same text)
+    last_report_mono_ns is CLOCK_MONOTONIC = time.monotonic() of this process. Time injected (tests)."""
+
+    def __init__(self, ttl, min_rate=None, path=None):
+        self.ttl, self.source = float(ttl), 'hidraw'
+        self.min_rate = None if min_rate is None else float(min_rate)
+        self.what = 'hidraw report'
+        self.at = self.wall = self.lost = None
+        self.path = path
+        self.count, self.max_gap = 0, 0.0
+        self.recent = []
+        self.reports = {}
+        self.msg_at = self.open = self.error = self.node_path = None
+        self.msgs = 0
+        self.stop = False
+        self.lock = threading.Lock()
+
+    def on_msg(self, text, now, wall=None):
+        """One /ps4/hidraw_link message (JSON text) received at monotonic `now`. Unparsable = ignored (counts as a
+        missing message)."""
+        try:
+            d = json.loads(text)
+            last = d.get('last_report_mono_ns')
+            gap = d.get('max_gap_ms')
+            reports = {}
+            for k, c in (d.get('reports') or {}).items():
+                n, i = k.split(':')
+                reports[(int(n), int(i))] = int(c)
+            count, opened = int(d.get('count', 0)), bool(d.get('open'))
+        except (ValueError, TypeError, AttributeError):
+            return
+        with self.lock:
+            self.msg_at, self.msgs = now, self.msgs + 1
+            self.open, self.error, self.node_path = opened, d.get('error'), d.get('path')
+            if last is not None and (self.at is None or last * 1e-9 > self.at):
+                self.at = last * 1e-9
+                self.wall = (wall or time.time()) - max(0.0, now - self.at)
+            if gap is not None:
+                self.max_gap = max(self.max_gap, gap * 1e-3)
+                self.recent = (self.recent + [gap * 1e-3])[-500:]
+            self.count, self.reports = count, reports
+
+    def set_lost(self, why):
+        with self.lock:
+            self.lost = why
+
+    def problem(self, now):
+        with self.lock:
+            if self.lost:
+                return 'PS4_LINK_LOST(%s)' % self.lost
+            if self.msg_at is None:
+                return 'PS4_LINK_LOST(no %s message yet: ps4_link_node not running?)' % PS4_LINK_TOPIC
+            if now - self.msg_at >= self.ttl:
+                return 'PS4_LINK_LOST(no %s message for %.2f s)' % (PS4_LINK_TOPIC, now - self.msg_at)
+            if self.path is not None and self.node_path != self.path:
+                return 'PS4_LINK_LOST(ps4_link_node reads %s, the controller is %s)' % (self.node_path, self.path)
+            if not self.open:
+                return 'PS4_LINK_LOST(%s)' % (self.error or 'device not open')
+            if self.at is None:
+                return 'PS4_LINK_LOST(no %s yet)' % self.what
+            if now - self.at >= self.ttl:
+                return 'PS4_LINK_LOST(no report for %.2f s)' % (now - self.at)
+        return None
+
+    def stats(self):
+        with self.lock:
+            return dict(source=self.source, path=self.path, ttl_s=self.ttl, events=self.count,
+                        max_gap_s=round(self.max_gap, 4), lost=self.lost,
+                        recent_max_gap_s=round(max(self.recent), 4) if self.recent else None,
+                        reports={'%d bytes id 0x%02x' % (n, i): c for (n, i), c in sorted(self.reports.items())},
+                        impl='cpp', topic=PS4_LINK_TOPIC, messages=self.msgs, open=self.open, node_error=self.error)
+
+
 class Ps4Pad:
     """PS4 controller input from /ps4/joy (joy_node on the Jetson), layout from config/real_car/ps4_teleop.yaml.
     Thread-safe; time injected (testable). problem(): no /ps4/joy for joy_ttl_s, header stamp older than
@@ -2472,6 +2556,189 @@ def self_test_28nov_hidraw(cfg, tp):
     assert 'heartbeat=motion_sensors:/dev/input/event6 ttl=0.20s rate=250Hz' in ti['start_line'], ti['start_line']
 
 
+def _link_transitions(watch_problem, t0, t1, dt=0.001):
+    """[(t, 'LOST' | 'OK', text)] where problem() changes between None and not None on a dt grid"""
+    out, prev, k = [], 'start', 0
+    while True:
+        t = t0 + k * dt
+        if t > t1 + 1e-12:
+            return out
+        p = watch_problem(t)
+        state = 'LOST' if p else 'OK'
+        if state != prev:
+            out.append((round(t, 4), state, p))
+            prev = state
+        k += 1
+
+
+def _link_sim(reports, t_end, msg_hz=100.0, msg_off=(), open_false=(), path='/dev/hidraw2'):
+    """Feed one report schedule to LinkWatch (events at the report times; nothing while the reader is 'stuck' =
+    msg_off, device closed latched at the first open_false time) and to RosLinkWatch (messages at msg_hz carrying
+    what ps4_link_node would publish; none inside msg_off; open false inside open_false). -> (LinkWatch, RosLinkWatch,
+    list of (t, kind, payload) for a time-ordered replay)."""
+    ev = []
+    for r in reports:
+        if not any(a <= r < b for a, b in msg_off):
+            ev.append((r, 'report', None))
+    n = int(t_end * msg_hz) + 1
+    last, count, gap = None, 0, None
+    rep = sorted(reports)
+    j = 0
+    for k in range(n):
+        t = k / msg_hz
+        mx = None
+        while j < len(rep) and rep[j] <= t:
+            if last is not None:
+                mx = max(mx or 0.0, rep[j] - last)
+            last = rep[j]
+            count += 1
+            j += 1
+        if any(a <= t < b for a, b in msg_off):
+            gap = max(gap or 0.0, mx or 0.0) if mx else gap
+            continue
+        if mx is not None or gap is not None:
+            mx = max(mx or 0.0, gap or 0.0)
+        gap = None
+        opened = not any(a <= t < b for a, b in open_false)
+        ev.append((t, 'msg', json.dumps(dict(path=path, open=opened, count=count,
+                                             last_report_mono_ns=None if last is None else int(round(last * 1e9)),
+                                             max_gap_ms=None if mx is None else mx * 1e3,
+                                             reports={'10:1': count}, error=None if opened else 'device closed'))))
+    for a, _b in open_false:
+        ev.append((a, 'closed', None))
+    ev.sort(key=lambda e: (e[0], e[1] != 'msg'))
+    return ev
+
+
+def self_test_14dec_link(cfg):
+    """14 Dec (G4): RosLinkWatch (C++ ps4_link_node messages) against LinkWatch on the same report schedules:
+    fresh 600 Hz, a 0.12 s report gap (lost at ttl, recovery), a 0.12 s message gap (node stuck = LinkWatch reader
+    stuck), device closed; the same transitions within one message period (10 ms, the node's publish period)."""
+    ttl = float(cfg['hidraw_ttl_s'])
+    rows = []
+
+    def run(name, reports, t_end, **kw):
+        ev = _link_sim(reports, t_end, **kw)
+        lw, rw = LinkWatch(ttl, 'hidraw', min_rate=50.0), RosLinkWatch(ttl, min_rate=50.0, path='/dev/hidraw2')
+        i = [0]
+
+        def advance(t, lw=lw, rw=rw, ev=ev):
+            while i[0] < len(ev) and ev[i[0]][0] <= t + 1e-12:
+                te, kind, pay = ev[i[0]]
+                if kind == 'report':
+                    lw.event(te, data=bytes([0x01] + [0] * 9))
+                elif kind == 'closed':
+                    lw.set_lost('device closed')
+                else:
+                    rw.on_msg(pay, te, 1000.0 + te)
+                i[0] += 1
+        tl, tr = [], []
+        prev = [None, None]
+        k = 0
+        while k * 0.001 <= t_end + 1e-12:
+            t = k * 0.001
+            advance(t)
+            for idx, (w, lst) in enumerate(((lw, tl), (rw, tr))):
+                pr = w.problem(t)
+                st = 'LOST' if pr else 'OK'
+                if st != prev[idx]:
+                    lst.append((round(t, 3), st, pr))
+                    prev[idx] = st
+            k += 1
+        rows.append((name, tl, tr, lw, rw))
+        return tl, tr, lw, rw
+
+    def same(tl, tr, tol=0.0105):
+        return len(tl) == len(tr) and all(a[1] == b[1] and abs(a[0] - b[0]) <= tol for a, b in zip(tl, tr))
+    rep600 = [k / 600.0 for k in range(0, 601)]
+    # fresh: lost only before the first report / message, then OK throughout
+    tl, tr, lw, rw = run('fresh 600 Hz', rep600, 1.0)
+    assert [x[1] for x in tl] == ['OK'] and same(tl, tr), (tl, tr)
+    assert rw.count == 601 and abs(rw.max_gap - 1 / 600.0) < 1e-6 and lw.problem(0.5) is None
+    assert rw.stats()['reports'] == {'10 bytes id 0x01': 601} and rw.stats()['events'] == 601
+    # report gap 0.12 s (0.50 -> 0.62): lost at 0.50 + ttl with LinkWatch's text, back at the next report / message
+    gap = [r for r in rep600 if not 0.5 < r < 0.62]
+    tl, tr, lw, rw = run('report gap 0.12 s', gap, 1.0)
+    assert [x[1] for x in tl] == ['OK', 'LOST', 'OK'] and same(tl, tr), (tl, tr)
+    assert tl[1][0] == tr[1][0] and abs(tl[1][0] - 0.6) <= 0.0015, (tl, tr)
+    assert tl[1][2] == tr[1][2] == 'PS4_LINK_LOST(no report for 0.10 s)', (tl, tr)
+    assert abs(rw.max_gap - 0.12) < 2e-3 and abs(lw.max_gap - 0.12) < 2e-3, (rw.max_gap, lw.max_gap)
+    # message gap 0.12 s (node stuck): RosLinkWatch lost at 0.50 + ttl (no message), = LinkWatch with its reader stuck
+    tl, tr, lw, rw = run('message gap 0.12 s', rep600, 1.0, msg_off=[(0.5, 0.62)])
+    assert [x[1] for x in tr] == ['OK', 'LOST', 'OK'] and same(tl, tr), (tl, tr)
+    assert tr[1][2].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.10 s)'), tr
+    # device closed at 0.5 (open false): lost at once (next message); LinkWatch latches 'device closed'
+    tl, tr, lw, rw = run('open false', [r for r in rep600 if r < 0.5], 1.0, open_false=[(0.5, 2.0)])
+    assert [x[1] for x in tl] == ['OK', 'LOST'] and same(tl, tr), (tl, tr)
+    assert tl[1][2] == 'PS4_LINK_LOST(device closed)' and tr[1][2] == 'PS4_LINK_LOST(device closed)', (tl, tr)
+    # recovery after open false (the node reopened the same path, reports again): RosLinkWatch OK again (re-arm is
+    # still the operator's); LinkWatch keeps 'device closed' latched (its thread has ended)
+    rec = [r for r in rep600 if r < 0.5] + [0.8 + k / 600.0 for k in range(121)]
+    tl, tr, lw, rw = run('open false then reopened', rec, 1.0, open_false=[(0.5, 0.8)])
+    assert [x[1] for x in tr] == ['OK', 'LOST', 'OK'] and tr[2][0] <= 0.81, tr
+    assert [x[1] for x in tl] == ['OK', 'LOST'], tl
+    # the node reads another path than the controller's -> lost
+    rw2 = RosLinkWatch(ttl, path='/dev/hidraw2')
+    rw2.on_msg(json.dumps(dict(path='/dev/hidraw5', open=True, count=3, last_report_mono_ns=int(1e9),
+                               max_gap_ms=1.6, reports={'10:1': 3}, error=None)), 1.0)
+    assert 'reads /dev/hidraw5' in rw2.problem(1.0)
+    rw2.on_msg('not json', 1.05)                                   # ignored: counts as a missing message
+    assert rw2.msgs == 1
+    # Ps4Pad with the C++ watch: R1 held, link fresh -> held; report gap -> PS4_LINK_LOST, not held
+    rw3 = RosLinkWatch(ttl, min_rate=50.0, path='/dev/hidraw2')
+    pad = Ps4Pad(cfg, rw3)
+    for k in range(6):
+        t = 0.02 * k
+        pad.update(t, [0, 0, 0, 0, 0, 1] + [0] * 7, [0.0] * 6, 0.002)
+        rw3.on_msg(json.dumps(dict(path='/dev/hidraw2', open=True, count=k + 1, last_report_mono_ns=int(t * 1e9),
+                                   max_gap_ms=20.0, reports={}, error=None)), t + 0.001)
+    assert pad.held(0.105) and pad.problem(0.199) is None, pad.problem(0.199)
+    assert pad.problem(0.20).startswith('PS4_LINK_LOST(no report') and not pad.held(0.20), pad.problem(0.20)
+    # discovery for session.sh (--ps4-hidraw-path) and ps4_link_setup(source='cpp') on fake /proc, /sys, /dev
+    import io
+    import shutil
+    import tempfile
+    hid = '0005:054C:09CC.0003'
+    sysfs = '/devices/platform/bus@0/usb1/1-3/bluetooth/hci0/hci0:256/%s/input/input12' % hid
+    devs = ('I: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name="Wireless Controller"\n'
+            'S: Sysfs=%s\nH: Handlers=event5 js0 \n' % sysfs)
+    root = Path(tempfile.mkdtemp(prefix='ps4_link_14dec_'))
+    try:
+        (root / 'sys' / sysfs.lstrip('/')).mkdir(parents=True)
+        (root / 'sys' / sysfs.lstrip('/') / '..' / '..' / 'hidraw' / 'hidraw2').mkdir(parents=True)
+        (root / 'dev').mkdir()
+        proc = root / 'devices'
+        proc.write_text(devs)
+        buf = io.StringIO()
+        assert print_ps4_hidraw(str(proc), str(root / 'sys'), str(root / 'dev'), cfg, buf) == 0
+        assert buf.getvalue().strip() == str(root / 'dev' / 'hidraw2'), buf.getvalue()
+        proc.write_text('')
+        assert print_ps4_hidraw(str(proc), str(root / 'sys'), str(root / 'dev'), cfg, io.StringIO()) == 1
+        proc.write_text(devs)
+        node = root / 'dev' / 'hidraw2'
+        node.write_bytes(b'')
+        os.chmod(str(node), 0o440)
+        if not os.access(str(node), os.W_OK):                     # (root ignores mode bits)
+            padc = Ps4Pad(cfg)
+            lk = ps4_link_setup(padc, cfg, False, str(proc), str(root / 'sys'), str(root / 'dev'), source='cpp')
+            assert isinstance(padc.link, RosLinkWatch) and lk['link_impl'] == 'cpp' and lk['heartbeat'] == 'hidraw'
+            assert padc.link.path == str(node) and 'C++ ps4_link_node' in lk['link'], lk
+            assert padc.link.problem(0.0).startswith('PS4_LINK_LOST(no /ps4/hidraw_link message yet')
+            padp = Ps4Pad(cfg)
+            lkp = ps4_link_setup(padp, cfg, False, str(proc), str(root / 'sys'), str(root / 'dev'))
+            assert isinstance(padp.link, LinkWatch) and lkp['link_impl'] == 'python', lkp
+            padp.link.stop = True
+    finally:
+        shutil.rmtree(str(root), ignore_errors=True)
+    for name, tl, tr, _lw, _rw in rows:
+        fmt = ' '.join('%s@%.3f' % (x[1], x[0]) for x in tl), ' '.join('%s@%.3f' % (x[1], x[0]) for x in tr)
+        print('      %-26s LinkWatch %s | C++ %s' % ((name,) + fmt))
+    print('PASS: 14 Dec ps4 link cpp (RosLinkWatch): same transitions as LinkWatch within one 10 ms message period on')
+    print('      fresh / 0.12 s report gap (lost at ttl, same text) / 0.12 s message gap (node stuck = reader stuck) /')
+    print('      device closed; recovery after a reopen (LinkWatch latches); wrong path and bad JSON fail safe;')
+    print('      --ps4-hidraw-path discovery (path / refused) and ps4_link_setup source cpp (RosLinkWatch) / python.')
+
+
 def self_test_2dec(p):
     """2 Dec, NEW servo (live vehicle_params + yaml files): centre 0.685, driving clip 0.40-0.98;
     provisional table (+/-0.30 rad -> 0.41 / 0.95) and T3 table (ends +0.349 -> 0.40 interpolated, -0.315 -> 0.98 measured)
@@ -2688,7 +2955,8 @@ def self_test_drive_session_pad(p):
     sigs = {sg: signal.getsignal(sg) for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     said = []
     g.update(Keyboard=FakeKeyboard, bag_command=lambda out_dir, topics: ['sleep', '30'], vesc_driver_pid=lambda: None,
-             ps4_precheck=lambda node, cfg_, synthetic=False: dict(link=dict(link='synthetic (self-test)')),
+             ps4_precheck=lambda node, cfg_, synthetic=False, link_source='python': dict(
+                 link=dict(link='synthetic (self-test)')),
              say=lambda text: said.append(str(text)))
     gain_conv = dict(method='brake', brake_current_a=5.0, brake_hold_s=2.0, servo_offset=0.685, servo_gain_left=-0.5,
                      servo_gain_right=-0.5, steer_table_left=None, steer_table_right=None, backlash_gap_servo=0.0,
@@ -2777,6 +3045,7 @@ def self_test():
     finally:
         conv.SERVO_DRIVE_CLIP = live_clip
     self_test_2dec(p_live)
+    self_test_14dec_link(vp.load_ps4())
     self_test_drive_session_pad(p_live)
     self_test_ramp_override(p_live)
 
@@ -4229,6 +4498,8 @@ def run(args):
             if prof.get('ps4') or prof.get('pad_deadman'):
                 self.pad = Ps4Pad(prof['ps4_cfg'])
                 self.create_subscription(Joy, prof['ps4_cfg']['topic'], self.on_ps4, qos_profile_sensor_data)
+                if getattr(args, 'ps4_link_source', 'python') == 'cpp':     # 14 Dec: C++ hidraw heartbeat
+                    self.create_subscription(String, PS4_LINK_TOPIC, self.on_link, 10)
             self.create_subscription(Imu, '/imu/data_raw', self.on_imu, qos_profile_sensor_data)
             if prof.get('circle'):
                 self.create_subscription(Odometry, '/odom_rf2o', self.on_rf2o, qos_profile_sensor_data)
@@ -4277,6 +4548,11 @@ def run(args):
             ns = int(msg.header.stamp.sec) * 1000000000 + int(msg.header.stamp.nanosec)
             lag = (self.get_clock().now().nanoseconds - ns) / 1e9 if ns > 0 else None
             self.pad.update(time.monotonic(), msg.buttons, msg.axes, lag, time.time())
+
+        def on_link(self, msg):
+            link = self.pad.link if self.pad is not None else None
+            if isinstance(link, RosLinkWatch):
+                link.on_msg(msg.data, time.monotonic(), time.time())
 
         def on_core(self, msg):
             with self.lock:
@@ -4366,14 +4642,19 @@ def run(args):
 HIDRAW_RULE = 'config/real_car/udev/99-ds4-hidraw.rules'
 
 
-def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', sys_root='/sys', dev_root='/dev'):
+def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', sys_root='/sys', dev_root='/dev',
+                   source='python'):
     """Bluetooth link heartbeat (LinkWatch). Source 1: the DS4 motion-sensor input device (hid-sony / hid-playstation).
     Source 2 (28 Nov), only on Bluetooth without it (hid-generic, the Jetson kernel): /dev/hidrawN of the same HID
     device as the gamepad (ps4_hidraw), read-only; refused if the user can WRITE it (SDL's HIDAPI driver in joy_node
     opens hidraw read-write and would take the controller over: other mapping, report mode switched). Bluetooth
     (Bus 0005) with neither is refused (link_required_on_bluetooth); USB without one is allowed (a cable pull removes
     the device: joy_node goes silent). No DS4 in the kernel list: refused unless synthetic (laptop stub test, hidden
-    --ps4-synthetic), and a real DS4 present refuses synthetic. -> dict for run_info.json (heartbeat = the source)."""
+    --ps4-synthetic), and a real DS4 present refuses synthetic. -> dict for run_info.json (heartbeat = the source).
+    14 Dec source 'cpp' (--ps4-link-source cpp): the hidraw heartbeat comes from ps4_link_node on /ps4/hidraw_link
+    (RosLinkWatch; the caller's node must feed it), same discovery and refusals; the other heartbeats unchanged."""
+    if source not in PS4_LINK_SOURCES:
+        raise SystemExit('ps4 link source must be python or cpp, got %r' % (source,))
     try:
         text = Path(devices_path).read_text()
     except OSError:
@@ -4419,9 +4700,15 @@ def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', 
         raise SystemExit('teleop_ps4: %s is WRITABLE by this user: SDL in joy_node could open it through HIDAPI '
                          '(read-write), change the button order and switch the report mode. Install the READ-only '
                          '%s (README) instead of a read-write rule' % (raw, HIDRAW_RULE))
-    link = LinkWatch(float(cfg['hidraw_ttl_s']), 'hidraw', min_rate=float(cfg['hidraw_min_rate_hz']))
+    if source == 'cpp':
+        link = RosLinkWatch(float(cfg['hidraw_ttl_s']), min_rate=float(cfg['hidraw_min_rate_hz']), path=raw)
+    else:
+        link = LinkWatch(float(cfg['hidraw_ttl_s']), 'hidraw', min_rate=float(cfg['hidraw_min_rate_hz']))
     try:
-        link.start(raw)
+        if source == 'cpp':
+            os.close(os.open(raw, os.O_RDONLY | os.O_NONBLOCK))   # same readability refusal; ps4_link_node reads it
+        else:
+            link.start(raw)
     except OSError as exc:
         if required:
             raise SystemExit('teleop_ps4: cannot read %s of %s (%s): install %s (sudo, tools/real_car_tests/README '
@@ -4429,11 +4716,38 @@ def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', 
                                                                                 HIDRAW_RULE))
         return dict(dev, link='none (%s unreadable: %s)' % (raw, exc), **dict(none, hid_device=hid))
     pad.link = link
-    return dict(dev, link='heartbeat hidraw %s (%s), ttl %.2f s, min %.0f Hz' % (raw, hid, link.ttl, link.min_rate),
-                heartbeat='hidraw', heartbeat_device=raw, heartbeat_ttl_s=link.ttl, hid_device=hid)
+    impl = ' (C++ ps4_link_node, %s)' % PS4_LINK_TOPIC if source == 'cpp' else ''
+    text = 'heartbeat hidraw%s %s (%s), ttl %.2f s, min %.0f Hz' % (impl, raw, hid, link.ttl, link.min_rate)
+    return dict(dev, link=text,
+                heartbeat='hidraw', heartbeat_device=raw, heartbeat_ttl_s=link.ttl, hid_device=hid, link_impl=source)
 
 
-def ps4_precheck(node, cfg, synthetic=False):
+def print_ps4_hidraw(devices_path='/proc/bus/input/devices', sys_root='/sys', dev_root='/dev', cfg=None, out=None):
+    """14 Dec (G2): the DS4's hidraw node by the controller check's own discovery (ps4_input_devices + ps4_hidraw, one
+    Sony gamepad). Prints the path (stdout) -> 0; else the reason (stderr) -> 1. No ROS."""
+    cfg = cfg or vp.load_ps4()
+    out = out or sys.stdout
+    try:
+        text = Path(devices_path).read_text()
+    except OSError:
+        text = ''
+    dev = ps4_input_devices(text, str(cfg['link_device_match']), str(cfg['link_vendor']))
+    if dev['bus'] is None:
+        print('no Sony controller in %s (vendor %s): pair / plug it in' % (devices_path, cfg['link_vendor']),
+              file=sys.stderr)
+        return 1
+    if dev['gamepads'] != 1:
+        print('%d Sony gamepads connected: connect only one controller' % dev['gamepads'], file=sys.stderr)
+        return 1
+    _hid, raw, why = ps4_hidraw(dev['sysfs'], str(cfg['link_vendor']), sys_root, dev_root)
+    if raw is None:
+        print('no hidraw node for the controller: %s' % why, file=sys.stderr)
+        return 1
+    print(raw, file=out)
+    return 0
+
+
+def ps4_precheck(node, cfg, synthetic=False, link_source='python'):
     """teleop_ps4 refusals before the run folder exists: exactly one /ps4/joy publisher (joy_node, remapped), the
     runner alone on /joy (graph_fault), joy_node parameters as ps4_teleop.yaml joy_node (sticky_buttons false: a
     sticky deadman never releases; autorepeat_rate; deadzone 0: one deadzone, the yaml's), the link heartbeat
@@ -4459,7 +4773,7 @@ def ps4_precheck(node, cfg, synthetic=False):
     if joy_pubs != ['real_car_test_runner']:
         raise SystemExit('teleop_ps4: /joy publishers %s: only this runner may publish /joy (joy_node must be '
                          'remapped to %s)' % (joy_pubs, topic))
-    link = ps4_link_setup(node.pad, cfg, synthetic)
+    link = ps4_link_setup(node.pad, cfg, synthetic, source=link_source)
     say('PS4 link: %s (controller %s, bus %s)' % (link['link'], link['gamepad'], link['bus']))
     info = ps4_controller_check(node.pad, cfg, time.monotonic, time.sleep, say)
     info.update(joy_node=jn, joy_params=jp, topic=topic, link=link)
@@ -4773,9 +5087,11 @@ def drive_session(args, p, prof, r, node):
             raise SystemExit('teleop_ps4 keeps the steering cap at %.2f rad on both sides: launch max_steer_rad:=%.2f '
                              'without max_steer_left_rad / max_steer_right_rad (mux has %s)'
                              % (abs(prof['steer']), abs(prof['steer']), caps_text(steer_cap)))
-        ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
+        ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)),
+                                getattr(args, 'ps4_link_source', 'python'))
     elif prof.get('pad_deadman'):                     # --deadman ps4 (T3 / T4): same joy_node + heartbeat checks
-        ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)))
+        ps4_info = ps4_precheck(node, prof['ps4_cfg'], bool(getattr(args, 'ps4_synthetic', False)),
+                                getattr(args, 'ps4_link_source', 'python'))
     if prof.get('stop_method') and method != prof['stop_method']:
         raise SystemExit('%s needs stop method %s, the converter runs %s (launch converter:=t1b '
                          'stop_method:=brake brake_current_a:=5.0)' % (args.test, prof['stop_method'], method))
@@ -5064,6 +5380,12 @@ def main():
     ap.add_argument('--ramp-accel', type=float, default=None, metavar='MPS2',
                     help='teleop_ps4 (PS4 brake tests) only: speed request ramp for this run, (0.5, 1.5] m/s^2; '
                          'default = vehicle_params.yaml runner.ramp_accel_mps2 (0.5), file not edited')
+    ap.add_argument('--ps4-link-source', choices=PS4_LINK_SOURCES, default='python',
+                    help='14 Dec: hidraw link heartbeat from python (default, LinkWatch reader thread) or cpp '
+                         '(ps4_link_node on /ps4/hidraw_link; session.sh SESSION_PS4_LINK)')
+    ap.add_argument('--ps4-hidraw-path', action='store_true',
+                    help='14 Dec: print the hidraw node of the connected DS4 (same discovery as the controller '
+                         'check) and exit; exit 1 with the reason if none (session.sh, ps4_link_node)')
     ap.add_argument('--ps4-synthetic', action='store_true', help=argparse.SUPPRESS)  # laptop stub test only
     ap.add_argument('--shutdown-probe', choices=['normal', 'systemexit', 'keyboardinterrupt'],
                     help=argparse.SUPPRESS)
@@ -5074,6 +5396,8 @@ def main():
         os.execv(sys.executable, [sys.executable, tool] + rest)
     if rest:
         ap.error('unrecognized arguments: %s' % ' '.join(rest))
+    if args.ps4_hidraw_path:
+        sys.exit(print_ps4_hidraw())
     if args.shutdown_probe:
         shutdown_probe(args.shutdown_probe)
     elif args.self_test:

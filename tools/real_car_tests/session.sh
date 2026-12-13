@@ -119,12 +119,27 @@ brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line (
 # 14 Dec: opt-in implementation switches of the launch, chosen by environment variables; the defaults are today's
 # behaviour. Always printed on the launch line. Validated before anything starts (check_switches).
 SESSION_EKF_INPUTS="${SESSION_EKF_INPUTS:-python}"     # python (ekf_shadow_inputs.py) | cpp (f1tenth_ekf_inputs)
+SESSION_PS4_LINK="${SESSION_PS4_LINK:-python}"         # python (LinkWatch thread) | cpp (ps4_link_node heartbeat)
 check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
+    case "$SESSION_PS4_LINK" in python|cpp) ;; *) die "SESSION_PS4_LINK must be python or cpp, got '$SESSION_PS4_LINK'" ;; esac
 }
 stack_switches() {   # -> the launch arguments of the switches (appended to every stack launch line)
     echo " ekf_inputs:=$SESSION_EKF_INPUTS"
 }
+
+# 14 Dec (G2): ps4_link_node (C++ hidraw heartbeat, /ps4/hidraw_link) next to joy_node in every phase that starts
+# joy_node, on the controller's hidraw node found by the controller check's own discovery (run_test.py
+# --ps4-hidraw-path); no controller / no hidraw = the phase is refused before anything starts. Read-only; the
+# supervisor / runner uses it with SESSION_PS4_LINK=cpp (saved with the phase), LinkWatch otherwise.
+PS4_HIDRAW=""
+find_ps4_hidraw() {   # -> sets PS4_HIDRAW or refuses (exit 2)
+    if [ "$DRY" = 1 ]; then PS4_HIDRAW="<hidraw of the DS4: run_test.py --ps4-hidraw-path>"; return 0; fi
+    say "[ps4] python3 tools/real_car_tests/run_test.py --ps4-hidraw-path"
+    PS4_HIDRAW=$(cd "$REPO" && python3 tools/real_car_tests/run_test.py --ps4-hidraw-path) || die "PS4 controller: no hidraw node (see the line above): pair / connect the controller, then the same session.sh command"
+    echo "  controller hidraw: $PS4_HIDRAW"
+}
+ps4_link_cmd() { echo "ros2 run f1tenth_ps4_link ps4_link_node --ros-args -p hidraw_path:=$1"; }
 
 JOY_CMD="ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false"
 odom_monitor_cmd() { echo "mkdir -p $EVID/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log $EVID/odom_consistency/\$(date +%Y%m%d).jsonl"; }
@@ -286,7 +301,7 @@ env_up() {
     set -u
 }
 
-PKILL_LIST="joy_node pure_pursuit amcl t1b_stop_converter bmi160 static_transform_publisher vesc_driver vesc_to_odom rf2o slam_toolbox physical_drive_mux richbeam real_car_test.launch ekf_node ekf_shadow_inputs ekf_inputs_node reactive_driver odom_consistency_monitor map_republisher behavior_driver"
+PKILL_LIST="joy_node pure_pursuit amcl t1b_stop_converter bmi160 static_transform_publisher vesc_driver vesc_to_odom rf2o slam_toolbox physical_drive_mux richbeam real_car_test.launch ekf_node ekf_shadow_inputs ekf_inputs_node ps4_link_node reactive_driver odom_consistency_monitor map_republisher behavior_driver"
 
 do_clean() {
     say "clean: pkill -f each of: $PKILL_LIST; sleep 3; ros2 daemon stop; preflight.sh clean"
@@ -340,14 +355,16 @@ phase_map() {
     auto_vesc "$v" >/dev/null || die "map speed $v: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
     check_switches
     power_gate map
+    find_ps4_hidraw
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
     start launch "$(auto_launch_cmd "$v")$(stack_switches)"
     after_launch || { echo "preflight FAILED: no driver started. Fix, then session.sh stop / session.sh map $v"; return 1; }
     start joy "$JOY_CMD"
+    start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
     start wall_driver "$(wall_driver_cmd "$v")"
-    save_state "PHASE=map" "SPEED=$v" "DRIVER=reactive" "LOGDIR=$LOGDIR"
+    save_state "PHASE=map" "SPEED=$v" "DRIVER=reactive" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK"
     say "terminal 2: session.sh run \"<note>\"   (= auto_supervisor.py --driver reactive; it records the bag build_map.sh needs)"
     echo "After the lap: q in terminal 2, then session.sh stop. Laptop: tools/real_car_tests/build_map.sh <run folder name>"
 }
@@ -372,6 +389,7 @@ phase_race() {
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
     check_switches
     power_gate race
+    find_ps4_hidraw
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
     say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$v" = 2.0 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
     begin_phase "race_v$v"
@@ -387,10 +405,11 @@ phase_race() {
         echo "/map: 1 publisher (map_republisher)"
     fi
     start joy "$JOY_CMD"
+    start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
     start amcl "$(amcl_cmd "$map")"
     start pp "$(pp_cmd "$path" "$v" $prof)"
-    save_state "PHASE=race" "SPEED=$v" "DRIVER=pure_pursuit" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}"
+    save_state "PHASE=race" "SPEED=$v" "DRIVER=pure_pursuit" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK"
     if [ "$DRY" != 1 ]; then
         sleep 6
         echo "== PP status before arming (want source amcl+odom, std_xy <= 0.10, reason null):"
@@ -444,6 +463,7 @@ phase_brake() {
     brake_files "$v" "$a" >/dev/null || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5, current 5 / 8 / 10 / 12 / 15 A"
     check_switches
     power_gate brake
+    find_ps4_hidraw
     begin_phase "brake_v${v}_${a}A"
     start launch "$(brake_launch_cmd "$v" "$a")$(stack_switches)"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
@@ -452,8 +472,9 @@ phase_brake() {
         ros2 param get /t1b_stop_converter brake_table; ros2 param get /vesc_driver brake_max; true
     fi
     start joy "$JOY_CMD"
+    start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
-    save_state "PHASE=brake" "SPEED=$v" "CURRENT=$a" "RAMP=$ramp" "LOGDIR=$LOGDIR"
+    save_state "PHASE=brake" "SPEED=$v" "CURRENT=$a" "RAMP=$ramp" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK"
     say "terminal 2: session.sh run   (= run_test.py --test teleop_ps4 --speed $v --fast${ramp:+ --ramp-accel $ramp})"
 }
 
@@ -462,8 +483,8 @@ run_cmd() {   # the interactive command of the current phase
     # shellcheck disable=SC1090
     . "$STATE"
     case "$PHASE" in
-        map|race) echo "python3 tools/real_car_tests/auto_supervisor.py --driver $DRIVER --note \"${note:-$(date +%d) $PHASE $DRIVER $SPEED}\"" ;;
-        brake) echo "python3 tools/real_car_tests/run_test.py --test teleop_ps4 --speed $SPEED --fast${RAMP:+ --ramp-accel $RAMP}" ;;
+        map|race) echo "python3 tools/real_car_tests/auto_supervisor.py --driver $DRIVER --ps4-link-source ${PS4_LINK:-python} --note \"${note:-$(date +%d) $PHASE $DRIVER $SPEED}\"" ;;
+        brake) echo "python3 tools/real_car_tests/run_test.py --test teleop_ps4 --speed $SPEED --fast${RAMP:+ --ramp-accel $RAMP} --ps4-link-source ${PS4_LINK:-python}" ;;
     esac
 }
 
@@ -735,8 +756,20 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( SESSION_EKF_INPUTS=cpp; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"slam:=false ekf_inputs:=cpp"* ]] || { echo "FAIL race dry run ekf_inputs: $out"; fail=1; }
     out=$( SESSION_EKF_INPUTS=bad; DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [ $? = 2 ] || { echo "FAIL map with a bad switch not refused"; fail=1; }
     [[ " $PKILL_LIST " == *" ekf_inputs_node "* ]] || { echo "FAIL PKILL_LIST ekf_inputs_node"; fail=1; }
+    # 14 Dec (G2): ps4_link_node next to joy_node in map / race / brake (print only: placeholder path); run lines
+    out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[joy]"*"[ps4_link]"*"ps4_link_node --ros-args -p hidraw_path:=<hidraw"* ]] || { echo "FAIL race ps4_link line: $out"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [[ "$out" == *"[ps4_link]"* ]] || { echo "FAIL map ps4_link"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_brake 1.0 5 2>&1 ); [[ "$out" == *"[ps4_link]"* ]] || { echo "FAIL brake ps4_link"; fail=1; }
+    printf 'PHASE=race\nSPEED=2.0\nDRIVER=pure_pursuit\nPS4_LINK=cpp\n' > "$t/state.env"
+    out=$( STATE="$t/state.env"; run_cmd "x" ); [[ "$out" == *"auto_supervisor.py --driver pure_pursuit --ps4-link-source cpp --note"* ]] || { echo "FAIL run_cmd cpp: $out"; fail=1; }
+    printf 'PHASE=brake\nSPEED=1.0\n' > "$t/state.env"
+    out=$( STATE="$t/state.env"; run_cmd ); [[ "$out" == *"teleop_ps4 --speed 1.0 --fast --ps4-link-source python" ]] || { echo "FAIL run_cmd brake default: $out"; fail=1; }
+    out=$( SESSION_PS4_LINK=rust; check_switches 2>&1 ); [ $? = 2 ] || { echo "FAIL SESSION_PS4_LINK rust accepted"; fail=1; }
+    out=$( DRY=0; power_gate() { :; }; find_ps4_hidraw() { echo "REFUSED: PS4 controller: no hidraw node" >&2; exit 2; }; begin_phase() { echo TRIPWIRE; exit 3; }; start() { echo TRIPWIRE; exit 3; }; phase_race 1.0 "$md" 2>&1 ); rc=$?
+    [ $rc = 2 ] && [[ "$out" != *TRIPWIRE* ]] || { echo "FAIL race without a controller not refused before start (rc $rc): $out"; fail=1; }
+    [[ " $PKILL_LIST " == *" ps4_link_node "* ]] || { echo "FAIL PKILL_LIST ps4_link_node"; fail=1; }
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail
