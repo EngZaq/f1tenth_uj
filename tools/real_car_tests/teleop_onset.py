@@ -37,6 +37,11 @@ own speed, auto_supervisor.brake_gate_limit_m(speed) (0.50 m up to 0.70 m/s, as 
 --tape CSV (columns wall, tape_m: the filmed stop distance): each tape row is matched to the nearest moving stop
 (event wall time, within --tape-window s) and every measure's error against the tape is printed (teleop_tape.md /
 .json). wall = epoch seconds or HH:MM:SS[.f] local time on the run's date.
+13 Dec: every row of teleop_onset.json carries brake_a = the brake current the converter commanded for THAT stop (the
+largest /t1b_stop_converter/status 'value' with phase STOP_BRAKE from the brake command to rest + 0.5 s; rows with no
+STOP_BRAKE in that window: the run's most common STOP_BRAKE value, brake_a_source 'run'; none at all: null).
+auto_supervisor.auto_brake_gate counts a stop only for the AUTO brake current it was made at (never mixed). The
+runner's run_info.json does not record the converter's brake_table, so the bag is the source.
 
   python3 teleop_onset.py <run folder> [--brake-detail] [--out DIR] [--agree-frac 0.15] [--tape CSV]
   python3 teleop_onset.py --self-test
@@ -456,6 +461,30 @@ def load_run(folder, extras=None):
     return events, joy, conv, erpm, scans, run_heartbeat(folder), rf2o, ekf
 
 
+def add_brake_a(rows, conv_values):
+    """13 Dec: rows from analyse() + conv_values [(t, phase, value A)] -> each row gets brake_a (A, 0.1 resolution)
+    and brake_a_source ('stop' = commanded in this stop's window, 'run' = the run's most common STOP_BRAKE value,
+    None = no STOP_BRAKE in the bag). Returns rows."""
+    brakes = [(t, float(v)) for t, ph, v in conv_values if ph == 'STOP_BRAKE' and v is not None]
+    run_a = None
+    if brakes:
+        vals = [round(v, 1) for _, v in brakes]
+        run_a = max(set(vals), key=vals.count)
+    for r in rows:
+        a, src = None, None
+        ref, on = r.get('reference_wall'), r.get('onset_s')
+        if ref is not None and on is not None and math.isfinite(on):
+            tb = ref + on
+            t_end = tb + (r.get('rest_s') or 1.5) + 0.5
+            w = [v for t, v in brakes if tb - 1e-6 <= t <= t_end]
+            if w:
+                a, src = round(max(w), 1), 'stop'
+        if a is None and run_a is not None:
+            a, src = run_a, 'run'
+        r['brake_a'], r['brake_a_source'] = a, src
+    return rows
+
+
 def odom_path(msgs):
     """[(t, Odometry)] -> [(t, path length m)]"""
     out, path, last = [], 0.0, None
@@ -712,6 +741,19 @@ def self_test_11dec(gain, joy):
             raise AssertionError('bad tape header accepted')
         except SystemExit:
             pass
+    # 13 Dec: brake_a per row from the converter's STOP_BRAKE values
+    cvs = [(10.0, 'DRIVE', 1000.0), (10.5, 'STOP_BRAKE', 15.0), (11.0, 'STOP_BRAKE', 15.0), (13.0, 'RELEASED', 0.0),
+           (20.2, 'STOP_BRAKE', 5.0), (22.5, 'RELEASED', 0.0), (30.1, 'STOP_BRAKE', 15.0)]
+    rws = [dict(event='BRAKE_BUTTON', reference_wall=10.45, onset_s=0.05, rest_s=0.8),
+           dict(event='BRAKE_BUTTON', reference_wall=20.15, onset_s=0.05, rest_s=0.8),
+           dict(event='KILL', reference_wall=40.0, onset_s=None),
+           dict(event='BRAKE_BUTTON', reference_wall=50.0, onset_s=0.04, rest_s=0.5)]
+    add_brake_a(rws, cvs)
+    assert [(r['brake_a'], r['brake_a_source']) for r in rws] == [(15.0, 'stop'), (5.0, 'stop'), (15.0, 'run'),
+                                                                 (15.0, 'run')], rws
+    assert add_brake_a([dict(event='KILL', onset_s=None)], [(1.0, 'DRIVE', 9.0)])[0]['brake_a'] is None
+    print('PASS: 13 Dec: brake_a per stop = the commanded STOP_BRAKE current in its window (15 / 5 A told apart in')
+    print('      one run), else the run\'s most common value (source run), none without STOP_BRAKE.')
     print('PASS: 11 Dec: per stop wheels (VESC from the brake command), time to rest (v x rest / 2), EKF path;')
     print('      gate_stop_m = larger of wheels / ttr when within 15 %%: a 1.5 m/s stop with a 1.30 m LiDAR jump and')
     print('      RF2O 17 %% long passes the 1.275 m gate on wheels+ttr (old brake_stop_m fails), also through')
@@ -742,10 +784,13 @@ def main():
     if not args.folder:
         ap.error('run folder or --self-test')
     p, ps4 = vp.load(), vp.load_ps4()
-    extras = {} if args.brake_detail else None
+    extras = {}          # 13 Dec: always (brake_a per row needs the converter values)
     events, joy, conv, erpm, scans, heartbeat, rf2o, ekf = load_run(args.folder, extras)
     rows = analyse(events, joy, conv, erpm, scans, float(vp.get(p, 'drivetrain.speed_to_erpm_gain')),
                    float(ps4['floor_decel_mps2']), heartbeat, rf2o, ekf, args.agree_frac)
+    add_brake_a(rows, extras['conv_values'])
+    print('brake current per stop (13 Dec, brake_a): %s' % sorted(set(r['brake_a'] for r in rows
+                                                                     if r.get('brake_a') is not None)))
     print('heartbeat source: %s; /ekf/odom: %s; agree_frac %.2f' % (heartbeat, 'yes' if ekf else 'NOT in the bag',
                                                                     args.agree_frac))
     text = report(rows)

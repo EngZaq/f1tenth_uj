@@ -243,18 +243,57 @@ def stop_measure(r):
     return None, None, None
 
 
-def auto_brake_gate(root, speed):
+AUTO_BRAKE_GATE_CURRENTS = (5.0, 15.0)   # 13 Dec: 5 A (every AUTO speed up to 1.5), 15 A (race 2.0 --profile only)
+
+
+def auto_brake_current(conv):
+    """13 Dec: the AUTO brake current of this run from the t1b converter parameters -> (amps or None, problem or None).
+    brake_table unset / empty = brake_current_a at every stop; a table = its current when every row has the same one
+    (t1b_converter_teleop_t3_2dec_brake15A.yaml: [0, 15]); a speed-dependent table has no single gate current."""
+    conv = conv or {}
+    tab = conv.get('brake_table')
+    if tab:
+        amps = sorted(set(round(float(a), 3) for a in list(tab)[1::2]))
+        if len(amps) != 1:
+            return None, 'converter brake_table %s has more than one current: no floor brake gate for it' % (list(tab),)
+        return amps[0], None
+    try:
+        return float(conv['brake_current_a']), None
+    except (KeyError, TypeError, ValueError):
+        return None, 'converter brake_current_a unknown'
+
+
+def gate_files(root, brake_a):
+    """13 Dec: the teleop_onset.json files a gate at brake_a counts: 5 A = the armed teleop_ps4 run folders (as
+    before); 15 A = brake_table_<date>/<armed run>_15A/ under the evidence root (session.sh judge writes them there)."""
+    root = Path(root).expanduser()
+    if abs(brake_a - 5.0) < 1e-6:
+        return sorted(root.glob('*_teleop_ps4_v*_armed/teleop_onset.json')), 5.0
+    if abs(brake_a - 15.0) < 1e-6:
+        return sorted(root.glob('brake_table_*/*_teleop_ps4_v*_armed_15A/teleop_onset.json')), 15.0
+    return None, brake_a
+
+
+def auto_brake_gate(root, speed, brake_a=5.0):
     """5 Dec: AUTO above 0.30 m/s only after the floor brake test at that speed: >= 3 L1 stops (teleop_onset.json
     of armed teleop_ps4 runs under root) from >= speed - 0.05 m/s, measured brake command -> rest.
     6 Dec: EACH stop is judged against the gate for ITS OWN braking speed, brake_gate_limit_m(v_stop) (0.50 m for
     v_stop <= 0.70 m/s, as before), not the gate of the AUTO speed: a 1.40 m/s stop of 0.69 m passes its 1.12 m
     gate and counts for 1.0 m/s. One counted stop over its own gate = refused. -> (ok, reason).
     11 Dec: the distance is stop_measure(row): gate_stop_m when present, else brake_stop_m (old runs). The reason
-    names the source of each counted stop and every flagged wheels / time-to-rest disagreement."""
+    names the source of each counted stop and every flagged wheels / time-to-rest disagreement.
+    13 Dec: brake_a = the run's AUTO brake current (auto_brake_current): only stops made at that current count, never
+    mixed. 5 A: the run folders as before (rows without brake_a = 5 A, the 5 A judge path; a row with another brake_a
+    is skipped); 15 A: brake_table_*/*_armed_15A/teleop_onset.json (rows with a brake_a other than 15 skipped).
+    Same limits (brake_gate_limit_m) and measure rule (stop_measure). Any other current: refused."""
     if speed <= AUTO_BRAKE_GATE_FREE_MPS + 1e-9:
         return True, '%.2f m/s <= %.2f m/s: no floor brake gate' % (speed, AUTO_BRAKE_GATE_FREE_MPS)
+    files, cur = gate_files(root, float(brake_a))
+    if files is None:
+        return False, ('no floor brake gate for an AUTO brake current of %g A (only %s A)'
+                       % (brake_a, ' / '.join('%g' % a for a in AUTO_BRAKE_GATE_CURRENTS)))
     stops = []
-    for f in sorted(Path(root).expanduser().glob('*_teleop_ps4_v*_armed/teleop_onset.json')):
+    for f in files:
         try:
             rows = json.loads(f.read_text())
         except (OSError, ValueError):
@@ -262,9 +301,12 @@ def auto_brake_gate(root, speed):
         for r in rows if isinstance(rows, list) else []:
             if not isinstance(r, dict) or r.get('event') != 'BRAKE_BUTTON':
                 continue
+            if r.get('brake_a') is not None and abs(float(r['brake_a']) - cur) > 0.05:
+                continue                                                   # 13 Dec: another current, never mixed
             d, src, dis = stop_measure(r)
             if d is not None and (r.get('speed_mps') or 0.0) >= speed - AUTO_BRAKE_GATE_TOL_MPS:
                 stops.append((f.parent.name[:15], float(r['speed_mps']), d, src, dis))
+    head = '%g A: ' % cur
     srcs = sorted(set(x[3] for x in stops))
     flags = ['%s %.2f m/s: %s' % (x[0], x[1], x[4]) for x in stops if x[4]]
     tail = ''
@@ -274,15 +316,16 @@ def auto_brake_gate(root, speed):
         tail += '; DISAGREE (max of all measures used) %d: %s' % (len(flags), ' | '.join(flags))
     bad = [x for x in stops if x[2] > brake_gate_limit_m(x[1])]
     if bad:
-        return False, ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m at '
+        return False, head + ('floor brake test FAILED for %.2f m/s: %s stopped in %.2f m from %.2f m/s (gate %.2f m at '
                        'its own %.2f m/s; %s)' % (speed, bad[0][0], bad[0][2], bad[0][1], brake_gate_limit_m(bad[0][1]),
                                                   bad[0][1], bad[0][3])) + tail
     if len(stops) < AUTO_BRAKE_GATE_N:
-        return False, ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
-                       '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>)'
-                       % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed)) + tail
+        return False, head + ('floor brake test missing for %.2f m/s: %d of %d L1 stops from >= %.2f m/s analysed '
+                              '(run_test.py teleop_ps4 --speed %.1f, L1 at the tape mark, then teleop_onset.py <run>%s)'
+                              % (speed, len(stops), AUTO_BRAKE_GATE_N, speed - AUTO_BRAKE_GATE_TOL_MPS, speed,
+                                 '' if cur == 5.0 else '; %g A: session.sh brake <v> %g, judge' % (cur, cur))) + tail
     w = min(stops, key=lambda x: brake_gate_limit_m(x[1]) - x[2])          # least margin to its own gate
-    return True, ('%d L1 stops from >= %.2f m/s, each within the gate of its own speed; worst %.2f m <= %.2f m '
+    return True, head + ('%d L1 stops from >= %.2f m/s, each within the gate of its own speed; worst %.2f m <= %.2f m '
                   '(%s, %.2f m/s, %s)' % (len(stops), speed - AUTO_BRAKE_GATE_TOL_MPS, w[2],
                                           brake_gate_limit_m(w[1]), w[0], w[1], w[3])) + tail
 
@@ -467,7 +510,7 @@ def self_test():
                                                                                                    brake_stop_m=0.77)]))
         ok4, why4 = auto_brake_gate(td, 1.5)
         assert ok4 and 'wheels+ttr x3' in why4 and 'DISAGREE' not in why4, why4
-        assert not auto_brake_gate(td, 1.5)[1].startswith('floor brake test FAILED')
+        assert 'FAILED' not in auto_brake_gate(td, 1.5)[1] and auto_brake_gate(td, 1.5)[1].startswith('5 A: ')
         dis = dict(g, brake_stop_m=0.77, gate_stop_m=0.80, gate_source='max (disagree)', disagree=True,
                    gate_detail='wheels 0.400 / ttr 0.630 m differ 37 % > 15 %; max = rf2o 0.800 m')
         (r4 / 'teleop_onset.json').write_text(json.dumps([jump, jump, dis]))
@@ -484,6 +527,49 @@ def self_test():
         (r4 / 'teleop_onset.json').write_text(json.dumps([dict(g, brake_stop_m=1.304)] + old[:2]))
         assert not auto_brake_gate(td, 1.5)[0]                                 # old run with the jump: refused as before
     assert stop_measure(dict(brake_stop_m=None)) == (None, None, None)
+    # 13 Dec: gate per AUTO brake current, never mixed
+    assert auto_brake_current(dict(brake_current_a=5.0, brake_table=None)) == (5.0, None)
+    assert auto_brake_current(dict(brake_current_a=5.0, brake_table=[0.0, 15.0])) == (15.0, None)
+    assert auto_brake_current(dict(brake_current_a=5.0, brake_table=[0.0, 15.0, 1.0, 15.0])) == (15.0, None)
+    assert auto_brake_current(dict(brake_current_a=5.0, brake_table=[0.0, 5.0, 1.5, 15.0]))[0] is None
+    assert auto_brake_current({})[0] is None
+    with tempfile.TemporaryDirectory() as td:
+        t5 = Path(td) / '20261212_113039_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        t5.mkdir()
+        g5 = dict(event='BRAKE_BUTTON', gate_stop_m=0.9, gate_source='wheels+ttr', disagree=False)
+        (t5 / 'teleop_onset.json').write_text(json.dumps([dict(g5, speed_mps=1.5)] * 3))      # no brake_a: 5 A
+        bt = Path(td) / 'brake_table_20261212'
+        r15 = bt / '20261212_120345_teleop_ps4_v2.00_brake5A_erpmmax18510_armed_15A'
+        r15.mkdir(parents=True)
+        s15 = dict(event='BRAKE_BUTTON', speed_mps=2.03, gate_stop_m=0.85, gate_source='max (disagree)',
+                   disagree=True, gate_detail='x', brake_a=15.0)
+        (r15 / 'teleop_onset.json').write_text(json.dumps([s15, dict(s15, gate_stop_m=0.96)]))
+        gok, why = auto_brake_gate(td, 2.0, 15.0)
+        assert not gok and why.startswith('15 A: floor brake test missing') and '2 of 3' in why, why
+        (r15 / 'teleop_onset.json').write_text(json.dumps([s15, s15, dict(s15, gate_stop_m=0.96)]))
+        gok, why = auto_brake_gate(td, 2.0, 15.0)
+        assert gok and why.startswith('15 A: 3 L1 stops') and 'worst 0.96' in why, why
+        assert not auto_brake_gate(td, 2.0, 5.0)[0]                 # 15 A stops never count for a 5 A run
+        ok15, why15 = auto_brake_gate(td, 1.5, 15.0)                # the 2.0 m/s 15 A stops cover 1.5 at 15 A
+        assert ok15 and '15 A' in why15
+        dis15 = bt / '20261212_130000_teleop_ps4_v2.00_brake5A_erpmmax18510_disarmed_15A'
+        dis15.mkdir()
+        (dis15 / 'teleop_onset.json').write_text(json.dumps([dict(s15, gate_stop_m=9.0)] * 3))   # disarmed: ignored
+        assert auto_brake_gate(td, 2.0, 15.0)[0]
+        r12 = bt / '20261212_131000_teleop_ps4_v2.00_brake5A_erpmmax18510_armed_12A'
+        r12.mkdir()
+        (r12 / 'teleop_onset.json').write_text(json.dumps([dict(s15, brake_a=12.0, gate_stop_m=9.0)] * 3))
+        assert auto_brake_gate(td, 2.0, 15.0)[0]                    # 12 A folder not read
+        (r15 / 'teleop_onset.json').write_text(json.dumps([s15, s15, dict(s15, brake_a=5.0, gate_stop_m=9.0)]))
+        gok, why = auto_brake_gate(td, 2.0, 15.0)
+        assert not gok and '2 of 3' in why, why                      # a 5 A row in a 15 A folder: skipped
+        (t5 / 'teleop_onset.json').write_text(json.dumps([dict(g5, speed_mps=1.5, brake_a=15.0, gate_stop_m=9.0)]
+                                                          + [dict(g5, speed_mps=1.5, brake_a=5.0)] * 3))
+        gok, why = auto_brake_gate(td, 1.5, 5.0)
+        assert gok and why.startswith('5 A: 3 L1 stops'), why       # the 15 A row in a run folder: skipped
+        bad = auto_brake_gate(td, 2.0, 10.0)
+        assert not bad[0] and 'no floor brake gate for an AUTO brake current of 10 A' in bad[1], bad
+        assert auto_brake_gate(td, 0.3, 15.0)[0]                    # <= 0.30: no gate, as before
     self_test_13dec()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
@@ -493,6 +579,9 @@ def self_test():
     print('      6 Dec: each stop against the gate of ITS OWN speed (0.50 m <= 0.70 m/s, else guard travel - 0.15):')
     print('      145249 (1.40/0.69, 1.24/0.56, 1.30/0.61) passes 1.0 m/s; a 1.0 m/s stop of 0.70 m fails.')
     print('PASS: above 0.70 m/s (6 Dec): limit = speed-dependent guard travel - 0.15 m (0.65 m at 1.0, 1.28 m at 1.5).')
+    print('PASS: 13 Dec: brake gate per AUTO brake current (converter brake_table [0, 15] -> 15 A, else brake_current_a;')
+    print('      a multi-current table refused): 5 A = run folders, 15 A = brake_table_*/*_armed_15A; rows with another')
+    print('      brake_a skipped, disarmed / 12 A folders not read; 15 A stops never count for 5 A and back; 10 A refused.')
     print('PASS: 11 Dec: gate_stop_m decides when present (a 1.30 m LiDAR jump with wheels+ttr 0.63 m passes 1.5 m/s);')
     print('      reason names the source per stop and every flagged disagreement; old rows use brake_stop_m.')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
@@ -715,7 +804,8 @@ def main_run(args):
         st = dict(node.status) if node.status else None
         drv = dict(node.drv) if node.drv and time.monotonic() - node.drv_at < DRIVER_STATUS_TTL_S else None
         n_exp = len(node.get_publishers_info_by_topic('/exploration/drive'))
-        conv = node.get_params('t1b_stop_converter', rt.T1B_PARAMS_REQUIRED + rt.T1B_PARAMS_OPTIONAL)
+        conv = node.get_params('t1b_stop_converter', rt.T1B_PARAMS_REQUIRED + rt.T1B_PARAMS_OPTIONAL +
+                               ('brake_table',))
         base_off = float(vp.get(p, 'steering.servo_offset'))
         steer_issue = None
         try:
@@ -731,7 +821,12 @@ def main_run(args):
         speed_max = vparams.get('speed_max')
         gain = float(vp.get(p, 'drivetrain.speed_to_erpm_gain'))
         real = bool(st.get('real_actuation_enabled')) if st else False
-        gate = auto_brake_gate(root, float(drv['speed_param'])) if (drv and real) else (True, 'disarmed')
+        brake_a, brake_a_problem = auto_brake_current(conv)      # 13 Dec: gate per AUTO brake current
+        if drv and real:
+            gate = (False, brake_a_problem) if brake_a_problem else auto_brake_gate(root, float(drv['speed_param']),
+                                                                                     brake_a)
+        else:
+            gate = (True, 'disarmed')
         rt.say('floor brake gate: %s' % gate[1])
         # 13 Dec: odom source ekf <=> /ekf/odom or the EKF inputs are published -> watchdog on + inputs recorded
         ekf_in = [t for t in EKF_INPUT_TOPICS if node.get_publishers_info_by_topic(t)]
@@ -773,6 +868,7 @@ def main_run(args):
         info = dict(test=dv['tag'], driver=args.driver, started=stamp, git_commit=commit, note=args.note, real=real,
                     mux_status_at_start=st, driver_status_at_start=drv, driver_params=drv_params,
                     converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, brake_gate=gate[1],
+                    auto_brake_a=brake_a,
                     ps4=dict(check, link=link),
                     bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'] + ekf_in,
                     ekf_watchdog=dict(on=ekf_run, rate_at_start_hz=round(ekf_now[0], 1), arm_min_hz=EKF_ARM_MIN_HZ,
