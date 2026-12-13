@@ -24,11 +24,16 @@ Inputs (all already in base_link, so the EKF needs no TF; header stamp = sensor 
            6 Dec, degeneracy_mode (default OFF = unchanged): vx variance x DEWEIGHT while the latest /scan is
            forward-degenerate (scan_degeneracy.py: corridor, normals all lateral; RF2O vx then reads ~0 while the car
            moves - hall_loop_20261123_172534). The verdict ages out after DEGENERACY_MAX_AGE_S (then trusted again).
+13 Dec, rf2o_stamp (opt-in, REPORT ONLY; default 'source' = unchanged): 'arrival' stamps /ekf_shadow/in/rf2o with this
+node's clock when the /odom_rf2o message arrives instead of RF2O's own (scan) stamp. 12 Dec: RF2O arrives 65-73 ms
+(median) after its stamp, so with smooth_lagged_data every RF2O message makes the EKF rewind and replay ~70 ms.
+Moatasem decides; nothing in session.sh / the launch passes it.
 Still calibration (gyro bias + gravity): replay = the 1 s before each drive command; live = at start-up,
 StillCalib.SECONDS of samples with gyro std <= GYRO_STILL_STD; retried with a log line until the car is
 still (F-18 lesson: never exit on motion).
-  ekf_shadow_inputs.py [--no-rf2o] [--degeneracy-mode]   live node (stack running; shadow only); also
-                                              --ros-args -p degeneracy_mode:=true (default false)
+  ekf_shadow_inputs.py [--no-rf2o] [--degeneracy-mode] [--rf2o-stamp source|arrival]   live node (stack running;
+                                              shadow only); also --ros-args -p degeneracy_mode:=true (default false)
+                                              -p rf2o_stamp:=arrival (default source)
   ekf_shadow_inputs.py --self-test
 """
 import argparse
@@ -209,10 +214,22 @@ def rf2o_vx_variance(degenerate):
     return R_RF_VX * DEWEIGHT if degenerate else R_RF_VX
 
 
-def rf2o_msg(src, degenerate=False):
+RF2O_STAMPS = ('source', 'arrival')     # 13 Dec: rf2o_stamp, default source (= unchanged)
+
+
+def rf2o_stamp_mode(txt):
+    m = str(txt).strip().lower()
+    if m not in RF2O_STAMPS:
+        raise ValueError('rf2o_stamp must be source or arrival, got %r' % (txt,))
+    return m
+
+
+def rf2o_msg(src, degenerate=False, stamp=None):
+    """stamp (13 Dec): None = RF2O's own header stamp (default, unchanged); else this stamp (rf2o_stamp arrival)"""
     from nav_msgs.msg import Odometry
     o = Odometry()
-    o.header.stamp, o.header.frame_id, o.child_frame_id = src.header.stamp, 'odom', 'base_link'
+    o.header.stamp = src.header.stamp if stamp is None else stamp
+    o.header.frame_id, o.child_frame_id = 'odom', 'base_link'
     o.twist.twist.linear.x = src.twist.twist.linear.x
     o.twist.twist.angular.z = src.twist.twist.angular.z
     _diag(o.pose.covariance, 6)
@@ -282,9 +299,24 @@ def self_test():
         assert rf2o_msg(src).twist.covariance[0] == R_RF_VX                        # default: unchanged
         assert rf2o_msg(src, True).twist.covariance[0] == R_RF_VX * DEWEIGHT
         assert rf2o_msg(src, True).twist.covariance[35] == R_RF_WZ                 # yaw rate untouched
+        from builtin_interfaces.msg import Time
+        assert rf2o_msg(src).header.stamp == src.header.stamp                      # 13 Dec default: source stamp
+        arr = Time(sec=src.header.stamp.sec + 1, nanosec=70000000)
+        o_arr = rf2o_msg(src, stamp=arr)
+        assert o_arr.header.stamp == arr and o_arr.twist.twist == rf2o_msg(src).twist.twist
+        assert list(o_arr.twist.covariance) == list(rf2o_msg(src).twist.covariance)
         msg_note = 'message checked'
     except ImportError:
         msg_note = 'nav_msgs not sourced: message not checked'
+    assert rf2o_stamp_mode('source') == 'source' and rf2o_stamp_mode(' Arrival ') == 'arrival'
+    for bad in ('', 'scan', None):
+        try:
+            rf2o_stamp_mode(bad)
+            raise AssertionError('rf2o_stamp %r accepted' % (bad,))
+        except ValueError:
+            pass
+    print('PASS: 13 Dec rf2o_stamp: source (default) keeps the RF2O stamp; arrival only replaces the stamp (twist and')
+    print('      covariance identical); other values refused.')
     print('PASS: degeneracy_mode: RF2O vx variance x %.0f while degenerate, default unchanged (%s).'
           % (DEWEIGHT, msg_note))
     print('PASS: RF2O freshness: stale after %.1f s (once per gap), max gap, latency, rate.' % RF2O_STALE_S)
@@ -303,6 +335,8 @@ def main():
     ap.add_argument('--no-rf2o', action='store_true', help='do not forward /odom_rf2o')
     ap.add_argument('--degeneracy-mode', action='store_true',
                     help='RF2O vx variance x DEWEIGHT while /scan is forward-degenerate (= -p degeneracy_mode:=true)')
+    ap.add_argument('--rf2o-stamp', choices=RF2O_STAMPS, default=None,
+                    help='13 Dec: source (default, unchanged) or arrival (= -p rf2o_stamp:=arrival); report only')
     ap.add_argument('--self-test', action='store_true')
     args, _ = ap.parse_known_args()
     if args.self_test:
@@ -334,6 +368,10 @@ def main():
             self.degeneracy_mode = bool(self.declare_parameter('degeneracy_mode', False).value) or args.degeneracy_mode
             self.degenerate = None
             self.deg_counts = [0, 0]
+            self.rf2o_stamp = rf2o_stamp_mode(args.rf2o_stamp or self.declare_parameter('rf2o_stamp', 'source').value)
+            if self.rf2o_stamp != 'source':
+                self.get_logger().warning('rf2o_stamp ARRIVAL (13 Dec opt-in): /ekf_shadow/in/rf2o stamped on arrival, '
+                                          'not with the RF2O scan stamp')
             if self.degeneracy_mode and not args.no_rf2o:
                 import scan_degeneracy as sd
                 from sensor_msgs.msg import LaserScan
@@ -395,7 +433,8 @@ def main():
             if self.degenerate:
                 self.deg_counts[0] += 1
                 self.deg_counts[1] += int(deg)
-            self.pub['rf2o'].publish(rf2o_msg(m, deg))
+            self.pub['rf2o'].publish(rf2o_msg(m, deg, None if self.rf2o_stamp == 'source'
+                                              else self.get_clock().now().to_msg()))
 
         def now_s(self):
             return self.get_clock().now().nanoseconds * 1e-9
