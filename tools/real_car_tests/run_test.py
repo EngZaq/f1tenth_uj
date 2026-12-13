@@ -19,6 +19,8 @@ then 0.25 s between repeats. No fresh SPACE -> zero, and zero is kept >= 1 s.
   run_test.py --test dry_run       mux must report REAL_ACTUATION disabled
 """
 import argparse
+import array
+import collections
 import copy
 import csv
 import json
@@ -457,6 +459,7 @@ class Ps4Pad:
     kills): options -> 'n', triangle -> 'm', kill buttons -> 'PS4_KILL'. Sticks: sign so that LEFT / UP read +,
     deadzone. centre_at / brake_at = the latest message with the throttle stick in the deadzone / L1 down, so a
     flick through the centre or an L1 tap between two runner ticks is not missed."""
+    GAPS_KEEP = 600
 
     def __init__(self, cfg, link=None):
         self.dead, self.brake = int(cfg['deadman_button']), int(cfg['brake_button'])
@@ -472,7 +475,12 @@ class Ps4Pad:
         self.link = link
         self.buttons = self.axes = self.at = self.lag = self.wall = None
         self.centre_at = self.brake_at = None
-        self.pending, self.log, self.gaps = [], [], []
+        # 14 Dec (C3): gaps = the last GAPS_KEEP message gaps (the controller check reads the last 60; it grew by one
+        # float per message: 90 000 per 90 s run at 1 kHz); all_gaps = every gap as a compact array('d') for the
+        # runner summary only (same statistics as before). log grows on button edges only (not per message).
+        self.pending, self.log = [], []
+        self.gaps = collections.deque(maxlen=self.GAPS_KEEP)
+        self.all_gaps = array.array('d')
         self.lock = threading.Lock()
 
     def update(self, now, buttons, axes, lag=None, wall=None):
@@ -481,6 +489,7 @@ class Ps4Pad:
         with self.lock:
             if self.at is not None:
                 self.gaps.append(now - self.at)
+                self.all_gaps.append(now - self.at)
             prev, self.buttons, self.axes, self.at, self.lag = self.buttons, b, a, now, lag
             self.wall = wall or time.time()
             if self.thr_axis < len(a) and abs(a[self.thr_axis]) < self.dz:
@@ -715,7 +724,7 @@ def ps4_controller_check(pad, cfg, clock, sleep, say):
     sleep(1.5)
     link_rate = (link.count - n0) / max(clock() - t0, 1e-6) if link else None
     with pad.lock:
-        recent = pad.gaps[-60:]
+        recent = list(pad.gaps)[-60:]
     gap = max(recent) if recent else float('inf')
     if not recent or gap > max_gap:
         raise SystemExit('PS4 check: /ps4/joy max gap %.3f s > %.2f s: start joy_node with -p autorepeat_rate:=50.0'
@@ -2694,6 +2703,13 @@ def self_test_14dec_link(cfg):
                                    max_gap_ms=20.0, reports={}, error=None)), t + 0.001)
     assert pad.held(0.105) and pad.problem(0.199) is None, pad.problem(0.199)
     assert pad.problem(0.20).startswith('PS4_LINK_LOST(no report') and not pad.held(0.20), pad.problem(0.20)
+    # C3: Ps4Pad.gaps bounded (deque 600), the check's last-60 window and the full-run summary unchanged
+    padg = Ps4Pad(cfg)
+    for k in range(5000):
+        padg.update(k * 0.001 + 0.0005 * (k % 7 == 0), [0] * 13, [0.0] * 6, 0.001)
+    assert len(padg.gaps) == Ps4Pad.GAPS_KEEP and len(padg.all_gaps) == 4999 and len(padg.log) == 0
+    assert list(padg.gaps)[-60:] == list(padg.all_gaps)[-60:]
+    assert interval_stats(padg.all_gaps) == interval_stats(list(padg.all_gaps))
     # discovery for session.sh (--ps4-hidraw-path) and ps4_link_setup(source='cpp') on fake /proc, /sys, /dev
     import io
     import shutil
@@ -5348,7 +5364,7 @@ def write_outputs(out, machine, intervals, keys, status_log, extra, pad=None):
             wr = csv.writer(fp)
             wr.writerow(['wall', 'mono', 'event'])
             wr.writerows(pad.log)
-        summary['ps4_msg_gaps'] = interval_stats(pad.gaps)
+        summary['ps4_msg_gaps'] = interval_stats(pad.all_gaps)
         summary['ps4_link'] = pad.link.stats() if pad.link is not None else None
     (out / 'runner_summary.json').write_text(json.dumps(summary, indent=2))
 

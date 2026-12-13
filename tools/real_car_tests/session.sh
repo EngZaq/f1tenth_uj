@@ -123,6 +123,8 @@ SESSION_PS4_LINK="${SESSION_PS4_LINK:-python}"         # python (LinkWatch threa
 check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
     case "$SESSION_PS4_LINK" in python|cpp) ;; *) die "SESSION_PS4_LINK must be python or cpp, got '$SESSION_PS4_LINK'" ;; esac
+    case "$SESSION_JOY_COALESCE_MS" in ''|*[!0-9]*) die "SESSION_JOY_COALESCE_MS must be an integer 1..20 ms, got '$SESSION_JOY_COALESCE_MS'" ;; esac
+    [ "$SESSION_JOY_COALESCE_MS" -ge 1 ] && [ "$SESSION_JOY_COALESCE_MS" -le 20 ] || die "SESSION_JOY_COALESCE_MS must be 1..20 ms (autorepeat 50 Hz = 20 ms), got '$SESSION_JOY_COALESCE_MS'"
 }
 stack_switches() {   # -> the launch arguments of the switches (appended to every stack launch line)
     echo " ekf_inputs:=$SESSION_EKF_INPUTS"
@@ -141,7 +143,13 @@ find_ps4_hidraw() {   # -> sets PS4_HIDRAW or refuses (exit 2)
 }
 ps4_link_cmd() { echo "ros2 run f1tenth_ps4_link ps4_link_node --ros-args -p hidraw_path:=$1"; }
 
-JOY_CMD="ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false"
+# 14 Dec (C2): joy_node coalesce_interval_ms from SESSION_JOY_COALESCE_MS (default 20, Moatasem agreed; 1 = joy_node's
+# own default = the old line's behaviour). Buttons / hats are published at once in joy 3.3.0 (not coalesced).
+# NOTE (C1, joy 3.3.0 source + 13 Dec bag): the axis path publishes in the same loop pass that sets publish_soon_,
+# so the interval is not enforced (41.7 % of /ps4/joy intervals < 1 ms with the default 1): E4 measures the real
+# rate on the Jetson. autorepeat 50 Hz keeps the gap <= 20 ms (joy_ttl_s 0.20, check_max_gap_s 0.10).
+SESSION_JOY_COALESCE_MS="${SESSION_JOY_COALESCE_MS:-20}"
+JOY_CMD="ros2 run joy joy_node --ros-args -r joy:=/ps4/joy -p device_id:=0 -p autorepeat_rate:=50.0 -p deadzone:=0.0 -p sticky_buttons:=false -p coalesce_interval_ms:=$SESSION_JOY_COALESCE_MS"
 odom_monitor_cmd() { echo "mkdir -p $EVID/odom_consistency && python3 tools/real_car_tests/odom_consistency_monitor.py --log $EVID/odom_consistency/\$(date +%Y%m%d).jsonl"; }
 wall_driver_cmd() {   # speed -> the 6 Dec wall driver (153820 / 154502 driver_params)
     echo "python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=wall -p speed_mps:=$1 -p lookahead_m:=0.8 -p lane_width_m:=1.7 -p wall_distance_m:=1.0 -p side_wall_max_angle_deg:=75.0${SESSION_DRIVER_ARGS:+ $SESSION_DRIVER_ARGS}"
@@ -768,8 +776,13 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( DRY=0; power_gate() { :; }; find_ps4_hidraw() { echo "REFUSED: PS4 controller: no hidraw node" >&2; exit 2; }; begin_phase() { echo TRIPWIRE; exit 3; }; start() { echo TRIPWIRE; exit 3; }; phase_race 1.0 "$md" 2>&1 ); rc=$?
     [ $rc = 2 ] && [[ "$out" != *TRIPWIRE* ]] || { echo "FAIL race without a controller not refused before start (rc $rc): $out"; fail=1; }
     [[ " $PKILL_LIST " == *" ps4_link_node "* ]] || { echo "FAIL PKILL_LIST ps4_link_node"; fail=1; }
+    # C2: joy_node coalesce_interval_ms (default 20, printed on the joy line); 0 / 21 / x refused
+    [[ "$JOY_CMD" == *"-p sticky_buttons:=false -p coalesce_interval_ms:=20" ]] || { echo "FAIL joy coalesce default: $JOY_CMD"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[joy]"*"coalesce_interval_ms:=20"* ]] || { echo "FAIL race joy line"; fail=1; }
+    for c in 0 21 x ""; do out=$( SESSION_JOY_COALESCE_MS="$c"; check_switches 2>&1 ); [ $? = 2 ] || { echo "FAIL SESSION_JOY_COALESCE_MS '$c' accepted"; fail=1; }; done
+    ( SESSION_JOY_COALESCE_MS=1; check_switches ) || { echo "FAIL SESSION_JOY_COALESCE_MS 1 refused"; fail=1; }
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20)."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail
