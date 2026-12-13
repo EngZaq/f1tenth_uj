@@ -18,7 +18,7 @@ import json
 import math
 import time
 from physical_path_guard import (swept_path_guard, speed_dependent_travel, LOOKAHEAD_TRAVEL_M, UNKNOWN_END_M,
-                                 SPEED_TRAVEL_ZONE_EXTRA_M)
+                                 SPEED_TRAVEL_ZONE_EXTRA_M, SPEED_TRAVEL_DECEL_MPS2)
 from physical_stop_evidence import make_snapshot, save_snapshot
 
 MAX_SPEED = 0.35
@@ -27,10 +27,12 @@ MAX_STEER = 0.10
 # 2 Dec (Moatasem, real-car tests; for Zaid's review): optional PER-SIDE steering caps max_steer_left_rad /
 # max_steer_right_rad (magnitudes, same ceiling). Default -1 = not set = max_steer_rad on that side, so every launch
 # without them behaves exactly as before. The steering clamp is [-right, +left] (+ = left).
-MAX_SPEED_CEILING = 1.5
+# 13 Dec (Moatasem, FOR ZAID'S REVIEW): 2.0 (was 1.5) for the AUTO race at 2.0 m/s with the PP speed profile and 15 A
+# brakes (tools/real_car_tests/session.sh race 2.0 --profile only; every other AUTO speed keeps its own cap).
+MAX_SPEED_CEILING = 2.0
 # 6 Dec (Moatasem, PS4 floor brake tests at 2.0 / 2.5 m/s; FOR ZAID'S REVIEW): with safety_mode teleop ONLY (PS4
 # runner, R1 deadman; that mode refuses enable_autonomous_actuation) max_speed_mps may go up to
-# TELEOP_MAX_SPEED_CEILING. safety_mode autonomy (every AUTO / MANUAL keyboard run) keeps MAX_SPEED_CEILING 1.5.
+# TELEOP_MAX_SPEED_CEILING. safety_mode autonomy (every AUTO / MANUAL keyboard run) keeps MAX_SPEED_CEILING (2.0).
 TELEOP_MAX_SPEED_CEILING = 2.5
 MAX_STEER_CEILING = 0.40
 COMMAND_TTL = 0.22
@@ -62,24 +64,42 @@ TELEOP_JOY_TTL = 0.25
 #   actuator ownership and operator STOP (KILL). Refused at start-up unless safety_mode is autonomy and
 #   max_speed_mps <= the cap (auto_low_visibility_max_speed_mps, default 0.30).
 # auto_low_visibility_max_speed_mps (5 Dec, Moatasem, for Zaid's review; start-up parameter): that cap. Default 0.30
-#   = unchanged; any value outside (0, 1.50] is refused at start-up, with or without the mode (hard ceiling 0.70 on
-#   5 Dec, Moatasem; raised to 1.50 = MAX_SPEED_CEILING on 6 Dec for the 1.0 / 1.5 m/s steps, FOR ZAID'S REVIEW; each
-#   speed only behind a measured floor brake test at that speed (auto_supervisor.py gate)). Default unchanged.
+#   = unchanged; any value outside (0, 2.00] is refused at start-up, with or without the mode (hard ceiling 0.70 on
+#   5 Dec, Moatasem; raised to 1.50 = MAX_SPEED_CEILING on 6 Dec for the 1.0 / 1.5 m/s steps, and to 2.00 on 13 Dec for
+#   race 2.0, FOR ZAID'S REVIEW; each speed only behind a measured floor brake test at that speed and brake current
+#   (auto_supervisor.py gate)). Default unchanged.
 AUTO_LOW_VISIBILITY_MAX_SPEED = 0.30
-AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 1.50
+AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 2.00
 AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE')
 # guard_speed_dependent (6 Dec, Moatasem overnight, FOR ZAID'S REVIEW; start-up parameter, default false = unchanged):
 #   the AUTO swept-path guard checks travel = physical_path_guard.speed_dependent_travel(requested speed)
 #   (max(0.80, v x 0.10 + v^2 / 2.0 + 0.15): 0.80 m up to ~1.0 m/s, 1.43 m at 1.5 m/s) instead of the fixed 0.80 m,
 #   and the unknown-ray zone ends at travel + 0.40 (1.20 m by default). Needed above ~1.0 m/s, where the measured stop
 #   no longer fits inside 0.80 m.
+# guard_decel_mps2 (13 Dec, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default 1.0 = unchanged): the deceleration
+#   speed_dependent_travel uses (v x 0.10 + v^2 / (2 x decel) + 0.15). 1.0 = the 5 A brake. Only with
+#   guard_speed_dependent true (refused otherwise unless 1.0); range [1.0, 5.0]. session.sh passes 2.2 for the 15 A race
+#   at 2.0 m/s only (12 Dec 15 A floor stops: smallest decel 2.64 m/s^2 / 1.2): travel 1.26 m at 2.0 m/s instead of 2.35.
+GUARD_DECEL_RANGE = (1.0, 5.0)
 
 
-def guard_travel_args(speed_dependent, speed):
-    """-> keyword arguments of swept_path_guard: {} (default, unchanged) or the speed-dependent travel and zone"""
+def validate_guard_decel(decel, speed_dependent):
+    """Start-up only: guard_decel_mps2 finite in [1.0, 5.0]; a value other than the default needs guard_speed_dependent"""
+    d = float(decel)
+    if not (math.isfinite(d) and GUARD_DECEL_RANGE[0] <= d <= GUARD_DECEL_RANGE[1]):
+        raise ValueError('guard_decel_mps2 must be in [%.1f, %.1f], got %r' % (GUARD_DECEL_RANGE[0], GUARD_DECEL_RANGE[1],
+                                                                           decel))
+    if abs(d - SPEED_TRAVEL_DECEL_MPS2) > 1e-9 and not speed_dependent:
+        raise ValueError('guard_decel_mps2 %.2f needs guard_speed_dependent:=true' % d)
+    return d
+
+
+def guard_travel_args(speed_dependent, speed, decel_mps2=SPEED_TRAVEL_DECEL_MPS2):
+    """-> keyword arguments of swept_path_guard: {} (default, unchanged) or the speed-dependent travel and zone
+    (13 Dec: decel_mps2 = guard_decel_mps2, default 1.0 = unchanged)"""
     if not speed_dependent:
         return {}
-    travel = speed_dependent_travel(speed)
+    travel = speed_dependent_travel(speed, decel_mps2=decel_mps2)
     return {'lookahead_travel_m': travel,
             'unknown_end_m': max(UNKNOWN_END_M, travel + SPEED_TRAVEL_ZONE_EXTRA_M)}
 
@@ -181,7 +201,7 @@ def validate_safety_mode(mode, allow_auto):
 
 
 def validate_auto_low_visibility_cap(cap):
-    """Start-up only: auto_low_visibility_max_speed_mps must be in (0, 1.50]; default 0.30."""
+    """Start-up only: auto_low_visibility_max_speed_mps must be in (0, 2.00] (13 Dec; was 1.50); default 0.30."""
     cap = float(cap)
     if not (math.isfinite(cap) and 0. < cap <= AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING):
         raise ValueError('auto_low_visibility_max_speed_mps must be in (0, %.2f], got %r'
@@ -191,7 +211,7 @@ def validate_auto_low_visibility_cap(cap):
 
 def validate_auto_low_visibility(enabled, safety_mode, max_speed, cap=AUTO_LOW_VISIBILITY_MAX_SPEED):
     """Start-up only: auto_low_visibility_test needs safety_mode autonomy and max_speed_mps <= cap (default 0.30,
-    never above 1.50)."""
+    never above 2.00, 13 Dec)."""
     cap = validate_auto_low_visibility_cap(cap)
     if not enabled:
         return False
@@ -366,14 +386,16 @@ def self_test_auto_low_visibility():
     assert validate_auto_low_visibility(False, 'autonomy', 1.0, .7) is False
     assert validate_auto_low_visibility(True, 'autonomy', 1.0, 1.0) is True           # 6 Dec: up to the 1.50 ceiling
     assert validate_auto_low_visibility(True, 'autonomy', 1.5, 1.5) is True
-    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (1.01, 1.0), (1.5, 1.0), (.3, 1.51), (1.6, 1.6), (.3, 0.),
+    assert validate_auto_low_visibility(True, 'autonomy', 2.0, 2.0) is True           # 13 Dec: up to the 2.00 ceiling
+    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (1.01, 1.0), (1.5, 1.0), (.3, 2.01), (2.1, 2.1), (2.0, 1.5),
+                       (.3, 0.),
                        (.3, -.3), (.3, float('nan')), (.3, float('inf'))):
         try:
             validate_auto_low_visibility(True, 'autonomy', speed, cap)
         except ValueError:
             continue
         raise AssertionError('accepted max_speed %r with cap %r' % (speed, cap))
-    for cap in (1.51, 0., float('nan')):                 # a bad cap is refused even with the mode off
+    for cap in (2.01, 0., float('nan')):                 # a bad cap is refused even with the mode off
         try:
             validate_auto_low_visibility(False, 'autonomy', .3, cap)
         except ValueError:
@@ -477,10 +499,39 @@ def self_test_auto_low_visibility():
     print('      measured obstacle, nothing measured, bad scan, deadline, no fresh scan, hold released / stale, stale')
     print('      command / odom / map, AUTO locked, STOP still stop; refused with teleop or max_speed_mps > 0.30.')
     print('PASS: auto_low_visibility_max_speed_mps default 0.30 (0.5 / 0.7 refused); 0.5 / 0.7 accepted only with')
-    print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 at their cap); above the cap refused; cap outside (0, 1.50]')
-    print('      refused, also with the mode off (6 Dec ceiling 1.50, was 0.70).')
+    print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 / 2.0 at their cap); above the cap refused; cap outside (0, 2.00]')
+    print('      refused, also with the mode off (13 Dec ceiling 2.00; 1.50 on 6 Dec, 0.70 on 5 Dec).')
     print('PASS: guard_speed_dependent (6 Dec, default off = the 0.80 m guard): travel max(0.80, v 0.1 + v^2/2 + 0.15),')
     print('      identical result <= 1.0 m/s, a wall 1.5 m ahead stops it at 1.5 m/s and passes the default guard.')
+    # 13 Dec guard_decel_mps2: default 1.0 = the same arguments as before; 2.2 -> 1.26 m at 2.0 m/s (2.35 at 1.0)
+    for v in (.3, .7, 1.0, 1.5, 2.0):
+        assert guard_travel_args(True, v) == guard_travel_args(True, v, 1.0) == guard_travel_args(True, v, SPEED_TRAVEL_DECEL_MPS2)
+    assert abs(guard_travel_args(True, 2.0)['lookahead_travel_m'] - 2.35) < 1e-9
+    g22 = guard_travel_args(True, 2.0, 2.2)
+    assert abs(g22['lookahead_travel_m'] - (0.2 + 4.0 / 4.4 + 0.15)) < 1e-9, g22
+    assert abs(g22['unknown_end_m'] - (g22['lookahead_travel_m'] + .4)) < 1e-9
+    assert guard_travel_args(True, 1.0, 2.2)['lookahead_travel_m'] == LOOKAHEAD_TRAVEL_M      # floor 0.80 kept
+    assert guard_travel_args(False, 2.0, 2.2) == {}
+    assert validate_guard_decel(1.0, False) == 1.0 and validate_guard_decel(2.2, True) == 2.2
+    for bad in ((2.2, False), (0.9, True), (5.1, True), (float('nan'), True), (float('inf'), True)):
+        try:
+            validate_guard_decel(*bad)
+            raise AssertionError('guard_decel_mps2 accepted %r' % (bad,))
+        except ValueError:
+            pass
+    # a wall 1.9 m ahead of the rear axle: the swept body reaches 0.385 + travel = 2.735 m with decel 1.0 (blocks at
+    # 2.0 m/s) and 1.644 m with 2.2 (passes)
+    wall2 = [3.0] * 1440
+    for i in range(1440):
+        a = -math.pi + 2*math.pi/1440*i
+        if abs(a) < math.radians(60):
+            wall2[i] = (1.9 - .215) / math.cos(a)
+    assert swept_path_guard(Scan(wall2), 2.0, 0., **guard_travel_args(True, 2.0))['reason'] == \
+        'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+    assert swept_path_guard(Scan(wall2), 2.0, 0., **g22)['reason'] != 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+    print('PASS: guard_decel_mps2 (13 Dec, default 1.0 = identical arguments at 0.3-2.0 m/s): 2.2 -> travel 1.26 m at')
+    print('      2.0 m/s (2.35 m with 1.0), floor 0.80 kept; a wall 1.9 m ahead blocks at 2.0 m/s with 1.0, passes with')
+    print('      2.2; outside [1.0, 5.0] / nan / not 1.0 without guard_speed_dependent refused.')
 
 
 def self_test():
@@ -515,10 +566,11 @@ def self_test():
                             True, True, (1.0, 0), True, True, True, True,
                             max_speed=1.5, max_steer=.40)[0] == 0
     assert validate_caps(MAX_SPEED, MAX_STEER) == (MAX_SPEED, MAX_STEER)
-    # 6 Dec: teleop ceiling 2.5; autonomy (and the default) stays 1.5
+    # 6 Dec: teleop ceiling 2.5; 13 Dec: autonomy (and the default) 2.0 (was 1.5)
     assert validate_caps(2.5, .28, 'teleop') == (2.5, .28) and validate_caps(2.0, .28, 'teleop') == (2.0, .28)
-    assert validate_caps(1.5, .28, 'autonomy') == (1.5, .28)
-    for bad in ((1.51, .28, 'autonomy'), (2.0, .28, 'autonomy'), (2.5, .28), (2.51, .28, 'teleop'),
+    assert validate_caps(1.5, .28, 'autonomy') == (1.5, .28) and validate_caps(2.0, .28, 'autonomy') == (2.0, .28)
+    assert validate_caps(2.0, .28) == (2.0, .28) and MAX_SPEED_CEILING == 2.0 and TELEOP_MAX_SPEED_CEILING == 2.5
+    for bad in ((2.01, .28, 'autonomy'), (2.5, .28, 'autonomy'), (2.01, .28), (2.51, .28, 'teleop'),
                 (float('inf'), .28, 'teleop'), (2.0, .41, 'teleop')):
         try:
             validate_caps(*bad)
@@ -541,7 +593,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('side cap accepted: %r' % (bad,))
-    for bad in ((1.6, .1), (.35, .41), (0., .1), (.35, 0.), (float('nan'), .1)):
+    for bad in ((2.1, .1), (.35, .41), (0., .1), (.35, 0.), (float('nan'), .1)):   # 13 Dec: 2.1 (ceiling 2.0)
         try:
             validate_caps(*bad)
         except ValueError:
@@ -607,10 +659,18 @@ def run_ros():
             # Start-up only (6 Dec): speed-dependent swept-path travel, default false = unchanged (0.80 m).
             self.declare_parameter('guard_speed_dependent', False)
             self.guard_speed_dependent = bool(self.get_parameter('guard_speed_dependent').value)
+            # Start-up only (13 Dec): deceleration of the speed-dependent travel, default 1.0 = unchanged.
+            self.declare_parameter('guard_decel_mps2', SPEED_TRAVEL_DECEL_MPS2)
+            self.guard_decel = validate_guard_decel(self.get_parameter('guard_decel_mps2').value,
+                                                    self.guard_speed_dependent)
             if self.guard_speed_dependent:
                 self.get_logger().warn('GUARD SPEED-DEPENDENT (6 Dec test option): swept travel max(%.2f, v x 0.10 + '
-                                       'v^2 / 2.0 + 0.15) m: 0.80 m at 1.0 m/s, %.2f m at 1.5 m/s'
-                                       % (LOOKAHEAD_TRAVEL_M, speed_dependent_travel(1.5)))
+                                       'v^2 / (2 x %.2f) + 0.15) m: %.2f m at 1.0 m/s, %.2f m at 1.5 m/s, %.2f m at '
+                                       '2.0 m/s (guard_decel_mps2 %.2f)'
+                                       % (LOOKAHEAD_TRAVEL_M, self.guard_decel,
+                                          speed_dependent_travel(1.0, decel_mps2=self.guard_decel),
+                                          speed_dependent_travel(1.5, decel_mps2=self.guard_decel),
+                                          speed_dependent_travel(2.0, decel_mps2=self.guard_decel), self.guard_decel))
             self.allow_real = bool(self.get_parameter('enable_real_actuation').value)
             self.allow_auto = bool(self.get_parameter('enable_autonomous_actuation').value)
             self.safety_mode = validate_safety_mode(
@@ -895,7 +955,7 @@ def run_ros():
                 guard_started = time.perf_counter()
                 path = swept_path_guard(
                     self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1],
-                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0])))
+                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0]), self.guard_decel))
                 guard_ms = (time.perf_counter()-guard_started)*1000.
                 path['compute_ms'] = round(guard_ms,2)
                 if guard_ms >= 40.:
