@@ -36,6 +36,10 @@
 # (race only) 1.5 vesc_t3_erpm13880, both with guard_speed_dependent true; 0.7 / 6480, 0.5 / 4630,
 # 0.3 / 2780 with guard false. Steering 0.349 / 0.315, converter t1b + t1b_converter_teleop_t3_2dec.yaml, brake 5 A,
 # low-visibility waiver at the run speed.
+# 13 Dec: every phase that starts the stack (map, race, brake) and ftg-shadow refuses unless 25 W + jetson_clocks
+# (all 6 CPU cores scaling_min_freq = scaling_max_freq; jetson_clocks resets at every boot, a battery change is a
+# boot; 12 Dec without it: 44 ms per driver decision instead of 11). Fix: sudo nvpmodel -m 1 && sudo jetson_clocks.
+# ftg-shadow runs with compute_on_scan false under nice -n 10. stop also checks the run's ftg_shadow / ekf_inputs bags.
 # Nothing here changes a safety check: the mux, guard, supervisor, brake gate and KILL buttons are the launch's own.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -118,7 +122,8 @@ ftg_cap() {   # speed -> ftg_unknown_speed_mps: 0.2 at 0.3 m/s; from 0.5 m/s = t
 ftg_cmd() {   # speed -> Ahmad's ftg in SHADOW: own node name, output and status remapped away from the AUTO topics
     local cap
     cap=$(ftg_cap "$1") || die "ftg-shadow speed $1: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
-    echo "python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=$1 -p ftg_unknown_speed_mps:=$cap -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
+    # 13 Dec: compute_on_scan false (timer only) and nice -n 10, so the shadow never competes with the AUTO stack
+    echo "nice -n 10 python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=$1 -p ftg_unknown_speed_mps:=$cap -p compute_on_scan:=false -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
 }
 ftg_bag_cmd() { echo "ros2 bag record -o $1/ftg_shadow /drive_shadow /ftg_shadow/status"; }
 ftg_info_problem() {   # `ros2 node info /ftg_shadow` text on stdin -> nothing (ok) or the first foreign entry
@@ -158,7 +163,10 @@ print('speed profile v_max %.2f, a_lat %.2f m/s^2: %s; lap %.1f s' % (vm, d['a_l
 PY
 }
 
+POWER_FIX="sudo nvpmodel -m 1 && sudo jetson_clocks"
+POWER_CORES="${SESSION_CPU_CORES:-6}"   # Orin: 6 cores, each must be pinned (min = max)
 power_check() {   # 11 Dec, read-only: nvpmodel 25 W and jetson_clocks applied (no sudo). Prints the fix; 1 = not ready
+                  # 13 Dec: jetson_clocks = ALL 6 cores with scaling_min_freq == scaling_max_freq (fewer found = not on)
     local nvp="${SESSION_NVPMODEL:-nvpmodel}" root="${SESSION_SYSFS_ROOT:-}" conf="${SESSION_NVPMODEL_CONF:-/etc/nvpmodel.conf}"
     local out mode ok=0 c mn mx g n=0 id
     out=$($nvp -q 2>/dev/null) || out=""
@@ -170,15 +178,22 @@ power_check() {   # 11 Dec, read-only: nvpmodel 25 W and jetson_clocks applied (
         [ "$mn" = "$mx" ] || { echo "  jetson_clocks: $(basename "$(dirname "$c")") min $mn != max $mx kHz (not applied)"; ok=1; break; }
     done
     [ "$n" -gt 0 ] || { echo "  jetson_clocks: no cpufreq in $root/sys/devices/system/cpu (not a Jetson?)"; ok=1; }
+    [ $ok = 1 ] || [ "$n" = "$POWER_CORES" ] || { echo "  jetson_clocks: $n CPU cores with cpufreq, want all $POWER_CORES pinned (a core offline?)"; ok=1; }
     for g in "$root"/sys/class/devfreq/*gpu* "$root"/sys/class/devfreq/*ga10b*; do
         [ -r "$g/min_freq" ] || continue
         [ "$(cat "$g/min_freq")" = "$(cat "$g/max_freq")" ] || { echo "  jetson_clocks: GPU $(basename "$g") min $(cat "$g/min_freq") != max $(cat "$g/max_freq") (not applied)"; ok=1; }
     done
     [ $ok = 0 ] && { echo "  jetson_clocks: $n CPU cores at min = max (ok)"; return 0; }
     id=$(sed -n 's/.*POWER_MODEL ID=\([0-9]*\) NAME=25W.*/\1/p' "$conf" 2>/dev/null | head -1)
-    echo "  FIX (then session.sh race again): sudo nvpmodel -m ${id:-<the 25W ID in $conf>}   (a mode change may ask for a reboot)"
-    echo "                                    sudo jetson_clocks"
+    echo "  FIX (then the same session.sh command again): $POWER_FIX"
+    [ -n "$id" ] && [ "$id" != 1 ] && echo "  NOTE: $conf names 25W as ID $id, not 1: check before running the fix"
     return 1
+}
+
+power_gate() {   # phase -> 13 Dec: refuse unless 25 W + jetson_clocks (map, race, brake, ftg-shadow; no bypass)
+    say "[power] 25 W + jetson_clocks (read-only: nvpmodel -q, all $POWER_CORES CPU cores scaling_min_freq = scaling_max_freq, GPU devfreq min = max)"
+    if [ "$DRY" = 1 ]; then echo "  (print only: not checked)"; return 0; fi
+    power_check || die "$1 needs 25 W and jetson_clocks (reset at every boot; a battery change is a boot): $POWER_FIX"
 }
 
 newest_map_dir() {   # -> newest .../maps_*/final that holds clean/map_clean.yaml and path/path_*.csv
@@ -272,7 +287,17 @@ do_stop() {
         while read -r name pid; do kill -TERM -- "-$pid" 2>/dev/null; done < "$STATE_DIR/pids"
         : > "$STATE_DIR/pids"
     fi
+    check_side_bags
     do_clean
+}
+
+check_side_bags() {   # 13 Dec: the ftg_shadow (and ekf_inputs) bags of this phase's runs, now that their recorders stop
+    local fs
+    [ -f "$STATE" ] || return 0
+    for fs in $(sed -n 's/^FTG_SHADOW=//p' "$STATE" | sort -u); do
+        say "[bags] python3 tools/real_car_tests/auto_supervisor.py --check-bags $(dirname "$fs")"
+        [ "$DRY" = 1 ] || python3 "$HERE/auto_supervisor.py" --check-bags "$(dirname "$fs")" || echo "  BAG CHECK FAILED for $(dirname "$fs") (see above)"
+    done
 }
 
 after_launch() {   # preflight stack t1b once the launch is up; FAIL stops the phase before any driver starts
@@ -287,6 +312,7 @@ phase_map() {
     local v="${1:-}"
     [ -n "$v" ] || die "usage: session.sh map <speed>"
     auto_vesc "$v" >/dev/null || die "map speed $v: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
+    power_gate map
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
     start launch "$(auto_launch_cmd "$v")"
@@ -314,8 +340,7 @@ phase_race() {
     map="$md/clean/map_clean.yaml"
     path=$(ls -t "$md"/path/path_*.csv 2>/dev/null | head -1)
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
-    say "[power] 25 W + jetson_clocks (read-only: nvpmodel -q, cpufreq / devfreq min = max)"
-    if [ "$DRY" = 1 ]; then echo "  (print only: not checked)"; else power_check || die "race needs 25 W and jetson_clocks: run the FIX lines above"; fi
+    power_gate race
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
     begin_phase "race_v$v"
     say "RACE phase $v m/s on $map, path $path. Car ON THE TAPED FOOTPRINT (= map origin) before this; never carry it after."
@@ -346,6 +371,7 @@ phase_ftg_shadow() {   # speed [run dir]: Ahmad's ftg in shadow next to a runnin
     local v="${1:-}" run="${2:-}" before after info bad
     [ -n "$v" ] || die "usage: session.sh ftg-shadow <speed> [run folder]"
     ftg_cap "$v" >/dev/null || die "ftg-shadow speed $v: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
+    power_gate ftg-shadow
     [ "$DRY" = 1 ] && { LOGDIR=/tmp/session_dry; run="${run:-<run>}"; }
     if [ "$DRY" != 1 ]; then
         [ -f "$STATE" ] || die "ftg-shadow runs next to a phase: session.sh map|race first, then session.sh run"
@@ -384,6 +410,7 @@ phase_brake() {
     local v="${1:-}" a="${2:-}" ramp="${3:-}"
     [ -n "$a" ] || die "usage: session.sh brake <speed> <current A> [ramp m/s^2]"
     brake_files "$v" "$a" >/dev/null || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5, current 5 / 8 / 10 / 12 / 15 A"
+    power_gate brake
     begin_phase "brake_v${v}_${a}A"
     start launch "$(brake_launch_cmd "$v" "$a")"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
@@ -564,7 +591,7 @@ self_test() {
     [ "$(map_pub_cmd /m/map_clean.yaml)" = "python3 tools/real_car_tests/map_republisher.py --ros-args -p map_yaml:=/m/map_clean.yaml" ] || { echo "FAIL map_pub_cmd"; fail=1; }
     [ "$(pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7" ] || { echo "FAIL pp_cmd plain"; fail=1; }
     [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0" ] || { echo "FAIL pp_cmd profile"; fail=1; }
-    want="python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=0.3 -p ftg_unknown_speed_mps:=0.2 -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
+    want="nice -n 10 python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=0.3 -p ftg_unknown_speed_mps:=0.2 -p compute_on_scan:=false -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
     [ "$(ftg_cmd 0.3)" = "$want" ] || { echo "FAIL ftg_cmd 0.3"; echo " got  $(ftg_cmd 0.3)"; fail=1; }
     [[ "$(ftg_cmd 0.5)" == *"-p speed_mps:=0.5 -p ftg_unknown_speed_mps:=0.5 "* ]] || { echo "FAIL ftg 0.5 cap"; fail=1; }
     [[ "$(ftg_cmd 1.0)" == *"ftg_unknown_speed_mps:=1.0 "* ]] || { echo "FAIL ftg 1.0 cap"; fail=1; }
@@ -596,18 +623,32 @@ self_test() {
     [[ " $PKILL_LIST " == *" behavior_driver "* && " $PKILL_LIST " == *" map_republisher "* ]] || { echo "FAIL PKILL_LIST"; fail=1; }
     # power check on a fake sysfs + nvpmodel: 25 W + min = max passes; 15 W / one core not pinned fails with the fix
     local t; t=$(mktemp -d)
-    mkdir -p "$t/sys/devices/system/cpu/cpu0/cpufreq" "$t/sys/devices/system/cpu/cpu1/cpufreq" "$t/sys/class/devfreq/17000000.gpu"
-    echo 1510400 > "$t/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"; echo 1510400 > "$t/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
-    echo 1510400 > "$t/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq"; echo 1510400 > "$t/sys/devices/system/cpu/cpu1/cpufreq/scaling_max_freq"
+    local k; mkdir -p "$t/sys/class/devfreq/17000000.gpu"
+    for k in 0 1 2 3 4 5; do   # 13 Dec: the Orin's 6 cores
+        mkdir -p "$t/sys/devices/system/cpu/cpu$k/cpufreq"
+        echo 1510400 > "$t/sys/devices/system/cpu/cpu$k/cpufreq/scaling_min_freq"; echo 1510400 > "$t/sys/devices/system/cpu/cpu$k/cpufreq/scaling_max_freq"
+    done
     echo 918000000 > "$t/sys/class/devfreq/17000000.gpu/min_freq"; echo 918000000 > "$t/sys/class/devfreq/17000000.gpu/max_freq"
     printf '#!/bin/sh\necho "NV Power Mode: $(cat %s/mode)"\necho 1\n' "$t" > "$t/nvpmodel"; chmod +x "$t/nvpmodel"; echo 25W > "$t/mode"
     printf '< POWER_MODEL ID=0 NAME=15W >\n< POWER_MODEL ID=1 NAME=25W >\n< POWER_MODEL ID=2 NAME=MAXN_SUPER >\n' > "$t/nvpmodel.conf"
     local pc="SESSION_NVPMODEL=$t/nvpmodel SESSION_SYSFS_ROOT=$t SESSION_NVPMODEL_CONF=$t/nvpmodel.conf"
     ( eval "export $pc"; power_check ) >/dev/null || { echo "FAIL power check 25 W + clocks refused"; fail=1; }
     echo 15W > "$t/mode"
-    out=$( eval "export $pc"; power_check ); [ $? = 1 ] && [[ "$out" == *"sudo nvpmodel -m 1"* && "$out" == *"sudo jetson_clocks"* ]] || { echo "FAIL power check 15 W: $out"; fail=1; }
+    out=$( eval "export $pc"; power_check ); [ $? = 1 ] && [[ "$out" == *"sudo nvpmodel -m 1 && sudo jetson_clocks"* ]] || { echo "FAIL power check 15 W: $out"; fail=1; }
+    # 13 Dec: every phase that starts the stack + ftg-shadow refuses (exit 2, exact fix) before anything starts;
+    # begin_phase / start are replaced by tripwires so a missed gate cannot clean or launch anything
+    local md="$t/maps_x/final"; mkdir -p "$md/clean" "$md/path"; touch "$md/clean/map_clean.yaml" "$md/path/path_x.csv"
+    for ph in "phase_map 0.3" "phase_race 1.0 $md" "phase_brake 1.0 5" "phase_ftg_shadow 0.3"; do
+        out=$( eval "export $pc"; DRY=0; begin_phase() { echo TRIPWIRE; exit 3; }; start() { echo TRIPWIRE; exit 3; }; $ph 2>&1 ); rc=$?
+        [ $rc = 2 ] && [[ "$out" == *"REFUSED"*"25 W and jetson_clocks"*"sudo nvpmodel -m 1 && sudo jetson_clocks"* && "$out" != *TRIPWIRE* ]] || { echo "FAIL $ph not refused on 15 W (rc $rc): $out"; fail=1; }
+    done
+    out=$( eval "export $pc"; DRY=1; phase_map 0.3 2>&1 ); [[ "$out" == *"[power]"*"(print only: not checked)"* ]] || { echo "FAIL map dry run power line: $out"; fail=1; }
     echo 25W > "$t/mode"; echo 729600 > "$t/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq"
     out=$( eval "export $pc"; power_check ); [ $? = 1 ] && [[ "$out" == *"cpu1 min 729600"* ]] || { echo "FAIL power check clocks: $out"; fail=1; }
+    echo 1510400 > "$t/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq"; mv "$t/sys/devices/system/cpu/cpu5" "$t/cpu5_off"
+    out=$( eval "export $pc"; power_check ); [ $? = 1 ] && [[ "$out" == *"5 CPU cores with cpufreq, want all 6"* ]] || { echo "FAIL power check 5 of 6 cores: $out"; fail=1; }
+    mv "$t/cpu5_off" "$t/sys/devices/system/cpu/cpu5"
+    ( eval "export $pc"; power_check ) >/dev/null || { echo "FAIL power check 6 pinned cores refused"; fail=1; }
     echo 1510400 > "$t/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq"; echo 306000000 > "$t/sys/class/devfreq/17000000.gpu/min_freq"
     ( eval "export $pc"; power_check ) >/dev/null && { echo "FAIL power check GPU not pinned accepted"; fail=1; }
     out=$( export SESSION_NVPMODEL=/nonexistent SESSION_SYSFS_ROOT="$t/none"; power_check ); [ $? = 1 ] || { echo "FAIL power check without nvpmodel accepted"; fail=1; }
@@ -637,7 +678,7 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     wait_bag "$t/run/bag" 2 >/dev/null || { echo "FAIL wait_bag after the recorder exited"; fail=1; }
     kill $rp2; wait $rp2 2>/dev/null
     rm -rf "$t"
-    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). No ROS."
+    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. No ROS."
     return $fail
 }
 

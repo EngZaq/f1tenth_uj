@@ -2807,6 +2807,75 @@ def self_test_ramp_override(p):
     print('PASS: 11 Dec: teleop_ps4 bag adds /ekf/odom (not protected); other tests unchanged')
     print('PASS: --ramp-accel: teleop_ps4 only, (0.5, 1.5] m/s^2, in memory (vehicle_params.yaml %.2f unchanged), '
           'Machine ramp follows it; other tests / out of range refused' % base)
+    self_test_bag_check()
+
+
+def self_test_bag_check():
+    """13 Dec: finish_bag waits up to 60 s, then zstd -t / sqlite quick_check; side bags; run_info.json bag_check"""
+    import shutil
+    import sqlite3
+    import tempfile
+    assert BAG_EXIT_WAIT_S == 60.0
+    have_zstd = shutil.which('zstd') is not None
+    with tempfile.TemporaryDirectory() as td:
+        run = Path(td) / 'run'
+        good, cut, side = run / 'bag', Path(td) / 'cut', run / 'ftg_shadow'
+        for d in (good, cut, side):
+            d.mkdir(parents=True)
+            (d / 'metadata.yaml').write_text('x: 1\n')
+        db = side / 'ftg_shadow_0.db3'
+        con = sqlite3.connect(str(db))
+        con.execute('create table t (a)')
+        con.executemany('insert into t values (?)', [(i,) for i in range(2000)])
+        con.commit()
+        con.close()
+        assert bag_integrity(side)['verdict'] == 'PASS', bag_integrity(side)
+        assert bag_integrity(Path(td) / 'none')['verdict'] == 'FAIL'
+        assert 'no bag file' in bag_integrity(good)['detail']
+        if have_zstd:
+            raw = Path(td) / 'bag_0.db3'
+            raw.write_bytes(os.urandom(300000) + bytes(300000))
+            subprocess.run(['zstd', '-q', str(raw), '-o', str(good / 'bag_0.db3.zstd')], check=True)
+            data = (good / 'bag_0.db3.zstd').read_bytes()
+            (cut / 'bag_0.db3.zstd').write_bytes(data[:len(data) // 2])        # 12 Dec: premature end
+            g, c = bag_integrity(good), bag_integrity(cut)
+            assert g['verdict'] == 'PASS' and c['verdict'] == 'FAIL' and 'FAILED' in c['detail'], (g, c)
+            (good / 'metadata.yaml').unlink()
+            assert 'no metadata.yaml' in bag_integrity(good)['detail'] and bag_integrity(good)['verdict'] == 'FAIL'
+            (good / 'metadata.yaml').write_text('x: 1\n')
+        # finish_bag: a recorder that exits on SIGINT after 1 s is waited for (not SIGTERMed at once)
+        rec = subprocess.Popen([sys.executable, '-c', 'import signal,sys,time\n'
+                                'signal.signal(signal.SIGINT, lambda *a: (time.sleep(1.0), sys.exit(0)))\n'
+                                'time.sleep(30)'], start_new_session=True)
+        time.sleep(0.3)
+        msgs = []
+        rc, chk = finish_bag(rec, side, wait_s=5.0, say_fn=msgs.append)
+        assert rc == 0 and chk['recorder_exited'] and 0.9 < chk['recorder_exit_s'] < 4.0, chk
+        assert chk['verdict'] == 'PASS' and msgs[0].startswith('BAG CHECK ftg_shadow: PASS'), msgs
+        if have_zstd:
+            msgs = []
+            finish_bag(None, cut, say_fn=msgs.append)
+            assert 'FAIL' in msgs[0] and 'BAG cut FAILED' in msgs[1], msgs
+        # side bags: recorder running past the wait -> RECORDING; closed -> checked; missing -> absent
+        state = dict(n=0)
+
+        def fake_running(d):
+            state['n'] += 1
+            return state['n'] < 3
+        sc = side_bags_check(run, wait_s=5.0, sleep=lambda s: None, running=fake_running)
+        assert list(sc) == ['ftg_shadow'] and sc['ftg_shadow']['verdict'] == 'PASS', sc
+        sc2 = side_bags_check(run, wait_s=0.05, sleep=time.sleep, running=lambda d: True)
+        assert sc2['ftg_shadow']['verdict'] == 'RECORDING', sc2
+        (run / 'run_info.json').write_text(json.dumps(dict(test='auto_pp')))
+        write_bag_check(run, dict(bag=dict(verdict='PASS')))
+        write_bag_check(run, sc)
+        info = json.loads((run / 'run_info.json').read_text())
+        assert info['test'] == 'auto_pp' and info['bag_check']['bag']['verdict'] == 'PASS' and \
+            info['bag_check']['ftg_shadow']['verdict'] == 'PASS', info
+    print('PASS: 13 Dec bag check: the recorder gets up to 60 s after SIGINT (a 1 s close is waited for), then sync +'
+          ' zstd -t (%s) / sqlite quick_check; a half-cut .zstd (12 Dec premature end) and a missing metadata.yaml = '
+          'FAIL, printed; side bags (ekf_inputs / ftg_shadow) waited for, RECORDING if their recorder still runs; '
+          'result merged into run_info.json bag_check' % ('real zstd' if have_zstd else 'zstd NOT installed: skipped'))
 
 
 def self_test_old_servo(p):
@@ -3675,6 +3744,121 @@ def copy_vesc_audit(out, pid, t0, t1):
     if not n:
         return 'no VESC_SPEED_AUDIT lines in the run window (audit build not active?)'
     return 'copied %d VESC_SPEED_AUDIT lines from %s' % (n, files[-1])
+
+
+BAG_EXIT_WAIT_S = 60.0    # 13 Dec: SIGINT, then poll up to 60 s for ros2 bag record to exit (was 15 s)
+SIDE_BAGS = ('ekf_inputs', 'ftg_shadow')
+
+
+def bag_integrity(bag_dir, run=subprocess.run):
+    """13 Dec (12 Dec lost 115259 / 130304: bag_0.db3.zstd 'premature end' although the recorder logged 'Recording
+    stopped' and returned 0): check a CLOSED bag folder. *.zstd -> `zstd -t`; *.db3 (uncompressed side bags) ->
+    sqlite PRAGMA quick_check (read-only). -> dict(verdict PASS | FAIL, files=[...], detail)."""
+    import sqlite3
+    d = Path(bag_dir)
+    res = dict(dir=str(d), verdict='FAIL', files=[], detail='')
+    if not d.is_dir():
+        res['detail'] = 'no bag folder'
+        return res
+    if not (d / 'metadata.yaml').is_file():
+        res['detail'] = 'no metadata.yaml (recorder not closed)'
+    files = sorted(d.glob('*.zstd')) + sorted(d.glob('*.db3'))
+    if not files:
+        res['detail'] = (res['detail'] + '; ' if res['detail'] else '') + 'no bag file'
+        return res
+    for f in files:
+        if f.suffix == '.zstd':
+            try:
+                cp = run(['zstd', '-qt', str(f)], capture_output=True, text=True, timeout=600)
+                ok, why = cp.returncode == 0, (cp.stderr or cp.stdout or '').strip().splitlines()[-1:] or ['ok']
+                res['files'].append(dict(file=f.name, check='zstd -t', ok=ok, detail=why[0][-200:]))
+            except FileNotFoundError:
+                res['files'].append(dict(file=f.name, check='zstd -t', ok=False, detail='zstd not installed'))
+            except subprocess.TimeoutExpired:
+                res['files'].append(dict(file=f.name, check='zstd -t', ok=False, detail='zstd -t > 600 s'))
+        else:
+            try:
+                con = sqlite3.connect('file:%s?mode=ro' % f, uri=True)
+                try:
+                    q = con.execute('PRAGMA quick_check').fetchone()[0]
+                finally:
+                    con.close()
+                res['files'].append(dict(file=f.name, check='sqlite quick_check', ok=q == 'ok', detail=str(q)[:200]))
+            except sqlite3.Error as exc:
+                res['files'].append(dict(file=f.name, check='sqlite quick_check', ok=False, detail=str(exc)[:200]))
+    if all(x['ok'] for x in res['files']) and (d / 'metadata.yaml').is_file():
+        res['verdict'] = 'PASS'
+    res['detail'] = '; '.join([res['detail']] * bool(res['detail']) + ['%s %s %s' % (
+        x['file'], x['check'], 'ok' if x['ok'] else 'FAILED: ' + x['detail']) for x in res['files']])
+    return res
+
+
+def recorder_running(bag_dir):
+    """a `ros2 bag record -o <bag_dir>` still runs (pgrep; the same pattern as session.sh wait_bag)"""
+    try:
+        return subprocess.run(['pgrep', '-f', '--', 'bag record -o %s( |$)' % str(bag_dir).rstrip('/')],
+                              capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def finish_bag(proc, bag_dir, wait_s=BAG_EXIT_WAIT_S, say_fn=None):
+    """13 Dec: stop the runner's own recorder (SIGINT to its group, poll up to wait_s for the exit, then SIGTERM /
+    SIGKILL as before), sync the file system, then bag_integrity. -> (returncode, check dict)"""
+    say_fn = say_fn or say
+    t0 = time.monotonic()
+    rc = stop_process_group(proc, timeout=wait_s)
+    waited = time.monotonic() - t0
+    try:
+        os.sync()
+    except (AttributeError, OSError):
+        pass
+    chk = bag_integrity(bag_dir)
+    chk.update(recorder_rc=rc, recorder_exit_s=round(waited, 2),
+               recorder_exited=proc is None or proc.poll() is not None)
+    if waited > wait_s:
+        chk['detail'] = 'recorder did not exit within %.0f s after SIGINT (SIGTERM); ' % wait_s + chk['detail']
+    say_fn('BAG CHECK %s: %s (recorder exit %.1f s, rc %s; %s)' % (Path(bag_dir).name, chk['verdict'], waited, rc,
+                                                                 chk['detail']))
+    if chk['verdict'] != 'PASS':
+        say_fn('*** BAG %s FAILED: this run has no usable bag. Repeat the run if its data is needed. ***'
+               % Path(bag_dir).name)
+    return rc, chk
+
+
+def side_bags_check(run_dir, wait_s=BAG_EXIT_WAIT_S, names=SIDE_BAGS, sleep=time.sleep, running=None):
+    """13 Dec: the side bags of a run (<run>/ekf_inputs, <run>/ftg_shadow) when present: wait up to wait_s for
+    their recorder to exit and metadata.yaml, then bag_integrity. A recorder still running after wait_s -> verdict
+    RECORDING (session.sh stop closes it and runs `auto_supervisor.py --check-bags <run>`). -> {name: check}"""
+    running = running or recorder_running
+    out = {}
+    for n in names:
+        d = Path(run_dir) / n
+        if not d.exists():
+            continue
+        t_end = time.monotonic() + wait_s
+        while (running(d) or not (d / 'metadata.yaml').is_file()) and time.monotonic() < t_end:
+            sleep(0.5)
+        if running(d):
+            out[n] = dict(dir=str(d), verdict='RECORDING', files=[], detail='recorder still running after %.0f s: '
+                          'session.sh stop checks it' % wait_s)
+        else:
+            out[n] = bag_integrity(d)
+    return out
+
+
+def write_bag_check(run_dir, checks):
+    """13 Dec: merge {name: check} into <run>/run_info.json as bag_check (created if missing)"""
+    f = Path(run_dir) / 'run_info.json'
+    try:
+        info = json.loads(f.read_text())
+    except (OSError, ValueError):
+        info = {}
+    bc = info.get('bag_check') if isinstance(info.get('bag_check'), dict) else {}
+    bc.update(checks)
+    info['bag_check'] = bc
+    f.write_text(json.dumps(info, indent=2, default=str))
+    return bc
 
 
 def stop_process_group(proc, timeout=15.0):
@@ -4797,7 +4981,13 @@ def drive_session(args, p, prof, r, node):
         except termios.error:
             pass
         time.sleep(1.0)  # bag keeps the tail after the last zero
-        rc = stop_process_group(bag)
+        rc, bag_chk = None, None
+        try:
+            rc, bag_chk = finish_bag(bag, out / 'bag')    # 13 Dec: wait up to 60 s, then zstd -t
+            write_bag_check(out, dict(bag=bag_chk))
+        except Exception as exc:  # noqa: BLE001
+            say('BAG CHECK failed to run: %s' % exc)
+            rc = stop_process_group(bag)
         if bag.poll() is None:
             say('WARNING: ros2 bag record still running (pid %d)' % bag.pid)
         bag_log.close()
@@ -4807,7 +4997,8 @@ def drive_session(args, p, prof, r, node):
             audit = 'audit copy failed: %s' % exc
         try:
             write_outputs(out, machine, intervals, kb.log, node.status_log,
-                          dict(vesc_speed_audit=audit, bag_returncode=rc), pad)
+                          dict(vesc_speed_audit=audit, bag_returncode=rc,
+                               bag_check=(bag_chk or {}).get('verdict', 'NOT RUN')), pad)
         except Exception as exc:  # noqa: BLE001
             say('Writing runner outputs failed: %s' % exc)
         say('VESC audit: %s' % audit)

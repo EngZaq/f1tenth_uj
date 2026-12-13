@@ -11,7 +11,8 @@ PS4 (joy_node on /ps4/joy + the hidraw heartbeat, the same checks and layout as 
   controller lost / stale (/ps4/joy, header stamp, hidraw heartbeat) = auto_hold false + STOP request (brake)
   circle (cross, square) = KILL: STOP request + hold false, latched until options
   triangle               = readout (mux reason, swept path, driver steer)
-Laptop keys: q = finish (idle only); while armed ANY key = KILL. Ctrl-C = hold false + STOP, then the bag stops.
+Laptop keys: q = finish (idle; 13 Dec also KILLED, and ARMED with R1 released and the mux not AUTO_ACTIVE); while
+armed any other key = KILL, and q with R1 held / AUTO_ACTIVE = KILL. Ctrl-C = hold false + STOP, then the bag stops.
 If this program dies, /control/auto_hold goes stale -> the mux latches STOP after 0.2 s (AUTO_HOLD_TTL).
 
 Refuses to start unless: mux safety_mode autonomy with enable_autonomous_actuation true; converter t1b, stop method
@@ -30,10 +31,22 @@ mux runs AUTO with zero output). Evidence: <stamp>_auto_reactive_v<speed>_<stop>
 its /pure_pursuit/status carries the same speed_param / limits, so the same checks apply (speed_param = speed_mps, or
 v_max_mps with speed_profile). Evidence folder <stamp>_auto_pp_v<speed>_...; the bag adds /pure_pursuit/status,
 /pure_pursuit/xte and /amcl_shadow/pose.
+
+13 Dec (12 Dec: the EKF stuck at 4-5 Hz twice, 123035 / 132246, and never recovered; bags cut short):
+  EKF watchdog, only when the run's odom source is ekf (/ekf/odom or /ekf_shadow/in/* published at start): the
+  /ekf/odom arrival rate over 1 s. Options (arm) refused below 25 Hz (rate printed). While ARMED (AUTO_READY /
+  AUTO_ACTIVE): below 20 Hz for more than 0.5 s, or no /ekf/odom for 0.3 s -> the same latched stop as KILL, event
+  EKF_RATE_LOW with the measured rate; the stack must be restarted (q, session.sh stop, then the same phase again).
+  The bag also records /ekf_shadow/in/{vesc,vesc_dw,imu,rf2o} when they exist (odom_source ekf).
+  After q the recorder gets up to 60 s to close, then zstd -t: BAG CHECK PASS / FAIL printed and written to
+  run_info.json bag_check; the same for <run>/ekf_inputs and <run>/ftg_shadow when present (still recording ->
+  RECORDING: session.sh stop runs --check-bags <run> once they are closed).
   python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
+  python3 auto_supervisor.py --check-bags RUN_DIR      (bag check of a finished run, no ROS)
   python3 auto_supervisor.py --self-test
 """
 import argparse
+import collections
 import csv
 import json
 import os
@@ -57,6 +70,37 @@ REQUEST_TIMEOUT_S = 2.0
 KILL_STOP_S = 0.5
 DRIVER_STATUS_TTL_S = 1.0
 EXTRA_BAG_TOPICS = ['/exploration/drive', '/control/auto_hold', '/reactive_driver/status', '/ekf/odom']
+# 13 Dec: the EKF inputs (ekf_shadow_inputs.py, odom_source ekf only), recorded when they exist at start
+EKF_INPUT_TOPICS = ['/ekf_shadow/in/vesc', '/ekf_shadow/in/vesc_dw', '/ekf_shadow/in/imu', '/ekf_shadow/in/rf2o']
+# 13 Dec EKF watchdog (odom_source ekf only): /ekf/odom arrival rate over EKF_WINDOW_S
+EKF_TOPIC = '/ekf/odom'
+EKF_WINDOW_S = 1.0
+EKF_ARM_MIN_HZ = 25.0       # options refused below
+EKF_AUTO_MIN_HZ = 20.0      # while ARMED: below this for more than EKF_LOW_FOR_S -> latched stop
+EKF_LOW_FOR_S = 0.5
+EKF_GAP_S = 0.3             # while ARMED: no /ekf/odom for this long -> latched stop
+EKF_RESTART_TEXT = 'restart the stack: q here, session.sh stop, then the same session.sh phase again'
+
+
+class EkfRate:
+    """13 Dec: /ekf/odom arrival times (monotonic, injected) -> rate over the last EKF_WINDOW_S and the age of the
+    newest message. -> sample(now) = (rate_hz, age_s) for AutoHold.step(ekf=...)"""
+
+    def __init__(self, window=EKF_WINDOW_S):
+        self.window, self.t = window, collections.deque()
+
+    def add(self, t):
+        self.t.append(t)
+        self._prune(t)
+
+    def _prune(self, now):
+        while self.t and self.t[0] <= now - self.window:
+            self.t.popleft()
+
+    def sample(self, now):
+        age = (now - self.t[-1]) if self.t else float('inf')
+        self._prune(now)
+        return len(self.t) / self.window, age
 # 6 Dec: --driver pure_pursuit (default reactive): status topic, ROS node, evidence tag, extra bag topics
 DRIVERS = dict(reactive=dict(status='/reactive_driver/status', node='reactive_driver', module='reactive_driver',
                              tag='auto_reactive', script='reactive_driver.py', bag=[]),
@@ -72,6 +116,7 @@ class AutoHold:
     def __init__(self):
         self.state, self.message = 'IDLE', 'options = arm AUTO (R1 released)'
         self.events, self.t_req, self.t_kill, self.was_held, self.active_seen = [], None, None, False, False
+        self.t_ekf_low = None
 
     def log(self, now, event, detail=''):
         self.events.append(dict(wall=time.time(), mono=now, state=self.state, event=event, detail=detail))
@@ -80,14 +125,34 @@ class AutoHold:
         self.log(now, event, detail)
         self.state, self.message = state, msg
 
-    def kill(self, now, why):
-        self._to(now, 'KILLED', 'KILL', why, '*** KILL *** (%s): STOP latched. options = re-arm' % why)
+    def kill(self, now, why, event='KILL', msg=None):
+        self._to(now, 'KILLED', event, why, msg or '*** KILL *** (%s): STOP latched. options = re-arm' % why)
         self.t_kill, self.was_held, self.active_seen = now, False, False
 
-    def step(self, now, problem, r1, key, mux):
+    def ekf_trip(self, now, ekf):
+        """13 Dec, while ARMED: ekf = (rate_hz, age_s) -> trip text or None (rate < 20 Hz for > 0.5 s, or no
+        message for 0.3 s)"""
+        rate, age = ekf
+        if age >= EKF_GAP_S:
+            return 'no %s for %.2f s (rate %.1f Hz)' % (EKF_TOPIC, age, rate)
+        if rate < EKF_AUTO_MIN_HZ:
+            if self.t_ekf_low is None:
+                self.t_ekf_low = now
+            elif now - self.t_ekf_low > EKF_LOW_FOR_S:
+                return '%s %.1f Hz < %.0f Hz for %.2f s' % (EKF_TOPIC, rate, EKF_AUTO_MIN_HZ, now - self.t_ekf_low)
+        else:
+            self.t_ekf_low = None
+        return None
+
+    def step(self, now, problem, r1, key, mux, ekf=None):
+        """ekf (13 Dec) = (rate_hz, age_s) of /ekf/odom when the run's odom source is ekf, else None (no watchdog)"""
         mode = (mux or {}).get('mode')
         req = None
-        if key == 'q' and self.state == 'IDLE':
+        if self.state != 'ARMED':
+            self.t_ekf_low = None
+        # 13 Dec: q also quits from KILLED, and from ARMED with R1 released while the mux is not AUTO_ACTIVE
+        if key == 'q' and (self.state in ('IDLE', 'KILLED') or
+                           (self.state == 'ARMED' and not r1 and mode != 'AUTO_ACTIVE')):
             self._to(now, 'DONE', 'QUIT', '', 'finished')
             return False, 'STOP'
         if key in ('PS4_KILL',) or (key not in (None, 'n', 'm', 'q') and self.state != 'IDLE') or \
@@ -105,6 +170,10 @@ class AutoHold:
                     self.message = 'not armed: controller %s' % problem
                 elif r1:
                     self.message = 'not armed: release R1 first, then options'
+                elif ekf is not None and ekf[0] < EKF_ARM_MIN_HZ:
+                    self.log(now, 'ARM_REFUSED_EKF', '%.1f Hz' % ekf[0])
+                    self.message = ('not armed: %s %.1f Hz < %.0f Hz (EKF overloaded or down: %s)'
+                                    % (EKF_TOPIC, ekf[0], EKF_ARM_MIN_HZ, EKF_RESTART_TEXT))
                 else:
                     self._to(now, 'REQUESTED', 'AUTO_REQUEST', '', 'AUTO requested, waiting for AUTO_READY')
                     self.t_req = now
@@ -122,6 +191,12 @@ class AutoHold:
                          % (REQUEST_TIMEOUT_S, mode))
             return False, None
         # ARMED
+        if ekf is not None:
+            why = self.ekf_trip(now, ekf)
+            if why:
+                self.kill(now, why, 'EKF_RATE_LOW', '*** EKF_RATE_LOW *** %s: STOP latched (as KILL). The EKF does not '
+                          'recover by itself: %s' % (why, EKF_RESTART_TEXT))
+                return False, 'STOP'
         if problem:
             self._to(now, 'IDLE', 'CONTROLLER_LOST', problem, 'CONTROLLER LOST (%s): hold off, STOP. options = '
                      're-arm' % problem)
@@ -409,6 +484,7 @@ def self_test():
         (r4 / 'teleop_onset.json').write_text(json.dumps([dict(g, brake_stop_m=1.304)] + old[:2]))
         assert not auto_brake_gate(td, 1.5)[0]                                 # old run with the jump: refused as before
     assert stop_measure(dict(brake_stop_m=None)) == (None, None, None)
+    self_test_13dec()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -422,9 +498,157 @@ def self_test():
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
     print('      DEADMAN_RELEASED (re-arm needed); controller lost -> hold off + STOP; mux STOP while held -> hold off,')
     print('      re-arm needed; circle / laptop key -> KILL (STOP 0.5 s, latched until options with R1 released);')
-    print('      rejected / timed-out AUTO request; q only when idle. Pre-checks: safety_mode, autonomy flag, one')
+    print('      rejected / timed-out AUTO request; q when idle (13 Dec: also killed / armed released). Pre-checks: safety_mode, autonomy flag, one')
     print('      /exploration/drive publisher, driver status, speed = mux cap, per-side limits = mux caps, ERPM,')
     print('      t1b brake, steering table, VESC timeout. No ROS node started.')
+
+
+def side_bags(run_dir, wait_s=rt.BAG_EXIT_WAIT_S):
+    """13 Dec: check <run>/ekf_inputs and <run>/ftg_shadow when present (rt.side_bags_check), print each"""
+    out = rt.side_bags_check(run_dir, wait_s=wait_s)
+    for k, v in out.items():
+        rt.say('BAG CHECK %s: %s (%s)' % (k, v['verdict'], v['detail']))
+    return out
+
+
+def check_bags(run_dir, wait_s=rt.BAG_EXIT_WAIT_S):
+    """13 Dec, --check-bags (session.sh stop): every bag of a finished run (bag + side bags), each waited for up
+    to wait_s, result merged into run_info.json bag_check. -> 0 all PASS, 1 otherwise"""
+    run_dir = Path(run_dir)
+    checks = rt.side_bags_check(run_dir, wait_s=wait_s, names=('bag',) + rt.SIDE_BAGS)
+    for k, v in checks.items():
+        rt.say('BAG CHECK %s/%s: %s (%s)' % (run_dir.name, k, v['verdict'], v['detail']))
+    if not checks:
+        rt.say('BAG CHECK %s: no bag folders' % run_dir)
+        return 1
+    rt.write_bag_check(run_dir, checks)
+    return 0 if all(v['verdict'] == 'PASS' for v in checks.values()) else 1
+
+
+def self_test_13dec():
+    """13 Dec: q quits from KILLED / ARMED-released; EKF watchdog on synthetic /ekf/odom arrival times"""
+    rd, act = dict(mode='AUTO_READY'), dict(mode='AUTO_ACTIVE')
+
+    def armed(m, t):
+        m.step(t, None, False, 'n', dict(mode='STOP'))
+        m.step(t + 0.05, None, False, None, rd)
+        assert m.state == 'ARMED', m.state
+    # 1g: q in KILLED quits (12 Dec: it only re-killed, Ctrl-C needed)
+    m = AutoHold()
+    armed(m, 0.0)
+    m.step(0.2, None, True, None, act)
+    assert m.step(0.3, None, True, 'PS4_KILL', act) == (False, 'STOP') and m.state == 'KILLED'
+    assert m.step(0.5, None, True, 'q', dict(mode='STOP')) == (False, 'STOP') and m.state == 'DONE'
+    assert [e['event'] for e in m.events[-2:]] == ['KILL', 'QUIT'] and m.events[-1]['state'] == 'KILLED'
+    # ARMED, R1 released, mux AUTO_READY: q quits
+    m = AutoHold()
+    armed(m, 0.0)
+    assert m.step(0.2, None, False, 'q', rd) == (False, 'STOP') and m.state == 'DONE'
+    # ARMED with R1 held: q = KILL; R1 released but the mux still AUTO_ACTIVE: q = KILL; REQUESTED: q = KILL
+    m = AutoHold()
+    armed(m, 0.0)
+    assert m.step(0.2, None, True, 'q', rd) == (False, 'STOP') and m.state == 'KILLED'
+    m = AutoHold()
+    armed(m, 0.0)
+    assert m.step(0.2, None, False, 'q', act) == (False, 'STOP') and m.state == 'KILLED'
+    m = AutoHold()
+    m.step(0.0, None, False, 'n', dict(mode='STOP'))
+    assert m.step(0.1, None, False, 'q', dict(mode='STOP')) == (False, 'STOP') and m.state == 'KILLED'
+    # 1e: EkfRate on synthetic arrival times
+    r = EkfRate()
+    for i in range(60):                                     # 30 Hz for 2 s
+        r.add(i / 30.0)
+    rate, age = r.sample(59 / 30.0)
+    assert 29.0 <= rate <= 31.0 and age == 0.0, (rate, age)
+    # start-up: 0.5 s of messages (15 at 30 Hz) -> 15 Hz < 25 -> options refused, rate printed
+    r0 = EkfRate()
+    for i in range(15):
+        r0.add(i / 30.0)
+    m = AutoHold()
+    assert m.step(0.5, None, False, 'n', dict(mode='STOP'), r0.sample(0.5)) == (False, None) and m.state == 'IDLE'
+    assert '15.0 Hz < 25 Hz' in m.message and 'session.sh stop' in m.message, m.message
+    assert m.events[-1]['event'] == 'ARM_REFUSED_EKF'
+    # 30 Hz: arms; drives with the watchdog quiet for 3 s
+    r = EkfRate()
+    t = 0.0
+    while t < 2.0:
+        r.add(t)
+        t += 1 / 30.0
+    m = AutoHold()
+    assert m.step(2.0, None, False, 'n', dict(mode='STOP'), r.sample(2.0)) == (False, 'AUTO')
+    m.step(2.05, None, False, None, rd, r.sample(2.05))
+    assert m.state == 'ARMED'
+    tick, msg_t = 2.1, t
+    while tick < 5.0:
+        while msg_t <= tick:
+            r.add(msg_t)
+            msg_t += 1 / 30.0
+        assert m.step(tick, None, True, None, act, r.sample(tick)) == (True, None), (tick, r.sample(tick))
+        tick += 0.02
+    # then 4.5 Hz (12 Dec 123035 / 132246): trips once the 1 s rate is < 20 Hz for > 0.5 s, latched as KILL
+    trip = None
+    while tick < 8.0 and trip is None:
+        while msg_t <= tick:
+            r.add(msg_t)
+            msg_t += 1 / 4.5
+        out = m.step(tick, None, True, None, act, r.sample(tick))
+        if m.state == 'KILLED':
+            trip = tick
+            assert out == (False, 'STOP')
+        tick += 0.02
+    assert trip is not None and 5.6 < trip < 6.2, trip
+    trip45 = trip - 5.0                                      # s after the drop to 4.5 Hz
+    ev = m.events[-1]
+    assert ev['event'] == 'EKF_RATE_LOW' and 'Hz < 20 Hz for' in ev['detail'], ev
+    assert 'session.sh stop' in m.message and m.message.startswith('*** EKF_RATE_LOW'), m.message
+    assert m.step(tick + 0.1, None, True, None, dict(mode='STOP'), r.sample(tick + 0.1)) == (False, 'STOP')
+    # re-arm refused while the rate stays low (4.5 Hz)
+    while msg_t <= tick + 2.0:
+        r.add(msg_t)
+        msg_t += 1 / 4.5
+    m.step(tick + 2.0, None, False, 'n', dict(mode='STOP'), r.sample(tick + 2.0))
+    assert m.state == 'IDLE' and 'not armed' in m.message and '< 25 Hz' in m.message, (m.state, m.message)
+    # a 0.4 s gap at 30 Hz: trips at 0.3 s of silence
+    r = EkfRate()
+    t = 0.0
+    while t < 2.0:
+        r.add(t)
+        t += 1 / 30.0
+    last = t - 1 / 30.0
+    m = AutoHold()
+    m.step(2.0, None, False, 'n', dict(mode='STOP'), r.sample(2.0))
+    m.step(2.02, None, False, None, rd, r.sample(2.02))
+    tick, trip = 2.04, None
+    while tick < last + 0.4 and trip is None:
+        m.step(tick, None, True, None, act, r.sample(tick))
+        if m.state == 'KILLED':
+            trip = tick
+        tick += 0.01
+    assert trip is not None and abs((trip - last) - EKF_GAP_S) < 0.02, (trip, last)
+    assert m.events[-1]['event'] == 'EKF_RATE_LOW' and 'no /ekf/odom for' in m.events[-1]['detail']
+    # watchdog off (ekf None, odom_source rf2o): low / missing EKF never matters
+    m = AutoHold()
+    armed(m, 0.0)
+    assert m.step(0.2, None, True, None, act, None) == (True, None)
+    # short dips (< 0.5 s below 20 Hz) do not trip
+    m = AutoHold()
+    m.step(0.0, None, False, 'n', dict(mode='STOP'), (30.0, 0.01))
+    m.step(0.05, None, False, None, rd, (30.0, 0.01))
+    for k in range(20):                                     # 0.4 s at 15 Hz, then back to 30
+        assert m.step(0.1 + 0.02 * k, None, True, None, act, (15.0, 0.05))[0]
+    assert m.step(0.6, None, True, None, act, (30.0, 0.01)) == (True, None)
+    for k in range(20):
+        assert m.step(0.62 + 0.02 * k, None, True, None, act, (15.0, 0.05))[0]
+    assert m.state == 'ARMED'
+    assert set(EKF_INPUT_TOPICS) == {'/ekf_shadow/in/vesc', '/ekf_shadow/in/vesc_dw', '/ekf_shadow/in/imu',
+                                     '/ekf_shadow/in/rf2o'}
+    assert not any(rt.is_protected(t_) for t_ in EKF_INPUT_TOPICS + [EKF_TOPIC])
+    print('PASS: 13 Dec: q quits (stop, bag closed) from IDLE, KILLED and ARMED with R1 released (mux not '
+          'AUTO_ACTIVE); q with R1 held / AUTO_ACTIVE / REQUESTED = KILL as before.')
+    print('PASS: 13 Dec EKF watchdog (odom_source ekf only): 30 Hz arms and drives; start-up 15 Hz refuses options '
+          '(rate printed); 4.5 Hz trips EKF_RATE_LOW (latched like KILL, %.2f s after the drop) and re-arm stays '
+          'refused; a 0.4 s gap trips at 0.30 s; dips < 0.5 s do not trip; off (None) never trips. EKF inputs added '
+          'to the bag when published.' % trip45)
 
 
 def main_run(args):
@@ -436,6 +660,7 @@ def main_run(args):
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Joy
+        from nav_msgs.msg import Odometry
 
         class Sup(Node):
             def __init__(self):
@@ -449,6 +674,12 @@ def main_run(args):
                 self.create_subscription(String, '/control/status', self.on_status, 10)
                 self.create_subscription(String, DRIVERS[args.driver]['status'], self.on_drv, 10)
                 self.create_subscription(Joy, cfg['topic'], self.on_ps4, qos_profile_sensor_data)
+                self.ekf = EkfRate()                        # 13 Dec EKF watchdog (used with odom_source ekf)
+                self.create_subscription(Odometry, EKF_TOPIC, self.on_ekf, 10)
+
+            def on_ekf(self, _msg):
+                with self.lock:
+                    self.ekf.add(time.monotonic())
 
             def on_status(self, msg):
                 try:
@@ -502,6 +733,17 @@ def main_run(args):
         real = bool(st.get('real_actuation_enabled')) if st else False
         gate = auto_brake_gate(root, float(drv['speed_param'])) if (drv and real) else (True, 'disarmed')
         rt.say('floor brake gate: %s' % gate[1])
+        # 13 Dec: odom source ekf <=> /ekf/odom or the EKF inputs are published -> watchdog on + inputs recorded
+        ekf_in = [t for t in EKF_INPUT_TOPICS if node.get_publishers_info_by_topic(t)]
+        ekf_run = bool(ekf_in) or bool(node.get_publishers_info_by_topic(EKF_TOPIC))
+        with node.lock:
+            ekf_now = node.ekf.sample(time.monotonic())
+        rt.say('EKF watchdog: %s' % ('ON (odom_source ekf; %s %.1f Hz now): options refused below %.0f Hz; while '
+                                     'armed < %.0f Hz for %.1f s or no message for %.1f s = latched stop '
+                                     'EKF_RATE_LOW; bag adds %s' % (EKF_TOPIC, ekf_now[0], EKF_ARM_MIN_HZ,
+                                                                   EKF_AUTO_MIN_HZ, EKF_LOW_FOR_S, EKF_GAP_S,
+                                                                   ', '.join(ekf_in) or 'no EKF inputs (none published)')
+                                     if ekf_run else 'off (no /ekf/odom publisher: odom_source rf2o)'))
         bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate, args.driver)
         if bad:
             raise SystemExit('auto_supervisor REFUSED:\n  ' + '\n  '.join(bad))
@@ -532,7 +774,9 @@ def main_run(args):
                     mux_status_at_start=st, driver_status_at_start=drv, driver_params=drv_params,
                     converter_params=conv, vesc_speed_max_erpm=speed_max, timeout=timeout_why, brake_gate=gate[1],
                     ps4=dict(check, link=link),
-                    bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'])
+                    bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'] + ekf_in,
+                    ekf_watchdog=dict(on=ekf_run, rate_at_start_hz=round(ekf_now[0], 1), arm_min_hz=EKF_ARM_MIN_HZ,
+                                      auto_min_hz=EKF_AUTO_MIN_HZ, low_for_s=EKF_LOW_FOR_S, gap_s=EKF_GAP_S))
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
         (out / 'README.md').write_text('# ' + dv['tag'] + ' (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
                                        '%.3f rad, %s, git %s\n- Note: %s\n\n## Operator notes\n\n(fill in)\n' % (
@@ -540,7 +784,8 @@ def main_run(args):
                                            float(drv['speed_param']), float(st['max_steer_left_rad']),
                                            float(st['max_steer_right_rad']), method, commit, args.note or '-'))
         bag_log = open(out / 'bag.log', 'w')
-        bag = subprocess.Popen(rt.bag_command(out / 'bag', rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag']), stdin=subprocess.DEVNULL,
+        bag = subprocess.Popen(rt.bag_command(out / 'bag', rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'] + ekf_in),
+                               stdin=subprocess.DEVNULL,
                                stdout=bag_log, stderr=subprocess.STDOUT, start_new_session=True)
         kb = rt.Keyboard(rt.Deadman(1.0, 1.0), {})
         m = AutoHold()
@@ -558,7 +803,8 @@ def main_run(args):
             if bag.poll() is not None:
                 raise SystemExit('ros2 bag record exited; see %s' % (out / 'bag.log'))
             rt.say('\nAUTO %s -> %s\n%s\nPS4: options = arm (R1 released) | HOLD R1 = drive | release R1 = brake | '
-                   'circle = KILL | triangle = readout. Laptop: q = finish (idle); while armed ANY key = KILL.'
+                   'circle = KILL | triangle = readout. Laptop: q = finish (idle / killed / armed with R1 released); '
+                   'while armed any other key = KILL (q too with R1 held).'
                    % ('ARMED (real actuation)' if real else 'DISARMED rehearsal', out, m.message))
             last = None
             next_t = time.monotonic()
@@ -573,6 +819,7 @@ def main_run(args):
                 with node.lock:
                     mux = dict(node.status) if node.status and now - node.status_at < 0.5 else None
                     dst = dict(node.drv) if node.drv else {}
+                    ekf = node.ekf.sample(now) if ekf_run else None
                 kkey = kb.get_key()
                 key = ('KEY_%s' % kkey) if kkey and kkey != 'q' and m.state != 'IDLE' else kkey or node.pad.get_key()
                 if kb.eof and m.state != 'IDLE':
@@ -582,12 +829,14 @@ def main_run(args):
                         (mux or {}).get('mode'), (mux or {}).get('reason'),
                         ((mux or {}).get('swept_path') or {}).get('reason'), dst.get('steer'), dst.get('selection'),
                         dst.get('stop')))
-                hold, req = m.step(now, node.pad.problem(now), node.pad.held(now), key, mux)
+                hold, req = m.step(now, node.pad.problem(now), node.pad.held(now), key, mux, ekf)
                 node.hold_pub.publish(Bool(data=bool(hold)))
                 if req:
                     node.req_pub.publish(String(data=req))
                 if m.message != last:
                     last = m.message
+                    if m.message.startswith('*** '):
+                        rt.say('\a\n' + '!' * 72)
                     rt.say('[%s] %s | mux %s %s | driver %s' % (m.state, m.message, (mux or {}).get('mode'),
                                                                  (mux or {}).get('reason'), dst.get('stop') or
                                                                  dst.get('selection')))
@@ -606,7 +855,15 @@ def main_run(args):
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(1.0)
-            rc = rt.stop_process_group(bag)
+            rc, bag_chk = None, {}
+            try:      # 13 Dec: up to 60 s for the recorder to close, then zstd -t; side bags too
+                rc, bag_chk = rt.finish_bag(bag, out / 'bag')
+                checks = dict(bag=bag_chk)
+                checks.update(side_bags(out))
+                rt.write_bag_check(out, checks)
+            except Exception as exc:  # noqa: BLE001
+                rt.say('BAG CHECK failed to run: %s' % exc)
+                rc = rt.stop_process_group(bag)
             bag_log.close()
             with open(out / 'supervisor_events.csv', 'w', newline='') as fp:
                 w = csv.DictWriter(fp, ['wall', 'mono', 'state', 'event', 'detail'])
@@ -616,7 +873,7 @@ def main_run(args):
                 for wall, data in node.status_log:
                     fp.write('{"wall": %.6f, "status": %s}\n' % (wall, data))
             (out / 'supervisor_summary.json').write_text(json.dumps(dict(
-                events=len(m.events), bag_returncode=rc, ps4_link=node.pad.link.stats() if node.pad.link else None),
+                events=len(m.events), bag_returncode=rc, bag_check=bag_chk.get('verdict', 'NOT RUN'), ps4_link=node.pad.link.stats() if node.pad.link else None),
                 indent=1, default=str))
             rt.say('Results: %s\nNext: python3 %s --replay %s' % (out, Path(__file__).with_name('reactive_driver.py'),
                                                                    out))
@@ -628,11 +885,14 @@ def main():
     ap.add_argument('--note', default='')
     ap.add_argument('--driver', choices=sorted(DRIVERS), default='reactive',
                     help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); default reactive')
+    ap.add_argument('--check-bags', metavar='RUN_DIR', help='13 Dec: bag check of a finished run (no ROS)')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
         self_test()
         return 0
+    if a.check_bags:
+        return check_bags(a.check_bags)
     main_run(a)
     return 0
 

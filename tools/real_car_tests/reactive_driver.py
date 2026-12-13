@@ -35,9 +35,11 @@ Status: /reactive_driver/status (JSON String): mode, mux mode, desired / command
 wall fits, latch.
 11 Dec (10 Dec: wall-follower sway ~1 Hz at 1.0 m/s; steering delay chain 0.15-0.35 s; the 20 Hz timer added up to
 50 ms between a scan and its command):
-  compute_on_scan (default true): decide and publish in every /scan callback (30 Hz); the publish_hz timer stays as a
-    watchdog and publishes only when nothing went out for 1 / publish_hz (scans stopped: a command still leaves at
-    least every 0.1 s; SCAN_STALE after scan_ttl_s as before). false = the timer-only 20 Hz driver as before.
+  compute_on_scan (default false since 13 Dec; true 11-12 Dec): true = decide and publish in every /scan callback
+    (30 Hz); the publish_hz timer stays as a watchdog and publishes only when nothing went out for 1 / publish_hz
+    (scans stopped: a command still leaves at least every 0.1 s; SCAN_STALE after scan_ttl_s as before). false =
+    the timer-only 20 Hz driver (13 Dec default: on 12 Dec 30 decisions/s with the 9-candidate guard search, 30-60 ms
+    each, gave guard deadline stops, DRIVE_REQUEST_STALE and an EKF stuck at 4-5 Hz).
     Latches, ramp and TTLs are time-based and unchanged; mode gap (and ftg) take the same path.
   steer_delay_s (default 0.0 = off): before deciding, the scan is moved into the frame of the car v x delay ahead
     along its current curvature (v = the last commanded speed, curvature = tan(last commanded steer) / wheelbase);
@@ -87,7 +89,7 @@ DEFAULTS = dict(
     lookahead_gain_s=0.0, lookahead_v0_mps=0.5, lookahead_max_m=1.6,
     gap_fov_deg=90.0, gap_max_range_m=3.0, gap_min_range_m=1.2, gap_bubble_m=0.30,
     steer_rate_rad_s=4.0, guard_search_rad=0.10, steer_step_rad=0.025,
-    compute_on_scan=True, steer_delay_s=0.0, steer_damping=0.0,
+    compute_on_scan=False, steer_delay_s=0.0, steer_damping=0.0,
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
     ftg_fov_deg=180.0, ftg_max_range_m=10.0, ftg_smooth_n=5, ftg_fill_unknown_max=6, ftg_car_radius_m=0.25,
     ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2, ftg_unknown_speed_mps=0.0,
@@ -700,7 +702,7 @@ def steer_response_test(segs, off, lap):
     delay) dead-end without steer_delay_s and pass with 0.25"""
     rows = []
     p0 = validate({})
-    assert p0.compute_on_scan is True and p0.steer_delay_s == 0.0 and p0.steer_damping == 0.0
+    assert p0.compute_on_scan is False and p0.steer_delay_s == 0.0 and p0.steer_damping == 0.0   # 13 Dec: false
     for bad in (dict(compute_on_scan=1), dict(compute_on_scan='true'), dict(steer_delay_s=-0.1),
                 dict(steer_delay_s=0.7), dict(steer_damping=-0.01), dict(steer_damping=1.5)):
         try:
@@ -710,8 +712,9 @@ def steer_response_test(segs, off, lap):
             pass
     # watchdog: on-scan publishing -> the timer publishes only after 1 / publish_hz without a command
     hz = p0.publish_hz
-    assert watchdog_due(p0, None, 5.0) and not watchdog_due(p0, 5.0, 5.0 + 0.5 / hz)
-    assert watchdog_due(p0, 5.0, 5.0 + 1.0 / hz) and watchdog_due(validate(dict(compute_on_scan=False)), 5.0, 5.0)
+    pon = validate(dict(compute_on_scan=True))
+    assert watchdog_due(pon, None, 5.0) and not watchdog_due(pon, 5.0, 5.0 + 0.5 / hz)
+    assert watchdog_due(pon, 5.0, 5.0 + 1.0 / hz) and watchdog_due(p0, 5.0, 5.0)    # default (timer only): every tick
     # arc motion: straight, and a quarter circle on the curvature of the steer
     assert arc_motion(1.0, 0.0, 0.25) == (0.25, 0.0, 0.0)
     st = 0.3
@@ -733,7 +736,7 @@ def steer_response_test(segs, off, lap):
     a4, r4 = project_scan(a, r, (0.5, 0.0, 0.0), (a[0], float(sc.angle_increment), a.size))
     assert abs(r[k] - 2.0) < 1e-6 and abs(r4[k] - 1.5) < 1e-3, (r[k], r4[k])
     # defaults = the old output exactly; steer_delay_s only acts once the car moves
-    d0, d1 = Driver({}), Driver(dict(steer_delay_s=0.0, steer_damping=0.0, compute_on_scan=False))
+    d0, d1 = Driver({}), Driver(dict(steer_delay_s=0.0, steer_damping=0.0, compute_on_scan=True))
     dp = Driver(dict(steer_delay_s=0.25))
     for t in (0.0, 0.05, 0.1, 0.5, 1.0):
         sc = raycast(corr, (0.0, -0.1, 0.05))
