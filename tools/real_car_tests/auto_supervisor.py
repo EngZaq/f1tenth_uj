@@ -264,13 +264,19 @@ def auto_brake_current(conv):
 
 
 def gate_files(root, brake_a):
-    """13 Dec: the teleop_onset.json files a gate at brake_a counts: 5 A = the armed teleop_ps4 run folders (as
-    before); 15 A = brake_table_<date>/<armed run>_15A/ under the evidence root (session.sh judge writes them there)."""
+    """13 Dec: the teleop_onset.json files a gate at brake_a counts: 5 A = the armed teleop_ps4 run folders under root
+    (as before); 15 A = brake_table_<date>/<armed run>_15A/ in root AND root.parent: the supervisor's root is
+    params.evidence_root() = ~/f1tenth_hw_evidence/real_car_tests, while session.sh judge writes the brake tables to
+    $EVID/brake_table_<date>/ = ~/f1tenth_hw_evidence/brake_table_<date>/, one level up (each file counted once)."""
     root = Path(root).expanduser()
     if abs(brake_a - 5.0) < 1e-6:
         return sorted(root.glob('*_teleop_ps4_v*_armed/teleop_onset.json')), 5.0
     if abs(brake_a - 15.0) < 1e-6:
-        return sorted(root.glob('brake_table_*/*_teleop_ps4_v*_armed_15A/teleop_onset.json')), 15.0
+        found = {}
+        for base in (root, root.parent):
+            for f in base.glob('brake_table_*/*_teleop_ps4_v*_armed_15A/teleop_onset.json'):
+                found.setdefault(f.resolve(), f)
+        return sorted(found.values()), 15.0
     return None, brake_a
 
 
@@ -570,6 +576,35 @@ def self_test():
         bad = auto_brake_gate(td, 2.0, 10.0)
         assert not bad[0] and 'no floor brake gate for an AUTO brake current of 10 A' in bad[1], bad
         assert auto_brake_gate(td, 0.3, 15.0)[0]                    # <= 0.30: no gate, as before
+    # 13 Dec (F): the Jetson layout. root = <evid>/real_car_tests (params.evidence_root(), the 5 A run folders);
+    # session.sh judge writes <evid>/brake_table_<date>/<run>_15A/ one level up -> found for 15 A; 5 A stays root only
+    with tempfile.TemporaryDirectory() as td:
+        evid = Path(td) / 'f1tenth_hw_evidence'
+        rct = evid / 'real_car_tests'
+        r5 = rct / '20261212_113039_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        r5.mkdir(parents=True)
+        g5 = dict(event='BRAKE_BUTTON', speed_mps=1.5, gate_stop_m=0.7, gate_source='wheels+ttr', disagree=False)
+        (r5 / 'teleop_onset.json').write_text(json.dumps([g5] * 3))
+        b15 = evid / 'brake_table_20261212' / '20261212_120345_teleop_ps4_v2.00_brake5A_erpmmax18510_armed_15A'
+        b15.mkdir(parents=True)
+        s15 = dict(event='BRAKE_BUTTON', speed_mps=2.03, gate_stop_m=0.9, gate_source='max (disagree)', disagree=True,
+                   gate_detail='x', brake_a=15.0)
+        (b15 / 'teleop_onset.json').write_text(json.dumps([s15] * 3))
+        assert gate_files(rct, 15.0)[0] == [b15 / 'teleop_onset.json'], gate_files(rct, 15.0)
+        gok, why = auto_brake_gate(str(rct), 2.0, 15.0)
+        assert gok and why.startswith('15 A: 3 L1 stops'), why
+        assert gate_files(evid, 15.0)[0] == [b15 / 'teleop_onset.json']        # root = evid: found once
+        b5up = evid / '20261212_130000_teleop_ps4_v1.50_brake5A_erpmmax13880_armed'
+        b5up.mkdir()
+        (b5up / 'teleop_onset.json').write_text(json.dumps([dict(g5, gate_stop_m=9.0)] * 3))
+        assert gate_files(rct, 5.0)[0] == [r5 / 'teleop_onset.json']           # 5 A: root only, unchanged
+        gok, why = auto_brake_gate(str(rct), 1.5, 5.0)
+        assert gok and why.startswith('5 A: 3 L1 stops'), why
+        assert not auto_brake_gate(str(rct), 2.0, 5.0)[0]                       # 15 A tables never count for 5 A
+        bt_in = rct / 'brake_table_20261213' / '20261213_100000_teleop_ps4_v2.00_brake5A_erpmmax18510_armed_15A'
+        bt_in.mkdir(parents=True)
+        (bt_in / 'teleop_onset.json').write_text(json.dumps([s15]))
+        assert len(gate_files(rct, 15.0)[0]) == 2                               # root and root.parent both searched
     self_test_13dec()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
@@ -582,6 +617,8 @@ def self_test():
     print('PASS: 13 Dec: brake gate per AUTO brake current (converter brake_table [0, 15] -> 15 A, else brake_current_a;')
     print('      a multi-current table refused): 5 A = run folders, 15 A = brake_table_*/*_armed_15A; rows with another')
     print('      brake_a skipped, disarmed / 12 A folders not read; 15 A stops never count for 5 A and back; 10 A refused.')
+    print('      13 Dec F: 15 A tables found in root and root.parent (root = <evid>/real_car_tests, session.sh judge writes')
+    print('      <evid>/brake_table_<date>/), each once; 5 A stays root only.')
     print('PASS: 11 Dec: gate_stop_m decides when present (a 1.30 m LiDAR jump with wheels+ttr 0.63 m passes 1.5 m/s);')
     print('      reason names the source per stop and every flagged disagreement; old rows use brake_stop_m.')
     print('PASS: arm only with R1 released and a healthy controller; AUTO_READY -> armed; R1 = hold; release ->')
