@@ -18,7 +18,7 @@ import json
 import math
 import time
 from physical_path_guard import (swept_path_guard, speed_dependent_travel, LOOKAHEAD_TRAVEL_M, UNKNOWN_END_M,
-                                 SPEED_TRAVEL_ZONE_EXTRA_M, SPEED_TRAVEL_DECEL_MPS2)
+                                 SPEED_TRAVEL_ZONE_EXTRA_M, SPEED_TRAVEL_DECEL_MPS2, GUARD_IMPLS, load_cpp_guard)
 from physical_stop_evidence import make_snapshot, save_snapshot
 
 MAX_SPEED = 0.35
@@ -81,6 +81,31 @@ AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFF
 #   guard_speed_dependent true (refused otherwise unless 1.0); range [1.0, 5.0]. session.sh passes 2.2 for the 15 A race
 #   at 2.0 m/s only (12 Dec 15 A floor stops: smallest decel 2.64 m/s^2 / 1.2): travel 1.26 m at 2.0 m/s instead of 2.35.
 GUARD_DECEL_RANGE = (1.0, 5.0)
+# guard_impl (14 Dec, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default python = unchanged): cpp = the per-ray
+#   matrix of swept_path_guard in C++ (src/control/f1tenth_guard_cpp, bit-identical farthest / hit; 0 mismatches on
+#   every scan of 4 runs at 7 speeds). The mux refuses to start when cpp is asked and the library cannot be loaded.
+#   Every verdict, margin, the 40 ms deadline and the report are unchanged. swept_path.cpu_ms (thread CPU time of the
+#   guard call, time.thread_time) is reported next to compute_ms (wall), report only.
+# forward_on_arrival (14 Dec, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default false = unchanged): an
+#   /exploration/drive arrival runs the same tick() at once (at most 50 per second, ARRIVAL_TICK_MIN_S apart), so a
+#   driver command reaches /drive without waiting up to 50 ms for the 20 Hz timer (median ~25 ms). The timer keeps
+#   running; every check of tick() runs on each extra tick exactly as on a timer tick.
+ARRIVAL_TICK_MIN_S = 0.02
+
+
+def validate_guard_impl(impl):
+    """Start-up only: python (default) or cpp; cpp loads the library now (RuntimeError = refuse to start)"""
+    i = str(impl)
+    if i not in GUARD_IMPLS:
+        raise ValueError('guard_impl must be python or cpp, got %r' % (impl,))
+    if i == 'cpp':
+        load_cpp_guard()
+    return i
+
+
+def arrival_tick_due(now, last, min_s=ARRIVAL_TICK_MIN_S):
+    """forward_on_arrival rate limit: a tick on arrival only if the last arrival tick is >= min_s ago"""
+    return last is None or now - last >= min_s
 
 
 def validate_guard_decel(decel, speed_dependent):
@@ -534,6 +559,52 @@ def self_test_auto_low_visibility():
     print('      2.2; outside [1.0, 5.0] / nan / not 1.0 without guard_speed_dependent refused.')
 
 
+def self_test_guard_impl():
+    """14 Dec: guard_impl / forward_on_arrival start-up checks; python vs cpp identical on the self-test scenes at
+    every steer / speed (when the library is built; reported otherwise)"""
+    assert validate_guard_impl('python') == 'python'
+    for bad in ('', 'CPP', 'numpy', None):
+        try:
+            validate_guard_impl(bad)
+        except ValueError:
+            continue
+        raise AssertionError('guard_impl accepted %r' % (bad,))
+    assert arrival_tick_due(1.0, None) and not arrival_tick_due(1.019, 1.0) and arrival_tick_due(1.02, 1.0)
+    try:
+        validate_guard_impl('cpp')
+        have = True
+    except RuntimeError as exc:
+        have, why = False, str(exc)
+    if not have:
+        print('PASS: guard_impl python / cpp validated, forward_on_arrival 50/s limit; cpp library NOT built here '
+              '(%s): guard_impl:=cpp would refuse to start (as required)' % why[:120])
+        return
+    inf, n = float('inf'), 1440
+    deg = lambda i: math.degrees(-math.pi + i*2*math.pi/n)
+
+    class Scan:
+        angle_min, angle_increment, range_min, range_max = -math.pi, 2*math.pi/n, 0.0, 100.0
+
+        def __init__(self, r):
+            self.ranges = r
+    hall = [3.0 if abs(deg(i)) <= 60. else 1.0 for i in range(n)]
+    scenes = dict(hall=hall, wall=[1.1]*n, nothing=[inf]*n, near=[.3 if abs(deg(i)) < 5 else 2.0 for i in range(n)],
+                  gap=[inf if 5. <= deg(i) <= 9. else 2.0 for i in range(n)],
+                  mixed=[(float('nan') if i % 17 == 0 else (0.0 if i % 23 == 0 else 1.0 + (i % 7) * .3))
+                         for i in range(n)])
+    cases = 0
+    for name, r in scenes.items():
+        for st in (-.49, -.315, -.1, 0., .1, .349, .49):
+            for v in (0., 1.0, 2.0, 3.0):
+                kw = guard_travel_args(v > 0, v, 2.2 if v > 0 else 1.0) if v > 0 else {}
+                a = swept_path_guard(Scan(r), v, st, **kw)
+                b = swept_path_guard(Scan(r), v, st, impl='cpp', **kw)
+                assert a == b, (name, st, v, a.get('reason'), b.get('reason'))
+                cases += 1
+    print('PASS: guard_impl (14 Dec, default python): cpp == python (whole result dict) on %d scene / steer / speed '
+          'cases; bad impl refused; forward_on_arrival at most one arrival tick per 20 ms.' % cases)
+
+
 def self_test():
     ok = evaluate_request('MANUAL_ACTIVE', True, False,
                           True, True, (.12, -.07), True, True, True, True)
@@ -621,6 +692,7 @@ def self_test():
     print('      missing map/odom, reverse denial, bounded manual request.')
     self_test_safety_mode()
     self_test_auto_low_visibility()
+    self_test_guard_impl()
     print('No ROS imported and no real actuator commands emitted.')
 
 
@@ -663,6 +735,20 @@ def run_ros():
             self.declare_parameter('guard_decel_mps2', SPEED_TRAVEL_DECEL_MPS2)
             self.guard_decel = validate_guard_decel(self.get_parameter('guard_decel_mps2').value,
                                                     self.guard_speed_dependent)
+            # Start-up only (14 Dec): guard core python (default) | cpp; refuses to start if cpp cannot load.
+            self.declare_parameter('guard_impl', 'python')
+            self.guard_impl = validate_guard_impl(self.get_parameter('guard_impl').value)
+            if self.guard_impl == 'cpp':
+                self.get_logger().warn('GUARD IMPL CPP (14 Dec test option): swept-path matrix from %s '
+                                       '(bit-identical to numpy; verdicts unchanged)' % load_cpp_guard().path)
+            # Start-up only (14 Dec): tick on /exploration/drive arrival, default false = 20 Hz timer only.
+            self.declare_parameter('forward_on_arrival', False)
+            self.forward_on_arrival = bool(self.get_parameter('forward_on_arrival').value)
+            self.last_arrival_tick = None
+            if self.forward_on_arrival:
+                self.get_logger().warn('FORWARD ON ARRIVAL (14 Dec test option): /exploration/drive runs tick() at '
+                                       'once, at most %.0f per second; the 20 Hz timer is kept'
+                                       % (1.0 / ARRIVAL_TICK_MIN_S))
             if self.guard_speed_dependent:
                 self.get_logger().warn('GUARD SPEED-DEPENDENT (6 Dec test option): swept travel max(%.2f, v x 0.10 + '
                                        'v^2 / (2 x %.2f) + 0.15) m: %.2f m at 1.0 m/s, %.2f m at 1.5 m/s, %.2f m at '
@@ -805,6 +891,9 @@ def run_ros():
             self.auto_cmd = (float(msg.drive.speed),
                              float(msg.drive.steering_angle))
             self.auto_at = time.monotonic()
+            if self.forward_on_arrival and arrival_tick_due(self.auto_at, self.last_arrival_tick):
+                self.last_arrival_tick = self.auto_at
+                self.tick()
 
         def joy_cb(self, msg):
             self.joy_at = time.monotonic()
@@ -953,11 +1042,14 @@ def run_ros():
             # Never infer free distance from +inf.
             if self.auto_cmd is not None and scan_fresh:
                 guard_started = time.perf_counter()
+                guard_cpu = time.thread_time()
                 path = swept_path_guard(
                     self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1],
-                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0]), self.guard_decel))
+                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0]), self.guard_decel),
+                    impl=self.guard_impl)
                 guard_ms = (time.perf_counter()-guard_started)*1000.
                 path['compute_ms'] = round(guard_ms,2)
+                path['cpu_ms'] = round((time.thread_time()-guard_cpu)*1000.,2)   # 14 Dec: report only
                 if guard_ms >= 40.:
                     # No stale positive clearance on a starved control loop.
                     path['ready'] = False

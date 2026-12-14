@@ -30,6 +30,62 @@ SPEED_TRAVEL_MARGIN_M=.15
 SPEED_TRAVEL_ZONE_EXTRA_M=.40 # unknown-ray zone end = travel + this (the default zone 1.20 m = 0.80 + 0.40)
 
 
+# 14 Dec (Moatasem, FOR ZAID'S REVIEW; used only when the mux runs guard_impl:=cpp, default python = unchanged): the
+# per-ray matrix part (slab test of every ray against the body box at every trajectory pose) in C++,
+# src/control/f1tenth_guard_cpp (lib/libf1tenth_guard_cpp.so, C ABI, ctypes). Same arithmetic (no FMA, numpy's
+# min / max rules): bit-identical farthest / hit per ray; everything else (trajectory, cos / sin, validity, the
+# report) stays this numpy code. impl='python' is the code below, untouched.
+GUARD_IMPLS=('python','cpp')
+_CPP_GUARD=None
+
+
+def load_cpp_guard():
+    """ctypes handle of libf1tenth_guard_cpp.so from the ament prefix of f1tenth_guard_cpp (cached). RuntimeError
+    if the package is not built / not sourced or the ABI version differs: the mux refuses to start then."""
+    global _CPP_GUARD
+    if _CPP_GUARD is not None:
+        return _CPP_GUARD
+    import ctypes
+    import os
+    try:
+        from ament_index_python.packages import get_package_prefix
+        prefix=get_package_prefix('f1tenth_guard_cpp')
+    except Exception as exc:  # PackageNotFoundError, no ament_index_python
+        raise RuntimeError('guard_impl cpp: package f1tenth_guard_cpp not found (%s): colcon build --packages-select '
+                           'f1tenth_guard_cpp and source install/setup.bash' % exc)
+    path=os.path.join(prefix,'lib','libf1tenth_guard_cpp.so')
+    try:
+        lib=ctypes.CDLL(path)
+    except OSError as exc:
+        raise RuntimeError('guard_impl cpp: cannot load %s (%s)' % (path,exc))
+    lib.f1tenth_guard_abi_version.restype=ctypes.c_int
+    if lib.f1tenth_guard_abi_version()!=1:
+        raise RuntimeError('guard_impl cpp: %s ABI version %d, need 1' % (path,lib.f1tenth_guard_abi_version()))
+    dp=np.ctypeslib.ndpointer(dtype=np.float64,ndim=1,flags='C_CONTIGUOUS')
+    up=np.ctypeslib.ndpointer(dtype=np.uint8,ndim=1,flags='C_CONTIGUOUS')
+    d=ctypes.c_double
+    lib.f1tenth_guard_sweep.restype=ctypes.c_int
+    lib.f1tenth_guard_sweep.argtypes=[dp,dp,dp,dp,ctypes.c_int,dp,dp,dp,ctypes.c_int,d,d,d,d,d,d,dp,up]
+    lib.path=path
+    _CPP_GUARD=lib
+    return lib
+
+
+def _sweep_cpp(ox,oy,co,si,angles,ranges,x0,x1,y0,y1,unknown_end_m):
+    """-> (farthest, hit) per ray, as the numpy lines of swept_path_guard compute them (hit before the valid mask)"""
+    lib=load_cpp_guard()
+    f=lambda a:np.ascontiguousarray(np.asarray(a,dtype=np.float64).ravel())
+    ox,oy,co,si=f(ox),f(oy),f(co),f(si)
+    ca,sa,rr=f(np.cos(angles)),f(np.sin(angles)),f(ranges)
+    farthest=np.empty(rr.size,dtype=np.float64)
+    hit=np.empty(rr.size,dtype=np.uint8)
+    rc=lib.f1tenth_guard_sweep(ox,oy,co,si,int(ox.size),ca,sa,rr,int(rr.size),float(x0),float(x1),float(y0),
+                               float(y1),float(UNKNOWN_START_M),float(unknown_end_m),farthest,hit)
+    if rc!=0:
+        raise RuntimeError('f1tenth_guard_sweep returned %d' % rc)
+    return farthest,hit.astype(bool)
+
+
 def speed_dependent_travel(speed_mps,reaction_s=SPEED_TRAVEL_REACTION_S,decel_mps2=SPEED_TRAVEL_DECEL_MPS2,
                            margin_m=SPEED_TRAVEL_MARGIN_M,floor_m=LOOKAHEAD_TRAVEL_M):
     """max(floor, v t_react + v^2 / (2 a) + margin): 0.80 m up to ~1.0 m/s, 1.43 m at 1.5 m/s"""
@@ -70,7 +126,10 @@ def swept_path_guard(scan,speed_mps,steer_rad,
                      margin_m=EXTRA_MARGIN_M,
                      max_unknown_run_deg=MAX_UNKNOWN_RUN_DEG,
                      min_known_fraction=MIN_SWEPT_KNOWN_FRACTION,
-                     unknown_end_m=UNKNOWN_END_M):
+                     unknown_end_m=UNKNOWN_END_M,
+                     impl='python'):
+    if impl not in GUARD_IMPLS:
+        raise ValueError('swept_path_guard impl must be python or cpp, got %r' % (impl,))
     bad={'ready':False,'reason':'BAD_SCAN_GEOMETRY','nearest_obstacle_m':None,
          'swept_known_fraction':0.,'max_unknown_run_deg':None}
     try:
@@ -101,21 +160,25 @@ def swept_path_guard(scan,speed_mps,steer_rad,
     # All rays transformed into each candidate rear-axle body frame.
     ox=co*(LIDAR_X_M-cx)+si*(LIDAR_Y_M-cy)
     oy=-si*(LIDAR_X_M-cx)+co*(LIDAR_Y_M-cy)
-    dx=co*np.cos(angles)[None,:]+si*np.sin(angles)[None,:]
-    dy=-si*np.cos(angles)[None,:]+co*np.sin(angles)[None,:]
-
     x0,x1=REAR_BODY_X_M-margin_m,FRONT_BODY_X_M+margin_m
     y0,y1=-BODY_HALF_WIDTH_M-margin_m,BODY_HALF_WIDTH_M+margin_m
-    nx,fx=_slab_interval(ox,dx,x0,x1)
-    ny,fy=_slab_interval(oy,dy,y0,y1)
-    entry=np.maximum(np.maximum(nx,ny),0.)
-    ray_exit=np.minimum(fx,fy)
-    intersect=ray_exit>=entry
+    if impl=='cpp':
+        # 14 Dec guard_impl cpp: the same per-ray farthest / hit from f1tenth_guard_cpp (bit-identical)
+        farthest,cpp_hit=_sweep_cpp(ox,oy,co,si,angles,ranges,x0,x1,y0,y1,unknown_end_m)
+    else:
+        dx=co*np.cos(angles)[None,:]+si*np.sin(angles)[None,:]
+        dy=-si*np.cos(angles)[None,:]+co*np.sin(angles)[None,:]
 
-    # A ray can intersect the swept body while remaining UNKNOWN (+inf).
-    # Track its farthest possible path intersection, not a fake max-range.
-    possible=intersect & (ray_exit>=UNKNOWN_START_M) & (entry<=unknown_end_m)
-    farthest=np.max(np.where(possible,np.minimum(ray_exit,unknown_end_m),0.),axis=0)
+        nx,fx=_slab_interval(ox,dx,x0,x1)
+        ny,fy=_slab_interval(oy,dy,y0,y1)
+        entry=np.maximum(np.maximum(nx,ny),0.)
+        ray_exit=np.minimum(fx,fy)
+        intersect=ray_exit>=entry
+
+        # A ray can intersect the swept body while remaining UNKNOWN (+inf).
+        # Track its farthest possible path intersection, not a fake max-range.
+        possible=intersect & (ray_exit>=UNKNOWN_START_M) & (entry<=unknown_end_m)
+        farthest=np.max(np.where(possible,np.minimum(ray_exit,unknown_end_m),0.),axis=0)
     relevant=farthest>0
     used=int(np.count_nonzero(relevant))
     if used<30:
@@ -126,7 +189,10 @@ def swept_path_guard(scan,speed_mps,steer_rad,
     missing=int(np.count_nonzero(unknown))
     known_fraction=(used-missing)/used
     # Distances used only when measurement exists, no-echo never obstacle-free.
-    colliding=valid & np.any(intersect & (ranges[None,:]>=entry) & (ranges[None,:]<=ray_exit),axis=0)
+    if impl=='cpp':
+        colliding=valid & cpp_hit
+    else:
+        colliding=valid & np.any(intersect & (ranges[None,:]>=entry) & (ranges[None,:]<=ray_exit),axis=0)
     hit_idx=np.flatnonzero(colliding)
     obstacle_count=int(hit_idx.size)
     hits=[]
