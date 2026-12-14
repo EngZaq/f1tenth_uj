@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 """Steering delay of a recorded run (11 Dec): servo command -> measured yaw response.
 
-  steer_delay.py <run folder | bag folder | bag_0.db3> [--converter-yaml Y] [--v-min 0.3] [--max-lag 1.0]
+  steer_delay.py <run folder | bag folder | bag_0.db3> [--converter-yaml Y] [--v-min 0.3] [--max-lag 1.0] [--stages]
   steer_delay.py --self-test
+
+14 Dec --stages (default output unchanged, the stages printed after it, JSON key "stages"): per stage, on continuous
+moving segments only (v > --stage-v-min, default 1.0 m/s, segments >= 1 s):
+  drive -> servo      PP command (/exploration/drive) -> servo command curvature: cross-correlation lag (mux +
+                      converter + VESC driver)
+  servo -> curvature  servo command curvature -> measured curvature yaw rate / v (yaw rate from /ekf_shadow/in/imu
+                      when the bag has it, else /imu/data_raw): cross-correlation lag AND a fit "dead time + first
+                      order": curvature = K * lowpass(tau)(servo(t - Td)) + c, grid Td 0-0.35 s step 0.01, tau
+                      0-0.30 s step 0.01, K / c least squares, reported with the rms residual
+  drive -> curvature  PP command -> measured curvature (the whole chain)
 
 Cross-correlates the curvature the servo was told to make, tan(delta(servo)) / wheelbase (delta from the converter's
 per-side T3 table, inverted), with the measured curvature yaw_rate / v, while v > --v-min (default 0.3 m/s), for lags
@@ -36,7 +46,11 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_CONVERTER_YAML = REPO / 'config/real_car/t1b_converter_teleop_t3_2dec.yaml'
 GRID_S = 0.01
 TOPICS = dict(servo='/sensors/servo_position_command', imu='/imu/data_raw', ekf='/ekf/odom',
-              vesc='/odom_vesc_observe', drive='/exploration/drive')
+              vesc='/odom_vesc_observe', drive='/exploration/drive', shadow_imu='/ekf_shadow/in/imu')
+STAGE_V_MIN = 1.0               # 14 Dec --stages: moving segments v > 1.0 m/s
+STAGE_MIN_SEG_S = 1.0           # ... of at least 1 s
+TD_GRID = np.round(np.arange(0.0, 0.3501, 0.01), 2)      # dead time 0 - 0.35 s
+TAU_GRID = np.round(np.arange(0.0, 0.3001, 0.01), 2)     # first-order time constant 0 - 0.30 s
 
 
 # ---------------------------------------------------------------- steering table (pure)
@@ -200,6 +214,9 @@ def series(data):
     if data.get(TOPICS['drive']):
         d = data[TOPICS['drive']]
         s['drive_steer'] = (np.array([t for t, _ in d]), np.array([m.drive.steering_angle for _, m in d]))
+    if data.get(TOPICS['shadow_imu']):      # 14 Dec --stages: the EKF input gyro (calibrated, base frame)
+        d = data[TOPICS['shadow_imu']]
+        s['shadow_gz'] = (np.array([t for t, _ in d]), np.array([m.angular_velocity.z for _, m in d]))
     return s
 
 
@@ -230,6 +247,119 @@ def analyse(s, tables, wheelbase, v_min=0.3, max_lag_s=1.0):
         k_drive = np.tan(hold(*s['drive_steer'], grid)) / wheelbase
         res['results']['drive->servo'] = xcorr_delay(k_drive, k_servo, np.isfinite(k_servo) & ok, max_lag_s)
     return res
+
+
+def lowpass(x, tau, dt=GRID_S):
+    """first-order low-pass of a step signal held between grid points (x[i] holds on [t_i, t_i+1)), exact:
+    y[i] = y[i-1] + (1 - exp(-dt / tau)) (x[i-1] - y[i-1]); tau 0 = x. Starts at the first finite x; a nan input
+    holds the state."""
+    x = np.asarray(x, dtype=float)
+    if tau <= 0:
+        return x.copy()
+    a = 1.0 - math.exp(-dt / tau)
+    y = np.full_like(x, np.nan)
+    prev = xin = np.nan
+    for i, v in enumerate(x):
+        if np.isfinite(prev) and np.isfinite(xin):
+            prev = prev + a * (xin - prev)
+        elif np.isfinite(v):
+            prev = v
+        y[i] = prev
+        if np.isfinite(v):
+            xin = v
+    return y
+
+
+def segments_mask(ok, min_len):
+    """keep only runs of True at least min_len samples long"""
+    out = np.zeros_like(ok, dtype=bool)
+    i, n = 0, ok.size
+    while i < n:
+        if ok[i]:
+            j = i
+            while j < n and ok[j]:
+                j += 1
+            if j - i >= min_len:
+                out[i:j] = True
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def fit_dead_time_lag(k_cmd, k_meas, ok, td_grid=TD_GRID, tau_grid=TAU_GRID, dt=GRID_S):
+    """k_meas(t) = K lowpass(tau)(k_cmd(t - Td)) + c, least squares K, c for every (Td, tau) of the grids on the
+    samples where ok -> dict(td_s, tau_s, K, c, rms, n) of the smallest rms, or None"""
+    best = None
+    for tau in tau_grid:
+        f = lowpass(k_cmd, float(tau), dt)
+        for td in td_grid:
+            L = int(round(td / dt))
+            x = np.full_like(f, np.nan)
+            x[L:] = f[:f.size - L] if L else f
+            m = ok & np.isfinite(x) & np.isfinite(k_meas)
+            n = int(m.sum())
+            if n < 200:
+                continue
+            A = np.vstack([x[m], np.ones(n)]).T
+            coef, *_ = np.linalg.lstsq(A, k_meas[m], rcond=None)
+            rms = float(np.sqrt(np.mean((A @ coef - k_meas[m]) ** 2)))
+            if best is None or rms < best['rms']:
+                best = dict(td_s=round(float(td), 2), tau_s=round(float(tau), 2), K=round(float(coef[0]), 3),
+                            c=round(float(coef[1]), 4), rms=round(rms, 4), n=n)
+    return best
+
+
+def stages(s, tables, wheelbase, v_min=STAGE_V_MIN, max_lag_s=0.5):
+    """14 Dec --stages: drive -> servo lag, servo -> curvature (xcorr + dead time / first-order fit), drive ->
+    curvature, on continuous moving segments (v > v_min, >= STAGE_MIN_SEG_S)"""
+    if 'servo' not in s or 'v' not in s:
+        raise SystemExit('the bag needs %s and a speed (%s or %s)' % (TOPICS['servo'], TOPICS['ekf'], TOPICS['vesc']))
+    t0 = max(s['servo'][0][0], s['v'][0][0])
+    t1 = min(s['servo'][0][-1], s['v'][0][-1])
+    grid = np.arange(t0, t1, GRID_S)
+    v = lin(*s['v'], grid)
+    ok = segments_mask(np.isfinite(v) & (v > v_min), int(round(STAGE_MIN_SEG_S / GRID_S)))
+    k_servo = np.tan(servo_to_delta(hold(*s['servo'], grid), tables)) / wheelbase
+    yaw = 'shadow_gz' if 'shadow_gz' in s else ('gyro_z' if 'gyro_z' in s else None)
+    out = dict(v_min_mps=v_min, moving_s=round(float(ok.sum()) * GRID_S, 1),
+               yaw_source=TOPICS['shadow_imu'] if yaw == 'shadow_gz' else (TOPICS['imu'] if yaw else None))
+    k_drive = np.tan(hold(*s['drive_steer'], grid)) / wheelbase if 'drive_steer' in s else None
+    out['drive->servo'] = (xcorr_delay(k_drive, k_servo, ok & np.isfinite(k_servo), max_lag_s)
+                           if k_drive is not None else None)
+    if yaw is None:
+        out['servo->curvature'] = out['fit'] = out['drive->curvature'] = None
+        return out
+    wz = lin(*s[yaw], grid)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        k_meas = np.where(ok, wz / v, np.nan)
+    out['servo->curvature'] = xcorr_delay(k_servo, k_meas, ok, max_lag_s)
+    out['fit'] = fit_dead_time_lag(k_servo, k_meas, ok)
+    out['drive->curvature'] = xcorr_delay(k_drive, k_meas, ok, max_lag_s) if k_drive is not None else None
+    return out
+
+
+def judge_line(st):
+    """one line for session.sh judge (14 Dec I3)"""
+    ds = st.get('drive->servo')
+    f = st.get('fit')
+    return 'steering: drive->servo %s, servo->yaw Td %s tau %s' % (
+        '%.0f ms' % (1e3 * ds['delay_s']) if ds else '-',
+        '%.2f s' % f['td_s'] if f else '-', '%.2f s' % f['tau_s'] if f else '-')
+
+
+def report_stages(st):
+    print('stages (14 Dec): moving v > %.1f m/s in segments >= %.0f s: %.1f s; yaw from %s' % (
+        st['v_min_mps'], STAGE_MIN_SEG_S, st['moving_s'], st['yaw_source']))
+    for k in ('drive->servo', 'servo->curvature', 'drive->curvature'):
+        r = st.get(k)
+        print('  %-18s %s' % (k, 'not available' if r is None else 'lag %.3f s  r %.3f  gain %.3f  n %d%s' % (
+            r['delay_s'], r['r'], r['gain'], r['n'], '  SIGN FLIPPED' if r['sign'] < 0 else '')))
+    f = st.get('fit')
+    print('  %-18s %s' % ('servo->curv. fit', 'not available' if f is None else
+                          'Td %.2f s  tau %.2f s  K %.3f  c %+.4f  rms %.4f 1/m  n %d' % (
+                              f['td_s'], f['tau_s'], f['K'], f['c'], f['rms'], f['n'])))
+    print('  ' + judge_line(st))
 
 
 def report(res, source):
@@ -271,6 +401,71 @@ def _synthetic(delay_s, T=120.0, seed=3, v_level=1.0, noise=0.02, gyro_sign=1.0)
     wz = v * np.tan(lagd) / L + rng.normal(0, noise, tv.size)
     return dict(servo=(t, servo), gyro_z=(tv, gyro_sign * wz), ekf_wz=(tv, wz), v=(tv, v), v_source='synthetic'), \
         tables, L
+
+
+def _synthetic_stages(td, tau, drive_lead=0.04, T=150.0, seed=5, K=0.9, c=0.02, v_level=1.5, noise=0.005):
+    """14 Dec: PP command steps at random times, the servo command follows drive_lead s later (50 Hz), the car's
+    curvature = K lowpass(tau)(servo curvature(t - td)) + c simulated at 1 kHz (exact exponential), gyro at 100 Hz
+    on /ekf_shadow/in/imu (yaw = curvature x v)"""
+    rng = np.random.default_rng(seed)
+    tables = load_tables(DEFAULT_CONVERTER_YAML)
+    L = 0.26
+    fine = np.arange(0.0, T, 0.001)
+    steer = np.zeros_like(fine)
+    nxt, val = 0.0, 0.0
+    for i, tt in enumerate(fine):
+        if tt >= nxt:
+            val = float(rng.uniform(-0.3, 0.3))
+            nxt = tt + rng.uniform(0.3, 1.2)
+        steer[i] = val
+    td_ = np.arange(0.0, T, 1 / 40.0)                                  # PP 40 Hz
+    drive = hold(fine, steer, td_)
+    ts = np.arange(0.0, T, 1 / 50.0)                                   # servo command 50 Hz, drive_lead later
+    d_at = hold(fine, steer, ts - drive_lead)
+    sg = np.linspace(0.30, 0.99, 7001)                                  # delta -> servo: dense inverse of the table
+    dg = servo_to_delta(sg, tables)                                    # (falls as the servo rises)
+    servo = np.interp(np.nan_to_num(d_at, nan=0.0), dg[::-1], sg[::-1])
+    k_cmd = np.tan(servo_to_delta(hold(ts, servo, fine - td), tables)) / L
+    k_cmd = np.nan_to_num(k_cmd, nan=0.0)
+    a = 1.0 - math.exp(-0.001 / tau) if tau > 0 else 1.0
+    k = np.empty_like(k_cmd)
+    prev = 0.0
+    for i, x in enumerate(k_cmd):
+        prev = prev + a * (x - prev)
+        k[i] = prev
+    curv = K * k + c
+    tv = np.arange(0.0, T, 0.01)
+    v = np.where((tv > 5) & (tv < T - 5), v_level, 0.2)
+    gz = np.interp(tv, fine, curv) * v + rng.normal(0, noise, tv.size)
+    return dict(servo=(ts, servo), shadow_gz=(tv, gz), v=(tv, v), v_source='synthetic',
+                drive_steer=(td_, drive)), tables, L
+
+
+def self_test_stages():
+    rows = []
+    x = np.array([0.0, 1.0, 1.0, 1.0])
+    y = lowpass(x, 0.01, 0.01)
+    assert y[0] == 0.0 and y[1] == 0.0 and abs(y[2] - (1 - math.exp(-1))) < 1e-12 and np.allclose(lowpass(x, 0.0), x)
+    m = segments_mask(np.array([1, 1, 0, 1, 1, 1, 0, 1], dtype=bool), 3)
+    assert list(m) == [False, False, False, True, True, True, False, False]
+    for td, tau in ((0.08, 0.15), (0.03, 0.20), (0.12, 0.13), (0.0, 0.0)):
+        s, tb, L = _synthetic_stages(td, tau)
+        st = stages(s, tb, L)
+        f = st['fit']
+        assert abs(f['td_s'] - td) <= 0.0101 and abs(f['tau_s'] - tau) <= 0.0101, (td, tau, f)
+        assert abs(f['K'] - 0.9) < 0.03 and abs(f['c'] - 0.02) < 0.005, f
+        ds = st['drive->servo']
+        assert abs(ds['delay_s'] - 0.04) <= 0.01, ds
+        assert st['yaw_source'] == '/ekf_shadow/in/imu'
+        rows.append('stages: Td %.2f / tau %.2f -> fit Td %.2f tau %.2f K %.3f (drive->servo %.0f ms)' % (
+            td, tau, f['td_s'], f['tau_s'], f['K'], 1e3 * ds['delay_s']))
+    import re
+    assert re.fullmatch(r'steering: drive->servo \d+ ms, servo->yaw Td 0\.00 s tau 0\.00 s', judge_line(st)), \
+        judge_line(st)
+    s, tb, L = _synthetic_stages(0.08, 0.15)
+    del s['shadow_gz']
+    assert stages(s, tb, L)['fit'] is None and 'Td - tau -' in judge_line(stages(s, tb, L))
+    return rows
 
 
 def self_test():
@@ -347,6 +542,7 @@ def self_test():
             rows.append('zstd-only bag read from a temp copy, removed, the run folder unchanged')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    rows += self_test_stages()
     print('\n'.join('  ' + r for r in rows))
     print('PASS: steer_delay: T3 table inverse (measured points, centre, ends); hold / interpolation with dropouts; '
           'synthetic delays 0.10 / 0.25 / 0.40 s (+ 60 ms lag) recovered within 0.03 s from the gyro and the EKF, '
@@ -361,6 +557,8 @@ def main():
     ap.add_argument('--v-min', type=float, default=0.3)
     ap.add_argument('--max-lag', type=float, default=1.0)
     ap.add_argument('--json', help='write the result here')
+    ap.add_argument('--stages', action='store_true', help='14 Dec: per-stage report (drive -> servo -> curvature)')
+    ap.add_argument('--stage-v-min', type=float, default=STAGE_V_MIN)
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -374,6 +572,9 @@ def main():
     res = analyse(series(data), load_tables(a.converter_yaml), wheelbase, a.v_min, a.max_lag)
     res['source'] = src
     report(res, src)
+    if a.stages:
+        res['stages'] = stages(series(data), load_tables(a.converter_yaml), wheelbase, a.stage_v_min)
+        report_stages(res['stages'])
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=1))
     return 0

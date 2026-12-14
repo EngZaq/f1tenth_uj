@@ -74,7 +74,15 @@ DEFAULTS = dict(
     max_pose_age_s=0.2, max_xte_m=0.4, max_heading_err_deg=35.0, max_xy_std_m=0.20, max_yaw_std_deg=10.0,
     max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
     amcl_age_from_motion_start=True, steer_delay_s=0.0,
+    lookahead_curv_k=0.0, lookahead_min_from_xte=False,
 )
+# 14 Dec (H1, opt-in): lookahead_curv_k > 0: Ld = max(lookahead_min_m, Ld_base / (1 + k kappa_ahead)), kappa_ahead =
+#   max |curvature| of the path from the closest point over the next Ld_base metres (path CSV column curvature);
+#   0 = exactly today's Ld. (Not standard F1TENTH practice: ForzaETH uses the speed-only L1 = q + m v.)
+# 14 Dec (H2, opt-in): lookahead_min_from_xte true: Ld >= sqrt(2) |xte| (ForzaETH lower bound; with today's
+#   lookahead_min_m 0.6 and max_xte_m 0.4 it never binds: sqrt(2) x 0.4 = 0.57 < 0.6).
+# 14 Dec (H3): publish_hz (the tick timer) is validated in (10, 50] Hz; nothing else limits it in this file (one
+#   TF lookup + one nearest-point search per tick); -p publish_hz:=40 halves the wait for a fresh pose.
 MOVING_MPS = 0.1         # |v| above this = moving (the AMCL_STALE check counts only then)
 STAND_RESET_S = 0.5      # |v| <= MOVING_MPS this long ends a motion; the next motion restarts the AMCL age clock
 STOPS = ('NO_POSE', 'POSE_STALE', 'XTE_TOO_LARGE', 'HEADING_ERROR_TOO_LARGE', 'AMCL_COVARIANCE_TOO_LARGE',
@@ -97,13 +105,17 @@ def validate(p):
         if not (math.isfinite(v) and (lo < v <= hi or (v == 0.0 and k in ('lookahead_base_m', 'lookahead_gain_s')))):
             raise ValueError('%s %r outside (%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    v = float(q['lookahead_curv_k'])                                       # 14 Dec H1, 0 = off
+    if not (math.isfinite(v) and 0.0 <= v <= 10.0):
+        raise ValueError('lookahead_curv_k %r outside [0, 10]' % (q['lookahead_curv_k'],))
+    q['lookahead_curv_k'] = v
     v = float(q['steer_delay_s'])                                          # 11 Dec, 0 = off
     if not (math.isfinite(v) and 0.0 <= v <= 0.6):
         raise ValueError('steer_delay_s %r outside [0, 0.6]' % (q['steer_delay_s'],))
     q['steer_delay_s'] = v
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
-    for k in ('speed_profile', 'amcl_age_from_motion_start'):
+    for k in ('speed_profile', 'amcl_age_from_motion_start', 'lookahead_min_from_xte'):
         if not isinstance(q[k], bool):
             raise ValueError('%s must be true or false, got %r' % (k, q[k]))
     return SimpleNamespace(**q)
@@ -261,6 +273,22 @@ class Tracker:
             i = j
         return P['x'][k], P['y'][k]
 
+    def kappa_ahead(self, k, dist):
+        """14 Dec H1: max |curvature| of the path from index k over the next dist metres of arc"""
+        P = self.path
+        n = P['n']
+        best, acc, i = abs(float(P['kappa'][k])), 0.0, k
+        for _ in range(n):
+            j = (i + 1) % n if P['closed'] else min(i + 1, n - 1)
+            if j == i:
+                break
+            acc += P['seg'][i]
+            best = max(best, abs(float(P['kappa'][j])))
+            if acc >= dist:
+                break
+            i = j
+        return best
+
     def checks(self, pose_age, xte, herr, std_xy, std_yaw_deg, amcl_age, v):
         p = self.p
         if pose_age is None:
@@ -291,6 +319,11 @@ class Tracker:
         herr = wrap(th - P['yaw'][k])
         v = abs(v_meas) if v_meas is not None else 0.0
         Ld = min(p.lookahead_max_m, max(p.lookahead_min_m, p.lookahead_base_m + p.lookahead_gain_s * v))
+        Ld_base, kap = Ld, self.kappa_ahead(k, Ld)            # 14 Dec: status / replay; Ld unchanged unless opted in
+        if p.lookahead_curv_k > 0:                             # H1
+            Ld = max(p.lookahead_min_m, Ld_base / (1.0 + p.lookahead_curv_k * kap))
+        if p.lookahead_min_from_xte:                           # H2
+            Ld = max(Ld, math.sqrt(2.0) * abs(xte))
         proj = None
         if p.steer_delay_s > 0 and v > 0:            # 11 Dec: steer from where the car will be when it acts
             proj = project_pose((x, y, th), v, self.last_steer, p.steer_delay_s, self.L)
@@ -319,7 +352,8 @@ class Tracker:
             self.active_since = now
         speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
         return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
-                    xte=xte, heading_err=herr, Ld=Ld, target=(tx, ty), v_target=v_target, idx=k, active=active,
+                    xte=xte, heading_err=herr, Ld=Ld, Ld_base=Ld_base, kappa_ahead=kap, target=(tx, ty),
+                    v_target=v_target, idx=k, active=active,
                     amcl_age_eff=amcl_age, projected=None if proj is None else [round(q, 4) for q in proj])
 
     def log_events(self, reason, log, now=None):
@@ -610,11 +644,12 @@ def replay(folder, amcl_bag, path_csv, out_dir, params=None, no_refresh=False):
                     std_yaw_deg=math.degrees(math.sqrt(am[k, 6])), amcl_age=t - am[k, 0])
         car = float(np.interp(t, drv[:, 0], drv[:, 2])) if len(drv) else float('nan')
         rows.append((t - t0, pose[0], pose[1], pose[2], r['steer'], car, r['xte'], math.degrees(r['heading_err']),
-                     r['Ld'], int(r['publish']), r['reason'] or '', v))
+                     r['Ld'], int(r['publish']), r['reason'] or '', v, r['Ld_base'], r['kappa_ahead']))
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     with open(Path(out_dir) / 'pp_replay.csv', 'w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['t', 'x', 'y', 'yaw', 'pp_steer', 'car_steer', 'xte', 'heading_err_deg', 'Ld', 'publish', 'reason', 'v_meas'])
+        w.writerow(['t', 'x', 'y', 'yaw', 'pp_steer', 'car_steer', 'xte', 'heading_err_deg', 'Ld', 'publish', 'reason', 'v_meas',
+                    'Ld_base', 'kappa_ahead'])
         w.writerows(rows)
     a = np.array([r[:10] for r in rows], float)
     reasons, moving_reasons = {}, {}
@@ -668,8 +703,55 @@ def supervisor_fields(p):
                 limits=[float(p.max_steer_left_rad), -float(p.max_steer_right_rad)])
 
 
+def self_test_14dec(wheelbase):
+    """H1 lookahead_curv_k / H2 lookahead_min_from_xte: defaults = today's Ld and commands exactly"""
+    for bad in (dict(lookahead_curv_k=-0.1), dict(lookahead_curv_k=11.0), dict(lookahead_curv_k=float('nan')),
+                dict(lookahead_min_from_xte='yes')):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % (bad,))
+        except ValueError:
+            pass
+    S, R, ds = 4.0, 1.0, 0.05                          # oval with its curvature column (straights 0, bends 1 / R)
+    arc = np.arange(0.0, math.pi, ds / R)
+    st, back = np.arange(0.0, S, ds), np.arange(S, 0.0, -ds)
+    pts = ([(x, 0.0) for x in st] + [(S + R * math.sin(a), R - R * math.cos(a)) for a in arc] +
+           [(x, 2 * R) for x in back] + [(-R * math.sin(a), R + R * math.cos(a)) for a in arc])
+    kap = [0.0] * st.size + [1 / R] * arc.size + [0.0] * back.size + [1 / R] * arc.size
+    P = np.array(pts)
+    path = make_path(P[:, 0], P[:, 1], kappa=kap)
+    race = dict(lookahead_gain_s=0.8, lookahead_max_m=2.2)
+    poses = [((x, 0.03, 0.02), 1.6) for x in np.arange(0.2, 3.9, 0.1)] + [((S + 0.5, 0.15, 0.9), 1.2)]
+    base, zero, k1 = Tracker(path, race, wheelbase), Tracker(path, dict(race, lookahead_curv_k=0.0), wheelbase), \
+        Tracker(path, dict(race, lookahead_curv_k=1.0), wheelbase)
+    shorter = 0
+    for i, (pose, v) in enumerate(poses):
+        a, b, c = (t.step(pose, v, 0.05 * i) for t in (base, zero, k1))
+        assert a == b, (a, b)                                                     # k = 0: identical, every field
+        assert a['Ld'] == min(2.2, max(0.6, 0.3 + 0.8 * v))                      # = today's formula
+        if a['kappa_ahead'] == 0.0:
+            assert c['Ld'] == c['Ld_base'] == a['Ld'] and c['steer'] == a['steer']   # straight ahead: unchanged
+        else:
+            assert 0.6 <= c['Ld'] < c['Ld_base'] and abs(c['Ld'] - max(0.6, c['Ld_base'] / 2.0)) < 1e-12
+            shorter += 1
+    assert shorter >= 5, shorter
+    # H2: Ld >= sqrt(2) |xte| (needs a low lookahead_min_m to matter)
+    lo = dict(lookahead_base_m=0.1, lookahead_gain_s=0.0, lookahead_min_m=0.2, max_xte_m=0.5)
+    r0 = Tracker(path, lo, wheelbase).step((1.0, 0.3, 0.0), 0.5, 0.0)
+    r1 = Tracker(path, dict(lo, lookahead_min_from_xte=True), wheelbase).step((1.0, 0.3, 0.0), 0.5, 0.0)
+    assert abs(r0['Ld'] - 0.2) < 1e-12 and abs(r1['Ld'] - math.sqrt(2) * abs(r1['xte'])) < 1e-12 and r1['Ld'] > 0.4
+    r2 = Tracker(path, dict(race, lookahead_min_from_xte=True), wheelbase).step((1.0, 0.3, 0.0), 1.6, 0.0)
+    r3 = Tracker(path, race, wheelbase).step((1.0, 0.3, 0.0), 1.6, 0.0)
+    assert r2 == r3                                   # race settings: never binds (sqrt(2) x 0.3 < Ld 1.58)
+    print('PASS: 14 Dec lookahead_curv_k 0 (default) = today (every step field, Ld = clamp(0.3 + 0.8 v)); k 1: Ld '
+          'unchanged with a straight ahead, Ld_base / (1 + k kappa) >= min before / in the bend (%d poses); '
+          'lookahead_min_from_xte: Ld >= sqrt(2) |xte| with a low minimum, no change at the race settings; '
+          'bad values refused. publish_hz range (10, 50].' % shorter)
+
+
 def self_test():
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
+    self_test_14dec(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=2.01))

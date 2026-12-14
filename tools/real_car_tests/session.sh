@@ -629,6 +629,10 @@ wait_bag() {   # bag dir [max s] -> 0 once metadata.yaml exists and no `ros2 bag
     return 1
 }
 
+steer_judge_line() {   # run json -> "steering: drive->servo X ms, servo->yaw Td Y s tau Z s" (14 Dec I3, info only)
+    python3 tools/real_car_tests/steer_delay.py "$1" --stages --json "$2" 2> "$2.log" | sed -n 's/^  \(steering: .*\)$/\1/p' | tail -1
+}
+
 phase_judge() {
     local cur="${1:-}" run amcl verdicts=() out s
     run=$(ls -d "$EVID"/real_car_tests/*_armed 2>/dev/null | sort | tail -1)
@@ -667,6 +671,14 @@ ok=not m and x is not None and x['xte_max']<=0.15
 mv='XTE max %.3f m / RMS %.3f at speed (from %.1f s, v >= 0.9 x %.2f)' % (x['xte_max'], x['xte_rms'], x['from_s'], x['target_mps']) if x else 'never reached 0.9 x target speed'
 print('%s: %s (clean lap <= 0.15); whole run incl. the standing start: max %.3f / RMS %.3f; not published while moving %s; steering corr %s' % ('PASS' if ok else 'FAIL', mv, j['xte_max'], j['xte_rms'], m or 'none', j['steer_corr']))" "$out/pp_replay.json" 2>&1 | tail -1)
             verdicts+=("PP replay: $s")
+        fi
+        if [[ "$run" == *_auto_pp_* ]] && wait_bag "$run/bag" >/dev/null 2>&1; then
+            # 14 Dec I3: steering stages of the run (info, no verdict): PP command -> servo, servo -> yaw dead time + lag
+            local sdj="$EVID/session/steer_delay/$(basename "$run").json"
+            mkdir -p "$(dirname "$sdj")"
+            say "[steer] python3 tools/real_car_tests/steer_delay.py $run --stages --json $sdj"
+            s=$(steer_judge_line "$run" "$sdj")
+            verdicts+=("${s:-steering: steer_delay.py --stages gave no result (see $sdj.log)}")
         fi
         s=$(python3 -c "
 import csv,sys
@@ -867,6 +879,9 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( SESSION_EKF_INPUTS=cpp; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"slam:=false ekf_inputs:=cpp"* ]] || { echo "FAIL race dry run ekf_inputs: $out"; fail=1; }
     out=$( SESSION_EKF_INPUTS=bad; DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [ $? = 2 ] || { echo "FAIL map with a bad switch not refused"; fail=1; }
     [[ " $PKILL_LIST " == *" ekf_inputs_node "* ]] || { echo "FAIL PKILL_LIST ekf_inputs_node"; fail=1; }
+    # 14 Dec I3: the judge's steering line comes from steer_delay.py --stages (stubbed here: no bag)
+    out=$( python3() { printf 'steer delay: x\n  steering: drive->servo 31 ms, servo->yaw Td 0.08 s tau 0.15 s\n'; }; steer_judge_line /x "$t/sd.json" )
+    [ "$out" = "steering: drive->servo 31 ms, servo->yaw Td 0.08 s tau 0.15 s" ] || { echo "FAIL steer_judge_line: $out"; fail=1; }
     # 14 Dec B / D: imu_impl / guard_impl / mux_forward_on_arrival only when switched on; bad values refused
     [ "$(SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_MUX_FORWARD=1 SESSION_EKF_INPUTS=cpp; stack_switches)" = " ekf_inputs:=cpp imu_impl:=cpp guard_impl:=cpp mux_forward_on_arrival:=true" ] || { echo "FAIL B/D switches: $(SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_MUX_FORWARD=1; stack_switches)"; fail=1; }
     for bad in "SESSION_IMU_IMPL=c" "SESSION_GUARD_IMPL=numpy" "SESSION_MUX_FORWARD=yes"; do
@@ -919,7 +934,7 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     sleep 0.2; out=$( topic_tool_warning 2>&1 ); [[ "$out" == *"WARNING: ros2 topic hz / echo running"*"$fp3"* ]] || { echo "FAIL topic tool warning: $out"; fail=1; }
     kill $fp1 $fp2 $fp3; wait $fp1 $fp2 $fp3 2>/dev/null
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail

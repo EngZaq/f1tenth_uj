@@ -236,7 +236,13 @@ step_E8() {
     cat <<TXT
 Tomorrow (each switch only after its step above passed; the default of every switch = today's behaviour):
   SESSION_EKF_INPUTS=cpp SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=20 tools/real_car_tests/session.sh race 2.0 ~/f1tenth_hw_evidence/maps_<date>/final --profile
-  then terminal 2: tools/real_car_tests/session.sh run "<note>"   (followed by the H5 Pure Pursuit sequence)
+  then terminal 2: tools/real_car_tests/session.sh run "<note>"; session.sh stop + judge after each run.
+Pure Pursuit sequence (H5; race 2.0 --profile, F3 defaults gain 0.8 / max 2.2 on; SW = the switches above):
+  1) reference:     SW tools/real_car_tests/session.sh race 2.0 <map>/final --profile
+  2) gain 0.65:     SW SESSION_PP_ARGS="-p lookahead_gain_s:=0.65" tools/real_car_tests/session.sh race 2.0 <map>/final --profile
+  3) only if 2 weaves on the straights: gain 0.8 + curvature lookahead (H4: k 0.5 -> corner Ld ~1.0 m, straights ~1.7 m):
+                    SW SESSION_PP_ARGS="-p lookahead_curv_k:=0.5" tools/real_car_tests/session.sh race 2.0 <map>/final --profile
+  separate tries of each (one change at a time): SESSION_MUX_FORWARD=1, and -p publish_hz:=40 appended to SESSION_PP_ARGS
 Evidence of this check: $OUT
 TXT
 }
