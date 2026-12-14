@@ -6,16 +6,21 @@
 # (`session.sh brake 1.0 5`): without `session.sh run` nothing publishes a drive command. session.sh stop between
 # stacks. Steps only for the items finished on 14 Dec:
 #   E0  evidence: 12 / 13 Dec launch logs (old EKF input node), timesyncd journal, clock status now (F1)
+#   E1  IMU (B): 20 s still with imu_impl python, then 20 s with cpp (separate stacks, never both: shared I2C and
+#       soft reset), bag /imu/data_raw each; rate, period p99 / max, means / std per axis, |g|, CPU of each
 #   E2  EKF inputs C++ (A): rates, then kill -9 ekf_inputs_node -> respawn, CALIBRATION REUSED, input gap < 1 s
+#   E3  guard C++ (D): python and cpp guard on the same live /scan for 30 s (still target ahead): wall / thread CPU
+#       median / p99, identical verdicts. (The mux computes its guard only with a driver proposal on
+#       /exploration/drive, which this script never sends: the mux's own compute_ms / cpu_ms come from the first
+#       race run, /control/status.)
 #   E4  joystick (C): SESSION_JOY_COALESCE_MS 20 vs 1: controller check, /ps4/joy rate hands off / sticks moving,
 #       button events, monitor (= supervisor Joy path) CPU and joy_node CPU
 #   E5  PS4 link C++ (G): /ps4/hidraw_link 100 Hz, ~600 reports/s; controller off -> lost within 0.10 s + one tick
 #   E6  priorities (F2): nice of every process in session.sh RENICE_HIGH / RENICE_LOW
 #   E7  steering split: printed instructions only (manual, the script sends nothing)
 #   E8  summary + the commands for tomorrow
-# Not yet here: E1 (IMU C++, item B) and E3 (guard C++, item D) are added with those items.
 #
-#   cpp_stand_check.sh [E0 E2 E4 E5 E6 E7 E8]   default: all; stacks are started only for the steps that need them
+#   cpp_stand_check.sh [E0 E1 E2 E3 E4 E5 E6 E7 E8]   default: all; stacks start only for the steps needing them
 #   cpp_stand_check.sh --dry-run [steps]        print every command (session.sh lines via SESSION_DRY_RUN=1)
 #   cpp_stand_check.sh --self-test              no ROS: dry run of every step + the no-drive rules
 set -u
@@ -84,6 +89,26 @@ step_E0() {
     res E0 "printed (read it: any ekf_shadow_inputs Traceback / died, any timesyncd step, NTPSynchronized)"
 }
 
+# ------------------------------------------------------------------ E1
+step_E1() {   # impl (python | cpp): the stack with SESSION_IMU_IMPL=impl is up
+    local impl="$1" pat
+    say "E1: IMU $impl: keep the car STILL (gyro calibration ~7 s, then 20 s of samples)"
+    wait_log "BMI160 initialization complete" 40 || { res E1 "FAIL: IMU $impl not initialised in 40 s (see the launch log)"; return 1; }
+    [ "$impl" = cpp ] && pat='lib/f1tenth_imu_cpp/bmi160_node_cpp' || pat='lib/f1tenth_imu/bmi160_node'
+    if [ "$DRY" != 1 ]; then
+        timeout -s INT 23 ros2 bag record -o "$OUT/e1_${impl}_bag" /imu/data_raw > "$OUT/e1_${impl}_bag.log" 2>&1 &
+        proc_cpu "$pat" 20 > "$OUT/e1_${impl}_cpu.txt" &
+    fi
+    run $MON imu --seconds 20 --json "$OUT/e1_$impl.json"
+    wait
+    [ "$DRY" = 1 ] || echo "E1 $impl bmi160 CPU: $(cat "$OUT/e1_${impl}_cpu.txt") % of one core"
+}
+step_E1_compare() {
+    run $MON imu-compare "$OUT/e1_python.json" "$OUT/e1_cpp.json" \
+        && res E1 "PASS (cpp within 3 std of python, rate / period not worse; CPU python $(cat "$OUT/e1_python_cpu.txt" 2>/dev/null) % / cpp $(cat "$OUT/e1_cpp_cpu.txt" 2>/dev/null) %)" \
+        || res E1 "FAIL (table above)"
+}
+
 # ------------------------------------------------------------------ E2
 step_E2() {
     say "E2: EKF inputs C++ (ekf_inputs_node): rates, kill -9 -> respawn 0.5 s, CALIBRATION REUSED"
@@ -107,6 +132,12 @@ step_E2() {
     wait_log "CALIBRATION REUSED" 10 || { res E2 "FAIL: no 'CALIBRATION REUSED' after the respawn"; return; }
     [ "$DRY" = 1 ] || grep -h "CALIBRATION REUSED" "$(logdir)"/*.log | tail -1
     res E2 "PASS (rates, respawn, calibration reused; supervisor watchdog verdict printed above)"
+}
+
+# ------------------------------------------------------------------ E3
+step_E3() {
+    say "E3: guard python vs cpp on the same live /scan, 30 s, race 2.0 settings (travel 1.26 m); put a still box ~1 m ahead"
+    run $MON guard --seconds 30 --speed 2.0 --decel 2.2 && res E3 "PASS (identical, faster; numbers above)" || res E3 "FAIL (above)"
 }
 
 # ------------------------------------------------------------------ E4 / E5
@@ -201,10 +232,10 @@ TXT
 step_E8() {
     say "E8: summary"
     local s
-    for s in E0 E2 E4 E5 E6 E7; do [ -n "${RESULT[$s]:-}" ] && printf '  %-3s %s\n' "$s" "${RESULT[$s]}"; done
+    for s in E0 E1 E2 E3 E4 E5 E6 E7; do [ -n "${RESULT[$s]:-}" ] && printf '  %-3s %s\n' "$s" "${RESULT[$s]}"; done
     cat <<TXT
 Tomorrow (each switch only after its step above passed; the default of every switch = today's behaviour):
-  SESSION_EKF_INPUTS=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=20 tools/real_car_tests/session.sh race 2.0 ~/f1tenth_hw_evidence/maps_<date>/final --profile
+  SESSION_EKF_INPUTS=cpp SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=20 tools/real_car_tests/session.sh race 2.0 ~/f1tenth_hw_evidence/maps_<date>/final --profile
   then terminal 2: tools/real_car_tests/session.sh run "<note>"   (followed by the H5 Pure Pursuit sequence)
 Evidence of this check: $OUT
 TXT
@@ -217,8 +248,8 @@ main() {
         --self-test) self_test; exit $? ;;
         --dry-run) DRY=1; shift ;;
     esac
-    STEPS=("$@"); [ ${#STEPS[@]} -gt 0 ] || STEPS=(E0 E2 E4 E5 E6 E7 E8)
-    local s; for s in "${STEPS[@]}"; do case "$s" in E0|E2|E4|E5|E6|E7|E8) ;; *) die "unknown step $s (E0 E2 E4 E5 E6 E7 E8)" ;; esac; done
+    STEPS=("$@"); [ ${#STEPS[@]} -gt 0 ] || STEPS=(E0 E1 E2 E3 E4 E5 E6 E7 E8)
+    local s; for s in "${STEPS[@]}"; do case "$s" in E0|E1|E2|E3|E4|E5|E6|E7|E8) ;; *) die "unknown step $s (E0 E1 E2 E3 E4 E5 E6 E7 E8)" ;; esac; done
     OUT="$EVID/stand_check/$(date +%Y%m%d_%H%M%S)"
     [ "$DRY" = 1 ] && OUT=/tmp/stand_check_dry || mkdir -p "$OUT"
     if [ "$DRY" != 1 ]; then
@@ -229,15 +260,22 @@ main() {
     fi
     env_up
     want E0 && step_E0
-    if want E2 E4 E5 E6; then
-        stack_up SESSION_EKF_INPUTS=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=20 || { stack_down; die "stack did not start (above)"; }
+    if want E1; then   # E1 python first, alone (today's stack: every switch at its default)
+        stack_up SESSION_IMU_IMPL=python || { stack_down; die "stack (IMU python) did not start (above)"; }
+        step_E1 python
+        stack_down
+    fi
+    if want E1 E2 E3 E4 E5 E6; then
+        stack_up SESSION_EKF_INPUTS=cpp SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=20 || { stack_down; die "stack did not start (above)"; }
+        want E1 && { step_E1 cpp; step_E1_compare; }
         want E2 && step_E2
+        want E3 && step_E3
         want E4 && step_E4a
         want E5 && step_E5
         want E6 && step_E6
         stack_down
         if want E4; then
-            stack_up SESSION_EKF_INPUTS=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=1 || { stack_down; die "stack (coalesce 1) did not start"; }
+            stack_up SESSION_EKF_INPUTS=cpp SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_PS4_LINK=cpp SESSION_JOY_COALESCE_MS=1 || { stack_down; die "stack (coalesce 1) did not start"; }
             step_E4b
             stack_down
         fi
@@ -251,19 +289,25 @@ self_test() {
     local fail=0 out
     bash -n "$0" || { echo "FAIL syntax"; fail=1; }
     out=$(SESSION_EVIDENCE=/tmp/stand_selftest_ev bash "$0" --dry-run 2>&1)
-    for w in "E0: evidence" "E2: EKF inputs C++" "E4: joystick with SESSION_JOY_COALESCE_MS=20" \
+    for w in "E0: evidence" "E1: IMU python" "E1: IMU cpp" "stand_monitor.py imu-compare" "imu_impl:=cpp" "guard_impl:=cpp" \
+             "E3: guard python vs cpp" "E2: EKF inputs C++" "E4: joystick with SESSION_JOY_COALESCE_MS=20" \
              "E4: joystick with SESSION_JOY_COALESCE_MS=1" "E5: PS4 link C++" "E6: nice values" "E7: steering split" \
              "E8: summary" "ekf_inputs:=cpp" "-p coalesce_interval_ms:=20" "-p coalesce_interval_ms:=1" \
              "ps4_link_node" "stand_monitor.py ekf-report" "stand_monitor.py lost --link-source cpp"; do
         [[ "$out" == *"$w"* ]] || { echo "FAIL dry run lacks: $w"; fail=1; }
     done
-    [ "$(grep -c -- '-- session.sh stop' <<< "$out")" = 2 ] || { echo "FAIL: two stacks -> two session.sh stop"; fail=1; }
+    [ "$(grep -c -- '-- session.sh stop' <<< "$out")" = 3 ] || { echo "FAIL: three stacks -> three session.sh stop"; fail=1; }
+    # E1: never both IMU drivers at once: the python stack is stopped before the cpp stack starts
+    local first_stop cpp_stack
+    first_stop=$(grep -n -- '-- session.sh stop' <<< "$out" | head -1 | cut -d: -f1)
+    cpp_stack=$(grep -n -- '-- stack: .*SESSION_IMU_IMPL=cpp' <<< "$out" | head -1 | cut -d: -f1)
+    [ -n "$first_stop" ] && [ -n "$cpp_stack" ] && [ "$first_stop" -lt "$cpp_stack" ] || { echo "FAIL: IMU python stack not stopped before the cpp one"; fail=1; }
     # never a drive path: no runner / supervisor / session.sh run executed, no topic pub, no /commands or /drive topic
     local body; body=$(sed '/^self_test()/,$d' "$0" | grep -v '^\s*#')
     grep -nE '"\$SESSION" run|run_test\.py|auto_supervisor\.py|topic pub|/commands/|--topics /drive' <<< "$body" \
         && { echo "FAIL: a drive path in the script"; fail=1; }
     out=$(bash "$0" E9 2>&1); [[ "$out" == *"unknown step E9"* ]] || { echo "FAIL unknown step accepted"; fail=1; }
-    [ "$fail" = 0 ] && echo "PASS: cpp_stand_check.sh: dry run has E0 / E2 / E4 (coalesce 20 and 1) / E5 / E6 / E7 / E8, the brake stack with ekf_inputs:=cpp + ps4_link_node + coalesce, two stacks each followed by session.sh stop; no runner / supervisor / topic pub / /commands in the script; unknown step refused."
+    [ "$fail" = 0 ] && echo "PASS: cpp_stand_check.sh: dry run has E0 / E1 (python stack stopped before the cpp one) / E2 / E3 / E4 (coalesce 20 and 1) / E5 / E6 / E7 / E8, the brake stack with ekf_inputs / imu_impl / guard_impl cpp + ps4_link_node + coalesce, three stacks each followed by session.sh stop; no runner / supervisor / topic pub / /commands in the script; unknown step refused."
     return $fail
 }
 

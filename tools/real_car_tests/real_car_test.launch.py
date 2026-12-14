@@ -236,6 +236,40 @@ def ekf_degeneracy_args(txt):
     raise RuntimeError('ekf_degeneracy_mode must be true or false, got %r' % txt)
 
 
+GUARD_IMPLS = ('python', 'cpp')
+IMU_IMPLS = ('python', 'cpp')
+
+
+def guard_impl_params(txt):
+    """14 Dec: launch guard_impl python (default: nothing passed, the mux's numpy guard) | cpp = mux guard_impl:=cpp
+    (f1tenth_guard_cpp core, bit-identical; the mux refuses to start if the library is missing). -> mux '-p' list"""
+    t = str(txt).strip().lower()
+    if t in ('', 'python'):
+        return []
+    if t == 'cpp':
+        return ['-p', 'guard_impl:=cpp']
+    raise RuntimeError('guard_impl must be python or cpp, got %r' % txt)
+
+
+def mux_forward_params(txt):
+    """14 Dec: launch mux_forward_on_arrival false (default: nothing passed, 20 Hz timer only) | true = mux
+    forward_on_arrival:=true (a driver command runs the mux tick at once, at most 50 / s). -> mux '-p' list"""
+    t = str(txt).strip().lower()
+    if t in ('', 'false'):
+        return []
+    if t == 'true':
+        return ['-p', 'forward_on_arrival:=true']
+    raise RuntimeError('mux_forward_on_arrival must be true or false, got %r' % txt)
+
+
+def imu_impl_arg(txt):
+    """14 Dec: launch imu_impl python (default) | cpp -> the imu.launch.py argument"""
+    t = str(txt).strip().lower() or 'python'
+    if t not in IMU_IMPLS:
+        raise RuntimeError('imu_impl must be python or cpp, got %r' % txt)
+    return t
+
+
 EKF_INPUTS_IMPLS = ('python', 'cpp')
 EKF_INPUTS_RESPAWN_DELAY_S = 0.5
 
@@ -471,6 +505,36 @@ def self_test():
         raise AssertionError('slam no accepted')
     except RuntimeError:
         pass
+    # 14 Dec: guard_impl / mux_forward_on_arrival / imu_impl (defaults = nothing passed / python)
+    assert guard_impl_params('') == [] and guard_impl_params('python') == []
+    assert guard_impl_params(' CPP ') == ['-p', 'guard_impl:=cpp']
+    assert mux_forward_params('') == [] and mux_forward_params('false') == []
+    assert mux_forward_params('true') == ['-p', 'forward_on_arrival:=true']
+    assert imu_impl_arg('') == 'python' and imu_impl_arg('cpp') == 'cpp'
+    for bad in (lambda: guard_impl_params('numpy'), lambda: mux_forward_params('yes'), lambda: imu_impl_arg('c')):
+        try:
+            bad()
+            raise AssertionError('accepted')
+        except RuntimeError:
+            pass
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('imu_launch', os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), '..', '..', 'src', 'hardware', 'imu_driver', 'launch',
+        'imu.launch.py'))
+    il = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(il)
+    for impl, pkg, exe in (('', 'f1tenth_imu', 'bmi160_node'), ('python', 'f1tenth_imu', 'bmi160_node'),
+                           ('cpp', 'f1tenth_imu_cpp', 'bmi160_node_cpp')):
+        _, n = il.imu_node(impl)
+        assert (n.node_package, n.node_executable) == (pkg, exe), (impl, n.node_package, n.node_executable)
+    try:
+        il.imu_node('rust')
+        raise AssertionError('imu_impl rust accepted')
+    except RuntimeError:
+        pass
+    print('PASS: 14 Dec guard_impl python (default, not passed) / cpp -> mux guard_impl:=cpp; mux_forward_on_arrival '
+          'false (default, not passed) / true -> forward_on_arrival:=true; imu_impl python (f1tenth_imu bmi160_node, '
+          'default) / cpp (f1tenth_imu_cpp bmi160_node_cpp), node name bmi160 in both; other values refused.')
     print('PASS: slam true (default, live slam_toolbox) / false (no SLAM, race on a saved map), other values refused.')
     print('PASS: odom_source rf2o (RF2O TF) / ekf (RF2O without TF + C1 EKF with TF), other values refused;')
     print('      enable_autonomous_actuation true only with safety_mode autonomy.')
@@ -549,8 +613,12 @@ def generate_launch_description():
         return acts
     observation = OpaqueFunction(function=observation_actions)
 
-    imu = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(imu_share, 'launch', 'imu.launch.py')))
+    def imu_actions(context):
+        # 14 Dec: imu_impl python (default, the f1tenth_imu node as before) | cpp (f1tenth_imu_cpp)
+        return [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(imu_share, 'launch', 'imu.launch.py')),
+            launch_arguments={'imu_impl': imu_impl_arg(LaunchConfiguration('imu_impl').perform(context))}.items())]
+    imu = OpaqueFunction(function=imu_actions)
 
     # PROVISIONAL pose (vehicle_params.yaml imu.status); sole owner of this TF edge.
     imu_tf = Node(
@@ -631,7 +699,9 @@ def generate_launch_description():
                  '-p', 'auto_low_visibility_test:=%s' % lowvis] + cap_params + guard_speed_params(
                      LaunchConfiguration('guard_speed_dependent').perform(context)) + guard_decel_params(
                      LaunchConfiguration('guard_decel_mps2').perform(context),
-                     LaunchConfiguration('guard_speed_dependent').perform(context)) + [
+                     LaunchConfiguration('guard_speed_dependent').perform(context)) + guard_impl_params(
+                     LaunchConfiguration('guard_impl').perform(context)) + mux_forward_params(
+                     LaunchConfiguration('mux_forward_on_arrival').perform(context)) + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
                      LaunchConfiguration('max_steer_left_rad').perform(context),
@@ -676,6 +746,15 @@ def generate_launch_description():
         DeclareLaunchArgument('ekf_degeneracy_mode', default_value='false',
                               description='6 Dec: odom_source:=ekf only: true = ekf_shadow_inputs --degeneracy-mode '
                                           '(RF2O vx de-weighted in corridors). Default false = unchanged.'),
+        DeclareLaunchArgument('imu_impl', default_value='python',
+                              description='14 Dec: IMU driver python (f1tenth_imu bmi160_node, default) or cpp '
+                                          '(f1tenth_imu_cpp bmi160_node_cpp, same node name / topic / numbers).'),
+        DeclareLaunchArgument('guard_impl', default_value='python',
+                              description='14 Dec: mux swept-path guard core python (default, not passed) or cpp '
+                                          '(f1tenth_guard_cpp, bit-identical; mux refuses to start without it).'),
+        DeclareLaunchArgument('mux_forward_on_arrival', default_value='false',
+                              description='14 Dec: true = the mux ticks on each /exploration/drive arrival (at most '
+                                          '50 / s); false (default) = 20 Hz timer only.'),
         DeclareLaunchArgument('ekf_inputs', default_value='python',
                               description='14 Dec: odom_source:=ekf only: EKF input node python (default, '
                                           'ekf_shadow_inputs.py as before) or cpp (f1tenth_ekf_inputs ekf_inputs_node, '

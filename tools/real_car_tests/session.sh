@@ -117,17 +117,28 @@ brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line (
 }
 
 # 14 Dec: opt-in implementation switches of the launch, chosen by environment variables; the defaults are today's
-# behaviour. Always printed on the launch line. Validated before anything starts (check_switches).
+# behaviour. ekf_inputs always printed on the launch line. Validated before anything starts (check_switches).
 SESSION_EKF_INPUTS="${SESSION_EKF_INPUTS:-python}"     # python (ekf_shadow_inputs.py) | cpp (f1tenth_ekf_inputs)
 SESSION_PS4_LINK="${SESSION_PS4_LINK:-python}"         # python (LinkWatch thread) | cpp (ps4_link_node heartbeat)
+# 14 Dec (B / D): printed on the launch line only when not the default (the default lines stay as they were)
+SESSION_IMU_IMPL="${SESSION_IMU_IMPL:-python}"         # python (f1tenth_imu bmi160_node) | cpp (f1tenth_imu_cpp)
+SESSION_GUARD_IMPL="${SESSION_GUARD_IMPL:-python}"     # python (numpy guard) | cpp (f1tenth_guard_cpp, mux refuses w/o it)
+SESSION_MUX_FORWARD="${SESSION_MUX_FORWARD:-0}"        # 0 (20 Hz mux timer) | 1 (mux ticks on each driver command, <= 50/s)
 check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
     case "$SESSION_PS4_LINK" in python|cpp) ;; *) die "SESSION_PS4_LINK must be python or cpp, got '$SESSION_PS4_LINK'" ;; esac
+    case "$SESSION_IMU_IMPL" in python|cpp) ;; *) die "SESSION_IMU_IMPL must be python or cpp, got '$SESSION_IMU_IMPL'" ;; esac
+    case "$SESSION_GUARD_IMPL" in python|cpp) ;; *) die "SESSION_GUARD_IMPL must be python or cpp, got '$SESSION_GUARD_IMPL'" ;; esac
+    case "$SESSION_MUX_FORWARD" in 0|1) ;; *) die "SESSION_MUX_FORWARD must be 0 or 1, got '$SESSION_MUX_FORWARD'" ;; esac
     case "$SESSION_JOY_COALESCE_MS" in ''|*[!0-9]*) die "SESSION_JOY_COALESCE_MS must be an integer 1..20 ms, got '$SESSION_JOY_COALESCE_MS'" ;; esac
     [ "$SESSION_JOY_COALESCE_MS" -ge 1 ] && [ "$SESSION_JOY_COALESCE_MS" -le 20 ] || die "SESSION_JOY_COALESCE_MS must be 1..20 ms (autorepeat 50 Hz = 20 ms), got '$SESSION_JOY_COALESCE_MS'"
 }
 stack_switches() {   # -> the launch arguments of the switches (appended to every stack launch line)
-    echo " ekf_inputs:=$SESSION_EKF_INPUTS"
+    local sw=" ekf_inputs:=$SESSION_EKF_INPUTS"
+    [ "$SESSION_IMU_IMPL" = python ] || sw+=" imu_impl:=$SESSION_IMU_IMPL"
+    [ "$SESSION_GUARD_IMPL" = python ] || sw+=" guard_impl:=$SESSION_GUARD_IMPL"
+    [ "$SESSION_MUX_FORWARD" = 0 ] || sw+=" mux_forward_on_arrival:=true"
+    echo "$sw"
 }
 
 # 14 Dec (G2): ps4_link_node (C++ hidraw heartbeat, /ps4/hidraw_link) next to joy_node in every phase that starts
@@ -856,6 +867,13 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( SESSION_EKF_INPUTS=cpp; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"slam:=false ekf_inputs:=cpp"* ]] || { echo "FAIL race dry run ekf_inputs: $out"; fail=1; }
     out=$( SESSION_EKF_INPUTS=bad; DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [ $? = 2 ] || { echo "FAIL map with a bad switch not refused"; fail=1; }
     [[ " $PKILL_LIST " == *" ekf_inputs_node "* ]] || { echo "FAIL PKILL_LIST ekf_inputs_node"; fail=1; }
+    # 14 Dec B / D: imu_impl / guard_impl / mux_forward_on_arrival only when switched on; bad values refused
+    [ "$(SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_MUX_FORWARD=1 SESSION_EKF_INPUTS=cpp; stack_switches)" = " ekf_inputs:=cpp imu_impl:=cpp guard_impl:=cpp mux_forward_on_arrival:=true" ] || { echo "FAIL B/D switches: $(SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_MUX_FORWARD=1; stack_switches)"; fail=1; }
+    for bad in "SESSION_IMU_IMPL=c" "SESSION_GUARD_IMPL=numpy" "SESSION_MUX_FORWARD=yes"; do
+        out=$( eval "$bad"; check_switches 2>&1 ); [ $? = 2 ] && [[ "$out" == *"${bad%%=*} must be"* ]] || { echo "FAIL $bad accepted: $out"; fail=1; }
+    done
+    out=$( SESSION_IMU_IMPL=cpp SESSION_GUARD_IMPL=cpp SESSION_MUX_FORWARD=1; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"ekf_inputs:=python imu_impl:=cpp guard_impl:=cpp mux_forward_on_arrival:=true"* ]] || { echo "FAIL race dry run B/D switches"; fail=1; }
+    [[ " $PKILL_LIST " == *" bmi160 "* ]] && [[ "bmi160_node_cpp" =~ ${RENICE_HIGH[7]} ]] || { echo "FAIL bmi160_node_cpp not in PKILL_LIST / RENICE_HIGH"; fail=1; }
     # 14 Dec (G2): ps4_link_node next to joy_node in map / race / brake (print only: placeholder path); run lines
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[joy]"*"[ps4_link]"*"ps4_link_node --ros-args -p hidraw_path:=<hidraw"* ]] || { echo "FAIL race ps4_link line: $out"; fail=1; }
     out=$( DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [[ "$out" == *"[ps4_link]"* ]] || { echo "FAIL map ps4_link"; fail=1; }
@@ -901,7 +919,7 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     sleep 0.2; out=$( topic_tool_warning 2>&1 ); [[ "$out" == *"WARNING: ros2 topic hz / echo running"*"$fp3"* ]] || { echo "FAIL topic tool warning: $out"; fail=1; }
     kill $fp1 $fp2 $fp3; wait $fp1 $fp2 $fp3 2>/dev/null
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail

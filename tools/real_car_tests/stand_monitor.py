@@ -14,6 +14,12 @@ ARMED), run_test.Ps4Pad + ps4_link_setup (LinkWatch / RosLinkWatch) + ps4_contro
   stand_monitor.py lost   --link-source python|cpp              user turns the controller off: first problem at the
                                                                 supervisor tick (50 Hz) vs the last hidraw report;
                                                                 then on again: link back
+  stand_monitor.py imu    --seconds S --json F                  /imu/data_raw: rate, period p99 / max, gyro / accel
+                                                                mean + std per axis, |g| (E1, one IMU impl at a time)
+  stand_monitor.py imu-compare PY.json CPP.json                 E1 verdict: means within 3 std of the python run,
+                                                                rate / period not worse
+  stand_monitor.py guard  --seconds S [--speed V --decel D]      E3: swept_path_guard python AND cpp on the same live
+                                                                /scan (steer 0): wall / thread-CPU ms, identical?
   stand_monitor.py --self-test
 """
 import argparse
@@ -27,6 +33,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[2] / 'src' / 'f1tenth_bringup' / 'scripts'))   # E3 guard
 import params as vp  # noqa: E402
 import run_test as rt  # noqa: E402
 import auto_supervisor as sup  # noqa: E402
@@ -198,6 +205,142 @@ def cmd_ekf_report(a):
     return 0 if ok else 1
 
 
+def p99(x):
+    return x[min(len(x) - 1, int(math.ceil(0.99 * len(x))) - 1)]
+
+
+def imu_stats(samples, arrivals):
+    """samples = [(ax, ay, az, gx, gy, gz)], arrivals = monotonic times -> dict (pure)"""
+    st = gap_stats(arrivals)
+    cols = list(zip(*samples)) if samples else [[]] * 6
+    mean = [statistics.fmean(c) if c else None for c in cols]
+    std = [statistics.pstdev(c) if len(c) > 1 else None for c in cols]
+    g = [math.sqrt(a * a + b * b + c * c) for a, b, c, *_ in samples]
+    return dict(n=len(samples), rate_hz=st['rate_hz'], p99_ms=st['p99_ms'], max_ms=st['max_ms'],
+                mean=mean, std=std, g_mean=statistics.fmean(g) if g else None)
+
+
+def imu_compare(py, cpp):
+    """E1 rule: each gyro / accel mean of cpp within 3 std (python run) of the python mean (std floor: one LSB, so a
+    quantised still axis with std 0 is not impossible), |g| as well; rate >= 0.97 x python, p99 / max period not
+    worse than python + 2 ms. -> (ok, lines)"""
+    lsb = [1 / 8192.0 * 9.80665] * 3 + [math.radians(1 / 32.8)] * 3
+    names = ['ax', 'ay', 'az', 'gx', 'gy', 'gz']
+    ok, lines = True, []
+    for i, n in enumerate(names):
+        tol = 3 * max(py['std'][i] or 0.0, lsb[i])
+        d = abs(cpp['mean'][i] - py['mean'][i])
+        good = d <= tol
+        ok &= good
+        lines.append('  %-3s python %+.5f (std %.5f)  cpp %+.5f (std %.5f)  |diff| %.5f <= %.5f %s' % (
+            n, py['mean'][i], py['std'][i] or 0, cpp['mean'][i], cpp['std'][i] or 0, d, tol, 'ok' if good else 'NO'))
+    tol_g = 3 * max(py['std'][2] or 0.0, lsb[2])
+    good = abs(cpp['g_mean'] - py['g_mean']) <= tol_g
+    ok &= good
+    lines.append('  |g| python %.4f cpp %.4f %s' % (py['g_mean'], cpp['g_mean'], 'ok' if good else 'NO'))
+    for k, worse in (('rate_hz', cpp['rate_hz'] < 0.97 * py['rate_hz']), ('p99_ms', cpp['p99_ms'] > py['p99_ms'] + 2),
+                     ('max_ms', cpp['max_ms'] > py['max_ms'] + 2)):
+        ok &= not worse
+        lines.append('  %-8s python %7.2f cpp %7.2f %s' % (k, py[k], cpp[k], 'NO (worse)' if worse else 'ok'))
+    return ok, lines
+
+
+def cmd_imu(a):
+    def factory():
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import Imu
+
+        class Mon(Node):
+            def __init__(self):
+                super().__init__('stand_monitor_imu')
+                self.lock, self.s, self.t = threading.Lock(), [], []
+                self.create_subscription(Imu, '/imu/data_raw', self.on, qos_profile_sensor_data)
+
+            def on(self, m):
+                with self.lock:
+                    self.t.append(time.monotonic())
+                    self.s.append((m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z,
+                                   m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z))
+        return Mon()
+    with rt.RosSession(factory) as node:
+        time.sleep(a.seconds)
+        with node.lock:
+            r = imu_stats(list(node.s), list(node.t))
+    Path(a.json).write_text(json.dumps(r))
+    say('E1 /imu/data_raw: n %d, %.1f Hz, period p99 %s ms max %s ms, |g| %s' % (
+        r['n'], r['rate_hz'], r['p99_ms'], r['max_ms'], r['g_mean']))
+    return 0 if r['n'] > 0 else 1
+
+
+def cmd_imu_compare(a):
+    py, cpp = (json.loads(Path(f).read_text()) for f in (a.py, a.cpp))
+    if not py['n'] or not cpp['n']:
+        say('FAIL: E1 no IMU samples (python %d, cpp %d)' % (py['n'], cpp['n']))
+        return 1
+    ok, lines = imu_compare(py, cpp)
+    for line in lines:
+        say(line)
+    say('%s: E1 IMU cpp vs python (means within 3 std, rate / period not worse)' % ('PASS' if ok else 'FAIL'))
+    return 0 if ok else 1
+
+
+def cmd_guard(a):
+    import physical_path_guard as g
+    from physical_drive_mux import guard_travel_args
+    g.load_cpp_guard()
+    kw = guard_travel_args(True, a.speed, a.decel)
+
+    def factory():
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import LaserScan
+
+        class Mon(Node):
+            def __init__(self):
+                super().__init__('stand_monitor_guard')
+                self.lock, self.scan, self.seq = threading.Lock(), None, 0
+                self.create_subscription(LaserScan, '/scan', self.on, qos_profile_sensor_data)
+
+            def on(self, m):
+                with self.lock:
+                    self.scan, self.seq = m, self.seq + 1
+        return Mon()
+    res = {'python': ([], []), 'cpp': ([], [])}
+    same = diff = 0
+    with rt.RosSession(factory) as node:
+        t_end, last = time.monotonic() + a.seconds, 0
+        while time.monotonic() < t_end:
+            with node.lock:
+                scan, seq = node.scan, node.seq
+            if scan is None or seq == last:
+                time.sleep(0.005)
+                continue
+            last = seq
+            out = {}
+            for impl in ('python', 'cpp'):
+                w0, c0 = time.perf_counter(), time.thread_time()
+                out[impl] = g.swept_path_guard(scan, a.speed, 0.0, impl=impl, **kw)
+                res[impl][1].append((time.thread_time() - c0) * 1e3)
+                res[impl][0].append((time.perf_counter() - w0) * 1e3)
+            same += out['python'] == out['cpp']
+            diff += out['python'] != out['cpp']
+    say('E3 guard on live /scan, %.1f m/s (travel %.2f m), %d scans, both impls on each scan:' % (
+        a.speed, kw['lookahead_travel_m'], same + diff))
+    q = {}
+    for impl, (w, c) in res.items():
+        if not w:
+            say('FAIL: E3 no /scan')
+            return 1
+        w, c = sorted(w), sorted(c)
+        q[impl] = (statistics.median(w), p99(w), statistics.median(c), p99(c))
+        say('  %-6s wall median %.2f ms p99 %.2f ms | thread CPU median %.2f ms p99 %.2f ms' % ((impl,) + q[impl]))
+    ok = diff == 0 and q['cpp'][0] < q['python'][0] and q['cpp'][2] < q['python'][2]
+    say('%s: E3 cpp identical on every live scan (%d differ) and faster (median wall / CPU)' % (
+        'PASS' if ok else 'FAIL', diff))
+    return 0 if ok else 1
+
+
 def ps4_session(link_source):
     cfg = vp.load_ps4()
 
@@ -355,9 +498,19 @@ def self_test():
             continue
         raise AssertionError(bad)
     check_topics(EKF_TOPICS + ['/ps4/joy', rt.PS4_LINK_TOPIC])
+    # E1 rule: identical runs pass; a 4-std offset in gz fails; a slower rate fails
+    smp = [(0.1, 0.2, 9.8 + 0.01 * (i % 3), 0.001 * (i % 5), 0.0, 0.0) for i in range(200)]
+    st = imu_stats(smp, [i * 0.01 for i in range(200)])
+    assert imu_compare(st, st)[0] and abs(st['rate_hz'] - 100.0) < 1e-6
+    lsb_gz = 4 * math.radians(1 / 32.8)
+    off = imu_stats([s_[:5] + (s_[5] + lsb_gz,) for s_ in smp], [i * 0.01 for i in range(200)])
+    assert not imu_compare(st, off)[0]
+    slow = imu_stats(smp, [i * 0.012 for i in range(200)])
+    assert not imu_compare(st, slow)[0]
     src = Path(__file__).read_text()
     assert 'create_publisher' not in src.replace("'create_publisher' not in", ''), 'stand_monitor must not publish'
-    print('PASS: stand_monitor: ekf_report (0.57 s hole -> watchdog trip "no /ekf/odom", rate back in 1.0-1.7 s; '
+    print('PASS: stand_monitor: E1 IMU rule (same run passes; 4 LSB gz offset / 83 Hz fail),')
+    print('      ekf_report (0.57 s hole -> watchdog trip "no /ekf/odom", rate back in 1.0-1.7 s; '
           'no hole -> no trip), gap stats, /drive and /commands/* refused, no publisher in the file.')
     return 0
 
@@ -376,6 +529,16 @@ def main():
     p = sp.add_parser('ekf-report')
     p.add_argument('file')
     p.add_argument('--kill-wall', type=float, required=True)
+    p = sp.add_parser('imu')
+    p.add_argument('--seconds', type=float, default=20.0)
+    p.add_argument('--json', required=True)
+    p = sp.add_parser('imu-compare')
+    p.add_argument('py')
+    p.add_argument('cpp')
+    p = sp.add_parser('guard')
+    p.add_argument('--seconds', type=float, default=30.0)
+    p.add_argument('--speed', type=float, default=2.0)
+    p.add_argument('--decel', type=float, default=2.2)
     for name in ('ps4', 'lost'):
         p = sp.add_parser(name)
         p.add_argument('--link-source', choices=rt.PS4_LINK_SOURCES, default='python')
@@ -389,7 +552,8 @@ def main():
     a = ap.parse_args()
     if a.self_test:
         return self_test()
-    fn = {'rates': cmd_rates, 'ekf': cmd_ekf, 'ekf-report': cmd_ekf_report, 'ps4': cmd_ps4, 'lost': cmd_lost}.get(a.cmd)
+    fn = {'rates': cmd_rates, 'ekf': cmd_ekf, 'ekf-report': cmd_ekf_report, 'ps4': cmd_ps4, 'lost': cmd_lost,
+          'imu': cmd_imu, 'imu-compare': cmd_imu_compare, 'guard': cmd_guard}.get(a.cmd)
     if fn is None:
         ap.print_help()
         return 2
