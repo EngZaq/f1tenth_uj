@@ -157,9 +157,11 @@ wall_driver_cmd() {   # speed -> the 6 Dec wall driver (153820 / 154502 driver_p
 amcl_cmd() {   # map_yaml -> AMCL shadow (tuned, seed 0,0,0, std 0.10 m / 5 deg, recorded)
     echo "ros2 launch $REPO/tools/real_car_tests/amcl_shadow.launch.py config:=tuned_20261205 map_yaml:=$1 init_x:=0.0 init_y:=0.0 init_yaw:=0.0 init_xy_std:=0.10 init_yaw_std_deg:=5.0 record:=$EVID/real_car_tests/\$(date +%Y%m%d_%H%M%S)_amcl_shadow"
 }
+PP_RACE_DEFAULTS="-p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2"   # 14 Dec (F3): Moatasem 13 Dec, every race
 pp_cmd() {   # path_csv speed [profile] -> Pure Pursuit (no max_amcl_age_s override: 10 Dec start fix); 11 Dec
-             # profile: speed_profile:=true v_max_mps:=<speed>, a_lat_mps2 the driver's own (1.5)
-    echo "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=$1 -p speed_mps:=$2${3:+ -p speed_profile:=true -p v_max_mps:=$2}${SESSION_PP_ARGS:+ $SESSION_PP_ARGS}"
+             # profile: speed_profile:=true v_max_mps:=<speed>, a_lat_mps2 the driver's own (1.5); 14 Dec: the race
+             # lookahead defaults, then SESSION_PP_ARGS (later -p wins, so it can override them)
+    echo "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=$1 -p speed_mps:=$2${3:+ -p speed_profile:=true -p v_max_mps:=$2} $PP_RACE_DEFAULTS${SESSION_PP_ARGS:+ $SESSION_PP_ARGS}"
 }
 map_pub_cmd() {   # map_yaml -> the saved map on /map every 2 s (race without live SLAM; the mux's MAP_TTL is 8 s)
     echo "python3 tools/real_car_tests/map_republisher.py --ros-args -p map_yaml:=$1"
@@ -243,6 +245,87 @@ power_gate() {   # phase -> 13 Dec: refuse unless 25 W + jetson_clocks (map, rac
     say "[power] 25 W + jetson_clocks (read-only: nvpmodel -q, all $POWER_CORES CPU cores scaling_min_freq = scaling_max_freq, GPU devfreq min = max)"
     if [ "$DRY" = 1 ]; then echo "  (print only: not checked)"; return 0; fi
     power_check || die "$1 needs 25 W and jetson_clocks (reset at every boot; a battery change is a boot): $POWER_FIX"
+}
+
+# ------------------------------------------------------------------ 14 Dec (F1): clock policy
+# 13 Dec 150706 t = 51.8 s: the wall clock stepped +0.433 s (systemd-timesyncd steps offsets > 0.4 s at its first
+# sync) and every ROS stamp jumped. Synchronized: leave NTP on (later corrections are small and slewed). Not
+# synchronized with NTP on: turn NTP off for the session (sudo asks, like nvpmodel), marker file; session.sh stop
+# turns it back on only if that marker exists. The policy is written to $STATE_DIR/clock.json (run_info.json clock).
+TIMEDATECTL="${SESSION_TIMEDATECTL:-timedatectl}"
+SUDO="${SESSION_SUDO:-sudo}"
+clock_policy() {
+    local sync ntp pol marker="$STATE_DIR/ntp_disabled_by_session"
+    say "[clock] $TIMEDATECTL show -p NTPSynchronized --value; $TIMEDATECTL show -p NTP --value"
+    if [ "$DRY" = 1 ]; then echo "  (print only: not checked; synchronized -> NTP left on; not synchronized + NTP on -> sudo timedatectl set-ntp false, back on at session.sh stop)"; return 0; fi
+    sync=$($TIMEDATECTL show -p NTPSynchronized --value 2>/dev/null)
+    ntp=$($TIMEDATECTL show -p NTP --value 2>/dev/null)
+    if [ "$sync" = yes ]; then
+        pol=ntp_on_synchronized_slewing; echo "clock: NTP synchronized, slewing only"
+    elif [ "$ntp" = yes ]; then
+        echo "clock: NOT synchronized and NTP on: a first sync could step the clock mid-run (13 Dec: +0.433 s, every ROS stamp jumped)."
+        echo "  -> NTP off for this session: $SUDO timedatectl set-ntp false (session.sh stop turns it back on)"
+        if $SUDO $TIMEDATECTL set-ntp false; then
+            : > "$marker"; pol=ntp_off_by_session
+        else
+            echo "  set-ntp false FAILED (continuing): run it by hand: sudo timedatectl set-ntp false"; pol=ntp_on_unsynchronized_set_ntp_failed
+        fi
+    else
+        pol=ntp_off_unsynchronized_left; echo "clock: not synchronized, NTP already off (no sync can step it); left as is"
+    fi
+    printf '{"ntp_synchronized": "%s", "ntp_on": "%s", "policy": "%s", "set_at": "%s"}\n' "${sync:-unknown}" "${ntp:-unknown}" "$pol" "$(date +%Y%m%d_%H%M%S)" > "$STATE_DIR/clock.json"
+}
+clock_restore() {   # session.sh stop: NTP back on only if this session turned it off
+    local marker="$STATE_DIR/ntp_disabled_by_session"
+    [ -f "$marker" ] || return 0
+    say "[clock] $SUDO timedatectl set-ntp true   (turned off by session.sh at the phase start)"
+    [ "$DRY" = 1 ] && return 0
+    if $SUDO $TIMEDATECTL set-ntp true; then rm -f "$marker"; else echo "  set-ntp true FAILED: run it by hand: sudo timedatectl set-ntp true"; fi
+}
+
+# ------------------------------------------------------------------ 14 Dec (F2): CPU priorities
+# After the phase's components are up: nice -5 for the control / estimation chain, +10 for recorders and monitors.
+# Every thread of a process (renice -p acts on one thread on Linux). Negative nice needs sudo (asks); without it the
+# exact command is printed and the phase goes on. Never chrt / real-time. SESSION_RENICE=0: off.
+SESSION_RENICE="${SESSION_RENICE:-1}"
+RENICE_HIGH=('physical_drive_mux\.py' 'vesc_driver_node' 'robot_localization/ekf_node' 'ekf_inputs_node' 'ekf_shadow_inputs\.py' 'rf2o_laser_odometry_node' 'nav2_amcl/amcl' 'bmi160_node' 'ps4_link_node' 'pure_pursuit_driver\.py')
+RENICE_LOW=('ros2 bag record' 'odom_consistency_monitor\.py' 'map_republisher\.py' '__node:=ftg_shadow')
+pids_for() {   # pgrep -f pattern -> pids, without shells / tmux / sudo wrappers whose command line only names it
+    local p c
+    for p in $(pgrep -f -- "$1" 2>/dev/null); do
+        [ "$p" = "$$" ] && continue
+        c=$(ps -o comm= -p "$p" 2>/dev/null) || continue
+        case "$c" in bash|sh|dash|tmux*|timeout|sudo|pgrep|ps|nice|setsid) continue ;; esac
+        echo "$p"
+    done
+}
+renice_one() {   # nice pattern...
+    local n="$1" pat p tids cmd; shift
+    for pat in "$@"; do
+        for p in $(pids_for "$pat"); do
+            tids=$(ls /proc/"$p"/task 2>/dev/null | tr '\n' ' ')
+            [ -n "$tids" ] || continue
+            if [ "$n" -lt 0 ]; then cmd="$SUDO renice -n $n -p $tids"; else cmd="renice -n $n -p $tids"; fi
+            if $cmd >/dev/null 2>&1; then
+                echo "  nice $(ps -o ni= -p "$p" | tr -d ' ') pid $p ($pat): $(ps -o args= -p "$p" | cut -c1-90)"
+            else
+                echo "  NOT reniced pid $p ($pat): run by hand: sudo renice -n $n -p $tids"
+            fi
+        done
+    done
+}
+renice_stack() {   # [low] -> renice the running components (low = only the +10 list: recorders started later)
+    [ "$SESSION_RENICE" = 0 ] && { echo "[renice] off (SESSION_RENICE=0)"; return 0; }
+    say "[renice] -5: ${RENICE_HIGH[*]} | +10: ${RENICE_LOW[*]}  (all threads; sudo for -5; never chrt)"
+    [ "$DRY" = 1 ] && return 0
+    [ "${1:-}" = low ] || renice_one -5 "${RENICE_HIGH[@]}"
+    renice_one 10 "${RENICE_LOW[@]}"
+}
+topic_tool_warning() {   # 14 Dec: ros2 topic hz / echo cost CPU on the Jetson during a race
+    local p
+    p=$(pgrep -f -- 'ros2 topic (hz|echo)' 2>/dev/null | while read -r x; do [ "$x" = "$$" ] || ps -o pid=,args= -p "$x"; done)
+    [ -n "$p" ] && printf '\033[33mWARNING: ros2 topic hz / echo running (CPU on the Jetson; quit them before the race):\n%s\033[0m\n' "$p"
+    return 0
 }
 
 newest_map_dir() {   # -> newest .../maps_*/final that holds clean/map_clean.yaml and path/path_*.csv
@@ -338,6 +421,7 @@ do_stop() {
     fi
     check_side_bags
     do_clean
+    clock_restore
 }
 
 check_side_bags() {   # 13 Dec: the ftg_shadow (and ekf_inputs) bags of this phase's runs, now that their recorders stop
@@ -364,6 +448,7 @@ phase_map() {
     check_switches
     power_gate map
     find_ps4_hidraw
+    clock_policy
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
     start launch "$(auto_launch_cmd "$v")$(stack_switches)"
@@ -373,6 +458,7 @@ phase_map() {
     start odom_monitor "$(odom_monitor_cmd)"
     start wall_driver "$(wall_driver_cmd "$v")"
     save_state "PHASE=map" "SPEED=$v" "DRIVER=reactive" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK"
+    renice_stack
     say "terminal 2: session.sh run \"<note>\"   (= auto_supervisor.py --driver reactive; it records the bag build_map.sh needs)"
     echo "After the lap: q in terminal 2, then session.sh stop. Laptop: tools/real_car_tests/build_map.sh <run folder name>"
 }
@@ -396,8 +482,10 @@ phase_race() {
     path=$(ls -t "$md"/path/path_*.csv 2>/dev/null | head -1)
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
     check_switches
+    topic_tool_warning
     power_gate race
     find_ps4_hidraw
+    clock_policy
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
     say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$v" = 2.0 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
     begin_phase "race_v$v"
@@ -418,6 +506,7 @@ phase_race() {
     start amcl "$(amcl_cmd "$map")"
     start pp "$(pp_cmd "$path" "$v" $prof)"
     save_state "PHASE=race" "SPEED=$v" "DRIVER=pure_pursuit" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK"
+    renice_stack
     if [ "$DRY" != 1 ]; then
         sleep 6
         echo "== PP status before arming (want source amcl+odom, std_xy <= 0.10, reason null):"
@@ -472,6 +561,7 @@ phase_brake() {
     check_switches
     power_gate brake
     find_ps4_hidraw
+    clock_policy
     begin_phase "brake_v${v}_${a}A"
     start launch "$(brake_launch_cmd "$v" "$a")$(stack_switches)"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
@@ -483,6 +573,7 @@ phase_brake() {
     start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
     save_state "PHASE=brake" "SPEED=$v" "CURRENT=$a" "RAMP=$ramp" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK"
+    renice_stack
     say "terminal 2: session.sh run   (= run_test.py --test teleop_ps4 --speed $v --fast${ramp:+ --ramp-accel $ramp})"
 }
 
@@ -669,8 +760,9 @@ self_test() {
     want="$(auto_launch_cmd 1.0) slam:=false"
     [ "$(auto_launch_cmd 1.0 noslam)" = "$want" ] || { echo "FAIL race launch noslam"; fail=1; }
     [ "$(map_pub_cmd /m/map_clean.yaml)" = "python3 tools/real_car_tests/map_republisher.py --ros-args -p map_yaml:=/m/map_clean.yaml" ] || { echo "FAIL map_pub_cmd"; fail=1; }
-    [ "$(pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7" ] || { echo "FAIL pp_cmd plain"; fail=1; }
-    [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0" ] || { echo "FAIL pp_cmd profile"; fail=1; }
+    [ "$(pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd plain: $(pp_cmd /x.csv 0.7)"; fail=1; }
+    [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd profile"; fail=1; }
+    [ "$(SESSION_PP_ARGS='-p lookahead_gain_s:=0.65'; pp_cmd /x.csv 2.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p lookahead_gain_s:=0.65" ] || { echo "FAIL pp_cmd SESSION_PP_ARGS after the defaults"; fail=1; }
     want="nice -n 10 python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=0.3 -p ftg_unknown_speed_mps:=0.2 -p compute_on_scan:=false -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
     [ "$(ftg_cmd 0.3)" = "$want" ] || { echo "FAIL ftg_cmd 0.3"; echo " got  $(ftg_cmd 0.3)"; fail=1; }
     [[ "$(ftg_cmd 0.5)" == *"-p speed_mps:=0.5 -p ftg_unknown_speed_mps:=0.5 "* ]] || { echo "FAIL ftg 0.5 cap"; fail=1; }
@@ -781,8 +873,35 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[joy]"*"coalesce_interval_ms:=20"* ]] || { echo "FAIL race joy line"; fail=1; }
     for c in 0 21 x ""; do out=$( SESSION_JOY_COALESCE_MS="$c"; check_switches 2>&1 ); [ $? = 2 ] || { echo "FAIL SESSION_JOY_COALESCE_MS '$c' accepted"; fail=1; }; done
     ( SESSION_JOY_COALESCE_MS=1; check_switches ) || { echo "FAIL SESSION_JOY_COALESCE_MS 1 refused"; fail=1; }
+    # F1 clock: fake timedatectl / sudo; synchronized -> left on; not synchronized + NTP on -> set-ntp false + marker,
+    # stop restores; NTP already off -> left; clock.json written
+    printf '#!/bin/sh\ncase "$*" in *NTPSynchronized*) cat %s/sync ;; *"-p NTP "*) cat %s/ntp ;; *set-ntp*) echo "$*" >> %s/setntp.log ;; esac\n' "$t" "$t" "$t" > "$t/tdc"; chmod +x "$t/tdc"
+    printf '#!/bin/sh\necho "sudo $*" >> %s/sudo.log\n"$@"\n' "$t" > "$t/fsudo"; chmod +x "$t/fsudo"
+    echo yes > "$t/sync"; echo yes > "$t/ntp"
+    out=$( DRY=0; STATE_DIR="$t"; TIMEDATECTL="$t/tdc"; SUDO="$t/fsudo"; clock_policy 2>&1 ); [[ "$out" == *"clock: NTP synchronized, slewing only"* && ! -f "$t/ntp_disabled_by_session" && ! -f "$t/sudo.log" ]] || { echo "FAIL clock synchronized: $out"; fail=1; }
+    grep -q '"policy": "ntp_on_synchronized_slewing"' "$t/clock.json" || { echo "FAIL clock.json synchronized: $(cat "$t/clock.json")"; fail=1; }
+    echo no > "$t/sync"
+    out=$( DRY=0; STATE_DIR="$t"; TIMEDATECTL="$t/tdc"; SUDO="$t/fsudo"; clock_policy 2>&1 ); [[ "$out" == *"NOT synchronized and NTP on"*"set-ntp false"* && -f "$t/ntp_disabled_by_session" ]] || { echo "FAIL clock not synchronized: $out"; fail=1; }
+    grep -q "set-ntp false" "$t/setntp.log" && grep -q '"policy": "ntp_off_by_session"' "$t/clock.json" || { echo "FAIL set-ntp false / clock.json"; fail=1; }
+    out=$( DRY=0; STATE_DIR="$t"; TIMEDATECTL="$t/tdc"; SUDO="$t/fsudo"; clock_restore 2>&1 ); grep -q "set-ntp true" "$t/setntp.log" && [ ! -f "$t/ntp_disabled_by_session" ] || { echo "FAIL clock restore: $out"; fail=1; }
+    : > "$t/setntp.log"; out=$( DRY=0; STATE_DIR="$t"; TIMEDATECTL="$t/tdc"; SUDO="$t/fsudo"; clock_restore 2>&1 ); [ ! -s "$t/setntp.log" ] || { echo "FAIL clock restore without marker touched NTP"; fail=1; }
+    echo no > "$t/ntp"; rm -f "$t/sudo.log"
+    out=$( DRY=0; STATE_DIR="$t"; TIMEDATECTL="$t/tdc"; SUDO="$t/fsudo"; clock_policy 2>&1 ); [[ "$out" == *"NTP already off"* && ! -f "$t/sudo.log" ]] || { echo "FAIL clock NTP off: $out"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[clock]"*"(print only: not checked"* && "$out" == *"[renice]"* && "$out" == *"lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2"* ]] || { echo "FAIL race dry run clock / renice / PP defaults: $out"; fail=1; }
+    # F2 renice: fake processes by name; +10 applied without sudo; -5 with a failing sudo -> exact command printed
+    bash -c "exec -a 'python3 -u tools/real_car_tests/map_republisher.py --ros-args' sleep 30" & local fp1=$!
+    bash -c "exec -a 'python3 -u /x/physical_drive_mux.py --ros-args' sleep 30" & local fp2=$!
+    sleep 0.3
+    printf '#!/bin/sh\nexit 1\n' > "$t/nosudo"; chmod +x "$t/nosudo"
+    out=$( DRY=0; SUDO="$t/nosudo"; renice_stack 2>&1 )
+    [[ "$out" == *"nice 10 pid $fp1"* && "$out" == *"NOT reniced pid $fp2 (physical_drive_mux\.py): run by hand: sudo renice -n -5 -p $fp2"* ]] || { echo "FAIL renice: $out"; fail=1; }
+    [ "$(ps -o ni= -p $fp1 | tr -d ' ')" = 10 ] && [ "$(ps -o ni= -p $fp2 | tr -d ' ')" = 0 ] || { echo "FAIL renice values"; fail=1; }
+    out=$( SESSION_RENICE=0; renice_stack 2>&1 ); [[ "$out" == *"off (SESSION_RENICE=0)"* ]] || { echo "FAIL renice off"; fail=1; }
+    bash -c "exec -a 'ros2 topic hz /scan' sleep 30" & local fp3=$!
+    sleep 0.2; out=$( topic_tool_warning 2>&1 ); [[ "$out" == *"WARNING: ros2 topic hz / echo running"*"$fp3"* ]] || { echo "FAIL topic tool warning: $out"; fail=1; }
+    kill $fp1 $fp2 $fp3; wait $fp1 $fp2 $fp3 2>/dev/null
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20)."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail
@@ -803,7 +922,10 @@ case "$cmd" in
     brake) [ "$DRY" = 1 ] || env_up; phase_brake "$@" ;;
     ftg-shadow) [ "$DRY" = 1 ] || env_up; phase_ftg_shadow "$@" ;;
     run) env_up; [ -f "$STATE" ] || die "no phase running (session.sh map|race|brake first)"
-         c=$(run_cmd "${1:-}"); say "$PREFIX && $c"; [ "$DRY" = 1 ] || eval "$c" ;;
+         c=$(run_cmd "${1:-}"); say "$PREFIX && $c"
+         topic_tool_warning
+         [ "$DRY" = 1 ] || { ( sleep 8; renice_stack low ) > "$STATE_DIR/renice_run.log" 2>&1 & }   # the run's ros2 bag record (log: renice_run.log)
+         [ "$DRY" = 1 ] || eval "$c" ;;
     judge) env_up; phase_judge "$@" ;;
     logs) . "$STATE" 2>/dev/null; [ -n "${LOGDIR:-}" ] || die "no phase state"; tail -n 20 -F "$LOGDIR"/${1:-*}.log ;;
     status) env_up; phase_status ;;

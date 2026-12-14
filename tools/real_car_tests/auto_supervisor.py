@@ -109,6 +109,23 @@ DRIVERS = dict(reactive=dict(status='/reactive_driver/status', node='reactive_dr
                                  bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']))
 
 
+class ClockWatch:
+    """14 Dec (F1): wall clock step detector. offset = wall - monotonic; a change of more than STEP_S between two
+    supervisor ticks = a step of the wall clock (13 Dec 150706: +0.433 s, timesyncd) -> CLOCK_STEP event, no stop."""
+    STEP_S = 0.1
+
+    def __init__(self):
+        self.off = None
+
+    def step(self, wall, mono):
+        """-> step size in s (wall jumped by it) or None"""
+        off = wall - mono
+        prev, self.off = self.off, off
+        if prev is not None and abs(off - prev) > self.STEP_S:
+            return off - prev
+        return None
+
+
 class AutoHold:
     """Pure state machine (time injected). step() -> (hold, request or None). States IDLE, REQUESTED, ARMED,
     KILLED, DONE. mux = latest /control/status dict (or None)."""
@@ -697,6 +714,13 @@ def self_test_14dec_link():
     assert abs(py[0][0] - (0.498 + ttl)) <= 0.021, py                  # within one 50 Hz supervisor tick
     dead = drive('cpp', 2.0, stop_msgs_at=0.5)                          # ps4_link_node dead, reports would go on
     assert dead and dead[0][1].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.1'), dead
+    cw = ClockWatch()
+    assert cw.step(1000.0, 5.0) is None and cw.step(1000.02, 5.02) is None and cw.step(1000.09, 5.04) is None
+    j = cw.step(1000.543, 5.06)                                      # 13 Dec 150706: +0.433 s step
+    assert j is not None and abs(j - 0.433) < 1e-9, j
+    assert cw.step(1000.553, 5.08) is None and abs(cw.step(1000.4, 5.10) + 0.173) < 1e-9   # back step too
+    print('PASS: 14 Dec CLOCK_STEP: wall - monotonic change > 0.1 s between ticks -> event with the size (+0.433 s,'
+          ' -0.173 s), 0.05 s drift ignored; run_info.json clock (rt.clock_info).')
     print('PASS: 14 Dec --ps4-link-source cpp: report gap -> CONTROLLER_LOST %r at %.3f s, the same event and tick as'
           % (cpp[0][1], cpp[0][0]))
     print('      python (LinkWatch); ps4_link_node silent -> CONTROLLER_LOST %r (fail-safe).' % dead[0][1])
@@ -966,6 +990,7 @@ def main_run(args):
                     auto_brake_a=brake_a,
                     ps4=dict(check, link=link),
                     bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'] + ekf_in,
+                    clock=rt.clock_info(),
                     ekf_watchdog=dict(on=ekf_run, rate_at_start_hz=round(ekf_now[0], 1), arm_min_hz=EKF_ARM_MIN_HZ,
                                       auto_min_hz=EKF_AUTO_MIN_HZ, low_for_s=EKF_LOW_FOR_S, gap_s=EKF_GAP_S))
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
@@ -999,6 +1024,7 @@ def main_run(args):
                    % ('ARMED (real actuation)' if real else 'DISARMED rehearsal', out, m.message))
             last = None
             next_t = time.monotonic()
+            clock = ClockWatch()                     # 14 Dec (F1): CLOCK_STEP events (no stop)
             while m.state != 'DONE':
                 next_t += period
                 delay = next_t - time.monotonic()
@@ -1007,6 +1033,11 @@ def main_run(args):
                 else:
                     next_t = time.monotonic()
                 now = time.monotonic()
+                jump = clock.step(time.time(), now)
+                if jump is not None:
+                    m.log(now, 'CLOCK_STEP', 'wall clock stepped %+.3f s (wall - monotonic between two ticks; '
+                                             'no stop)' % jump)
+                    rt.say('CLOCK_STEP: wall clock stepped %+.3f s (every ROS stamp jumps; event only)' % jump)
                 with node.lock:
                     mux = dict(node.status) if node.status and now - node.status_at < 0.5 else None
                     dst = dict(node.drv) if node.drv else {}

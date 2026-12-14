@@ -2703,6 +2703,21 @@ def self_test_14dec_link(cfg):
                                    max_gap_ms=20.0, reports={}, error=None)), t + 0.001)
     assert pad.held(0.105) and pad.problem(0.199) is None, pad.problem(0.199)
     assert pad.problem(0.20).startswith('PS4_LINK_LOST(no report') and not pad.held(0.20), pad.problem(0.20)
+    # F1: clock_info from a fake timedatectl + clock.json; missing tools / file never raise
+    import tempfile as _tf
+    td = Path(_tf.mkdtemp(prefix='clock_14dec_'))
+    try:
+        (td / 'tdc').write_text('#!/bin/sh\ncase "$*" in *NTPSynchronized*) echo no ;; *) echo yes ;; esac\n')
+        os.chmod(str(td / 'tdc'), 0o755)
+        (td / 'clock.json').write_text('{"policy": "ntp_off_by_session", "set_at": "20261215_090000"}')
+        ci = clock_info(str(td / 'tdc'), td / 'clock.json')
+        assert ci == dict(ntp_synchronized='no', ntp_on='yes', policy='ntp_off_by_session',
+                          policy_set_at='20261215_090000'), ci
+        ci = clock_info(str(td / 'none'), td / 'none.json')
+        assert ci['ntp_synchronized'] is None and ci['policy'].startswith('unknown'), ci
+    finally:
+        import shutil as _sh
+        _sh.rmtree(str(td), ignore_errors=True)
     # C3: Ps4Pad.gaps bounded (deque 600), the check's last-60 window and the full-run summary unchanged
     padg = Ps4Pad(cfg)
     for k in range(5000):
@@ -4738,6 +4753,26 @@ def ps4_link_setup(pad, cfg, synthetic, devices_path='/proc/bus/input/devices', 
                 heartbeat='hidraw', heartbeat_device=raw, heartbeat_ttl_s=link.ttl, hid_device=hid, link_impl=source)
 
 
+def clock_info(timedatectl='timedatectl', clock_file=None):
+    """14 Dec (F1): run_info.json clock = {ntp_synchronized, ntp_on, policy}: timedatectl now (read-only, no sudo) and
+    the policy session.sh applied at the phase start ($SESSION_EVIDENCE/session/clock.json; 'unknown (no session.sh
+    phase)' without it). Never raises."""
+    def q(prop):
+        try:
+            r = subprocess.run([timedatectl, 'show', '-p', prop, '--value'], capture_output=True, text=True, timeout=3)
+            return r.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    path = Path(clock_file) if clock_file else Path(os.environ.get('SESSION_EVIDENCE', '~/f1tenth_hw_evidence')
+                                                    ).expanduser() / 'session' / 'clock.json'
+    try:
+        phase = json.loads(path.read_text())
+    except (OSError, ValueError):
+        phase = {}
+    return dict(ntp_synchronized=q('NTPSynchronized'), ntp_on=q('NTP'),
+                policy=phase.get('policy', 'unknown (no session.sh phase)'), policy_set_at=phase.get('set_at'))
+
+
 def print_ps4_hidraw(devices_path='/proc/bus/input/devices', sys_root='/sys', dev_root='/dev', cfg=None, out=None):
     """14 Dec (G2): the DS4's hidraw node by the controller check's own discovery (ps4_input_devices + ps4_hidraw, one
     Sony gamepad). Prints the path (stdout) -> 0; else the reason (stderr) -> 1. No ROS."""
@@ -5178,7 +5213,7 @@ def drive_session(args, p, prof, r, node):
                 vesc_speed_max_erpm=speed_max, publish_hz=r['publish_hz'], circle=circle_info,
                 ramp_accel_mps2=r['ramp_accel_mps2'], ramp_accel_override_mps2=prof.get('ramp_accel_override_mps2'),
                 ramp_accel_vehicle_params_mps2=prof.get('ramp_accel_vehicle_params_mps2'), vehicle_params=p,
-                bag_topics=bag_topics_for(args.test))
+                bag_topics=bag_topics_for(args.test), clock=clock_info())
     (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
     (out / 'README.md').write_text(
         '# %s (%s)\n\n%s\n\n- Place: %s; target %.2f m/s, steer %.2f rad, steady %.1f s, %d repeats\n'
