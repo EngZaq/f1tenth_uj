@@ -191,6 +191,22 @@ def steer_to_target(angle, dist, p):
     return float(np.clip(st, -p.max_steer, p.max_steer))
 
 
+def deep_aim_index(r, start, end, frac):
+    """F4b (15 Dec, wide lanes): index of the middle of the longest run of beams inside the gap [start, end]
+    whose range is >= frac * the deepest range in the gap.
+
+    Why: in a lane wider than about 2 x min_free the side beams count as free, so the widest gap reaches the side of
+    the car and its centre points at the side walls (13 Dec runs: median gap 77-85 deg, aim 34 deg at a wall). The
+    deep part of the gap points down the lane. Use it with max_range ~3 m, so "deep" means "open for 2+ m".
+    frac in (0, 1); returns an index into r. Sim: results/ftg-wide-track-20261213.md.
+    """
+    r = np.asarray(r, dtype=float)
+    start, end = int(start), int(end)
+    seg = r[start:end + 1]
+    run = max_gap((seg >= frac * seg.max()).astype(float), 0.5)   # the deepest beam always qualifies
+    return start + (run[0] + run[1]) // 2
+
+
 def wall_push(angles, ranges, p):
     """F5c (12 Dec, live run 20261212_140041): steering (rad, + = left) away from close side walls.
 
@@ -273,6 +289,7 @@ class FtgParams:
     wall_push_gain: float = 0.35  # rad, push at contact (side wall at 0 m); linear to 0 at wall_push_dist
     wall_push_min_deg: float = 10.0  # side sectors: |angle| from this ...
     wall_push_max_deg: float = 100.0  # ... to this, left and right separately
+    aim_deep_frac: float = 0.0   # 15 Dec: 0 = off (centre of the gap); 0.6-0.7 = middle of the deep part of the gap (wide lanes)
 
 
 @dataclass
@@ -308,7 +325,10 @@ def _plan(ranges, angle_min, inc, p):
     gap = max_gap(apply_bubble(r, inc, p.car_radius), p.min_free)
     if gap is None:
         return r, i0, closest, None, None, unknown_ahead
-    return r, i0, closest, gap, aim_index(r, gap[0], gap[1], p.aim_mode, p.aim_tol), unknown_ahead
+    aim = aim_index(r, gap[0], gap[1], p.aim_mode, p.aim_tol)
+    if p.aim_deep_frac > 0:            # 15 Dec, wide lanes (default 0 = off: exactly the old aim)
+        aim = deep_aim_index(r, gap[0], gap[1], p.aim_deep_frac)
+    return r, i0, closest, gap, aim, unknown_ahead
 
 
 def ftg_step(ranges, angle_min, inc, p):

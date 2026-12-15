@@ -97,11 +97,11 @@ DEFAULTS = dict(
     publish_hz=20.0, status_ttl_s=0.5, scan_ttl_s=0.25,
     ftg_fov_deg=180.0, ftg_max_range_m=10.0, ftg_smooth_n=5, ftg_fill_unknown_max=6, ftg_car_radius_m=0.25,
     ftg_min_free_m=1.0, ftg_disparity_threshold_m=0.3, ftg_disparity_half_width_m=0.25, ftg_pursuit_max_dist_m=1.2, ftg_unknown_speed_mps=0.0,
-    ftg_wall_push_m=0.0, ftg_wall_push_rad=0.35,
+    ftg_wall_push_m=0.0, ftg_wall_push_rad=0.35, ftg_aim_deep_frac=0.0,
 )
 # mode ftg: the vendored ftg_core.py is a byte-identical copy of this commit of Ahmad's sim branch (checked by
 # f1tenth_uj_sim tests/behavior/test_car_contract.py). Change it there first, then copy it here and update this line.
-FTG_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ftg_core.py sha256 8513081e03f9'
+FTG_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ftg_core.py sha256 63644c2bb0a1'
 LATCHING = ('DEAD_END', 'WALLS_LOST', 'NO_GAP')
 ADAPTIVE_PARALLEL_DEG = 10.0   # adaptive_lane: both wall fits within this of each other -> a lane-width sample
 ADAPTIVE_MIN_WIDTH_M = 0.4
@@ -142,6 +142,10 @@ def validate(p):
     if not (math.isfinite(v) and 0.0 < v <= 0.5):            # the result is clamped to the steering caps anyway
         raise ValueError('ftg_wall_push_rad %r outside (0, 0.5]' % (q['ftg_wall_push_rad'],))
     q['ftg_wall_push_rad'] = v
+    v = float(q['ftg_aim_deep_frac'])                                # 15 Dec: 0 = off; else (0.3, 0.95]
+    if not (math.isfinite(v) and (v == 0.0 or 0.3 < v <= 0.95)):
+        raise ValueError('ftg_aim_deep_frac %r: 0 (off) or in (0.3, 0.95]' % (q['ftg_aim_deep_frac'],))
+    q['ftg_aim_deep_frac'] = v
     for k, lo, hi in (('ftg_smooth_n', 1, 15), ('ftg_fill_unknown_max', 0, 30)):
         if isinstance(q[k], bool) or int(q[k]) != q[k] or not lo <= int(q[k]) <= hi:
             raise ValueError('%s %r must be an integer in [%d, %d]' % (k, q[k], lo, hi))
@@ -355,7 +359,8 @@ def ftg_params(p):
         disparity_threshold=p.ftg_disparity_threshold_m, disparity_half_width=p.ftg_disparity_half_width_m,
         no_return_free=False, fill_unknown_max=p.ftg_fill_unknown_max, steer_mode='pursuit', lidar_x=LIDAR_X_M,
         wheelbase=WHEELBASE_M, pursuit_max_dist=p.ftg_pursuit_max_dist_m,
-        wall_push_dist=p.ftg_wall_push_m, wall_push_gain=p.ftg_wall_push_rad)
+        wall_push_dist=p.ftg_wall_push_m, wall_push_gain=p.ftg_wall_push_rad,
+        aim_deep_frac=p.ftg_aim_deep_frac)
 
 
 def ftg_mode_desired(a, r, p):
@@ -1103,6 +1108,13 @@ def ftg_mode_test():
     fp = ftg_params(validate(dict(mode='ftg')))
     assert (fp.no_return_free, fp.steer_mode, fp.lidar_x, fp.wheelbase) == (False, 'pursuit', LIDAR_X_M, WHEELBASE_M)
     assert fp.wall_push_dist == 0.0, 'wall push must default to off'
+    assert fp.aim_deep_frac == 0.0, 'deep aim must default to off'          # 15 Dec
+    for bad in (dict(ftg_aim_deep_frac=0.2), dict(ftg_aim_deep_frac=1.0), dict(ftg_aim_deep_frac=-0.1)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % bad)
     fp2 = ftg_params(validate(dict(mode='ftg', ftg_wall_push_m=1.0, ftg_wall_push_rad=0.3, ftg_pursuit_max_dist_m=0.6)))
     assert (fp2.wall_push_dist, fp2.wall_push_gain, fp2.pursuit_max_dist) == (1.0, 0.3, 0.6), fp2
     W = 1.1
@@ -1163,6 +1175,13 @@ def ftg_mode_test():
             assert stop is None and s >= lap - 0.05 and worst < 0.25, (v, mirror, stop, s, worst)
             rows.append('ftg lap %.1f m/s, steering 0.15 s late, %s: max |offset| %.3f m' % (
                 v, 'clockwise' if mirror else 'counter-clockwise', worst))
+    for mirror in (False, True):          # 15 Dec: deep aim (wide-lane fix) must still lap the narrow oval
+        worst, s, stop, last = simulate(Driver(dict(mode='ftg', speed_mps=0.7, ftg_aim_deep_frac=0.7,
+                                                    ftg_max_range_m=3.0)),
+                                        segs, off, (0.5, 0.0, 0.0), lap, dt=0.05, mirror=mirror, delay_steps=3)
+        assert stop is None and s >= lap - 0.05 and worst < 0.25, ('deep aim', mirror, stop, s, worst)
+        rows.append('ftg deep aim 0.7 + range 3 m, lap 0.7 m/s, steering 0.15 s late, %s: max |offset| %.3f m'
+                    % ('clockwise' if mirror else 'counter-clockwise', worst))
     return rows
 
 
