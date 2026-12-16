@@ -16,7 +16,8 @@
 #                                          launch WITHOUT live SLAM (slam:=false) + map_republisher (the saved map
 #                                          on /map every 2 s, for the mux's 8 s map gate) + joy_node + odom monitor +
 #                                          AMCL (tuned_20261205, seed 0,0,0, std 0.10 m / 5 deg, recorded) + Pure
-#                                          Pursuit on the newest map/path (~/f1tenth_hw_evidence/maps_*/final, or
+#                                          Pursuit on the newest map/path (~/f1tenth_hw_evidence/maps_*/final; 17 Dec:
+#                                          refused if the newest date has 2+ map folders; map / path / length printed; or
 #                                          map_dir = a .../final folder). Refused unless the Jetson is in 25 W with
 #                                          jetson_clocks (read-only check; prints the fix). --profile: PP speed
 #                                          profile (v_max = speed, a_lat 1.5), its minimum speed printed
@@ -358,12 +359,41 @@ topic_tool_warning() {   # 14 Dec: ros2 topic hz / echo cost CPU on the Jetson d
     return 0
 }
 
-newest_map_dir() {   # -> newest .../maps_*/final that holds clean/map_clean.yaml and path/path_*.csv
-    local d
-    for d in $(ls -d "$EVID"/maps_*/final 2>/dev/null | sort -r); do
-        [ -f "$d/clean/map_clean.yaml" ] && ls "$d"/path/path_*.csv >/dev/null 2>&1 && { echo "$d"; return 0; }
+newest_map_dir() {   # -> the .../maps_<date>*/final of the newest date that holds clean/map_clean.yaml and
+                     # path/path_*.csv. 17 Dec (K): more than one usable map folder of that date -> refuse (exit 1) and
+                     # list them on stderr (16 Dec 182002: `race 1.0` took maps_20261216 instead of maps_20261216c: the
+                     # locale sort ignores the '/'). Byte order (LC_ALL=C), dates from the folder names.
+    local d date newest="" usable=() all=()
+    for d in $(ls -d "$EVID"/maps_* 2>/dev/null | LC_ALL=C sort); do
+        date=$(basename "$d" | sed -n 's/^maps_\([0-9]\{8\}\).*/\1/p')
+        [ -n "$date" ] || continue
+        [ -f "$d/final/clean/map_clean.yaml" ] && ls "$d"/final/path/path_*.csv >/dev/null 2>&1 || continue
+        [ -z "$newest" ] || [ "$date" \> "$newest" ] && newest="$date"
     done
-    return 1
+    [ -n "$newest" ] || return 1
+    for d in $(ls -d "$EVID"/maps_"$newest"* 2>/dev/null | LC_ALL=C sort); do
+        all+=("$d")
+        [ -f "$d/final/clean/map_clean.yaml" ] && ls "$d"/final/path/path_*.csv >/dev/null 2>&1 && usable+=("$d/final")
+    done
+    if [ "${#usable[@]}" -gt 1 ]; then
+        { echo "more than one map folder of the newest date $newest (give the one to race on: session.sh race <speed> <.../final> [--profile]):"
+          for d in "${all[@]}"; do echo "  $d$( [ -f "$d/final/clean/map_clean.yaml" ] && ls "$d"/final/path/path_*.csv >/dev/null 2>&1 && echo "/final   $(ls "$d"/final/path/path_*.csv | head -1 | xargs basename)" || echo '   (no usable map + path)')"; done; } >&2
+        return 1
+    fi
+    echo "${usable[0]}"
+}
+
+map_report() {   # final dir path_csv -> 17 Dec (K): the chosen map folder, path CSV, length and creation times
+    local md="$1" p="$2" len
+    len=$(python3 - "$p" <<'PY' 2>/dev/null
+import csv, math, sys
+r = [(float(a['x']), float(a['y'])) for a in csv.DictReader(open(sys.argv[1]))]
+print('%.2f m, %d points' % (sum(math.hypot(r[i][0] - r[i - 1][0], r[i][1] - r[i - 1][1]) for i in range(len(r))), len(r)))
+PY
+)
+    say "[map] $md"
+    echo "  map  $md/clean/map_clean.yaml   (written $(date -r "$md/clean/map_clean.yaml" '+%Y-%m-%d %H:%M:%S' 2>/dev/null))"
+    echo "  path $p   (written $(date -r "$p" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)), length ${len:-?}"
 }
 
 # ------------------------------------------------------------------ process control
@@ -509,10 +539,12 @@ phase_race() {
         die "race speed 2.0 needs --profile (13 Dec: flat 2.0 in the 1.06 1/m corner = 4.2 m/s^2 sideways): session.sh race 2.0 --profile"
     fi
     auto_vesc "$v" "race${prof:+_profile}" >/dev/null || die "race speed $v: only 0.3 / 0.5 / 0.7 / 1.0 / 1.5, and 2.0 with --profile (nothing above 2.0)"
-    if [ -z "$md" ]; then md=$(newest_map_dir) || die "no $EVID/maps_*/final with clean/map_clean.yaml + path/path_*.csv"; fi
+    if [ -z "$md" ]; then md=$(newest_map_dir) || die "no single newest $EVID/maps_<date>*/final with clean/map_clean.yaml + path/path_*.csv (see above): give the map folder"; fi
+    md="${md%/}"
     map="$md/clean/map_clean.yaml"
     path=$(ls -t "$md"/path/path_*.csv 2>/dev/null | head -1)
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
+    map_report "$md" "$path"
     check_switches
     topic_tool_warning
     power_gate race
@@ -996,8 +1028,19 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; phase_judge 2>&1 ); [ $? = 2 ] && [[ "$out" == *"phase components listed"* ]] || { echo "FAIL judge with phase pids: $out"; fail=1; }
     rm -f "$t/pids"
     out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; EVID="$t/none"; phase_judge 2>&1 ); [[ "$out" != *"stop first"* && "$out" == *"no run in"* ]] || { echo "FAIL judge refused with nothing running: $out"; fail=1; }
+    # 17 Dec (K): two usable maps of the newest date -> refused with both listed; one -> chosen and reported; an older
+    # date never wins over a newer one; a folder without a path does not count
+    local ke="$t/kev"
+    for d in maps_20261213b maps_20261216 maps_20261216c; do mkdir -p "$ke/$d/final/clean" "$ke/$d/final/path"; touch "$ke/$d/final/clean/map_clean.yaml"; printf 'x,y,yaw,s,curvature\n0,0,0,0,0\n1,0,0,1,0\n' > "$ke/$d/final/path/path_${d#maps_}.csv"; done
+    mkdir -p "$ke/maps_20261216b/final/clean"; touch "$ke/maps_20261216b/final/clean/map_clean.yaml"
+    out=$( EVID="$ke"; newest_map_dir 2>&1 ); rc=$?
+    [ $rc = 1 ] && [[ "$out" == *"more than one map folder of the newest date 20261216"*"maps_20261216/final"*"maps_20261216b   (no usable"*"maps_20261216c/final"* ]] || { echo "FAIL K two maps not refused (rc $rc): $out"; fail=1; }
+    out=$( DRY=1; EVID="$ke"; phase_race 1.0 2>&1 ); [ $? = 2 ] && [[ "$out" == *"REFUSED: no single newest"* ]] || { echo "FAIL K race without map not refused: $out"; fail=1; }
+    rm -rf "$ke/maps_20261216"
+    out=$( EVID="$ke"; newest_map_dir 2>&1 ); [ "$out" = "$ke/maps_20261216c/final" ] || { echo "FAIL K single map: $out"; fail=1; }
+    out=$( DRY=1; EVID="$ke"; phase_race 1.0 2>&1 ); [[ "$out" == *"[map] $ke/maps_20261216c/final"*"path_20261216c.csv"*"length 2.00 m, 2 points"* ]] || { echo "FAIL K map report: $out"; fail=1; }
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused. 17 Dec J: judge refused (exit 2, \"run session.sh stop first\") while a supervisor / runner, a bag recorder or the phase runs."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused. 17 Dec J: judge refused (exit 2, \"run session.sh stop first\") while a supervisor / runner, a bag recorder or the phase runs. 17 Dec K: race without a map argument refused when the newest date has more than one usable maps_<date>* folder (listed); the chosen map folder, path CSV, length and file times printed before anything starts."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail
