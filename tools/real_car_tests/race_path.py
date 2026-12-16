@@ -25,13 +25,23 @@ Track-independent, one command:
 11 Dec (10 Dec map: path_20261210 needed 106 % of the right lock at the west corner; the push + widen loop above
 stopped at its 500-iteration cap infeasible, and neither more iterations, widen_max_m 1.0 nor a despecked map made
 it feasible: the local outward widening fights the spline and only moves toward the outer wall). --method fit
-(DEFAULT; --method push = the 6 Dec loop above, unchanged): minimal move from the driven lap. The smoothed lap is
+(default 11-16 Dec; --method push = the 6 Dec loop above, unchanged): minimal move from the driven lap. The smoothed lap is
 moved along its normal by offsets n_i inside the corridor [every offset whose point is >= --clear-m from an occupied
 cell (specks removed) and <= --max-move-m from the driven lap], least squares on (n_i + current offset from the lap)
 + smoothness (D2 n) + the linearised curvature (kappa + kappa^2 n + n'') pulled to KAPPA_TARGET x the per-side limit
 at every point that exceeded it; re-linearised FIT_OUTER times. Specks (occupied 8-connected blobs of <= --speck-cells
 cells, default 8) are ignored for the line, the clearance and the wall room, and listed. feasible / worst (side,
 s, % of the lock) in the summary; build_map.sh refuses an infeasible line.
+17 Dec (R): --method centerline (NEW DEFAULT; --method fit / push as before): the centre of the free space instead of
+the driven lap. Free space = seen-free cells (specks removed; unknown pockets enclosed by free cells with no occupied
+cell are filled), the component holding the lap; skeleton = Zhang-Suen thinning (numpy; scikit-image is not
+installed), spurs pruned; the loop = shortest skeleton paths between anchors every 3 m along the driven lap, in
+driving order (edges weighted by the distance to the lap, so at an island the lap's side is taken), out-and-back
+excursions cut; s = 0 next to the lap start, the driving direction kept; smoothed (--smooth-m), moved along the normal
+onto the distance-transform ridge (exact centre, <= 0.30 m), resampled every --ds. Feasible -> this line. Infeasible
+-> --method fit started from the centre line (method centerline+fit). No loop -> fit from the driven lap (method
+'fit (centerline failed)', reason in centerline_failed). Clearance < --clear-m (0.45) = narrow_lanes (s range,
+clearance, lane width), printed; the line is kept (the corridor is that narrow).
 Outputs in DIR: path_<tag>.csv (x,y,yaw,s,curvature,wall_left_m,wall_right_m; map frame, closed: the first point is
 not repeated; 11 Dec wall_left/right_m = distance along the path normal to the first occupied cell, specks ignored,
 WALL_RAY_MAX_M when nothing within; the first five columns unchanged),
@@ -408,10 +418,12 @@ def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45,
     -> dict(x, y, yaw, s, kappa, gap, iters, feasible, kappa limits, length, max_dev_from_lap_m)
     11 Dec: method 'fit' = fit_path() (minimal move inside the corridor, curvature constrained; widen_max_m = the
     largest move from the lap); 'push' (default here, the self-tests' and the 6 Dec behaviour) = the loop below."""
+    if method == 'centerline':
+        return centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m)
     if method == 'fit':
         return fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m)
     if method != 'push':
-        raise ValueError('method must be fit or push, got %r' % method)
+        raise ValueError('method must be centerline, fit or push, got %r' % method)
     from scipy.sparse import diags
     from scipy.sparse.linalg import splu
     x0, y0, gap = resample_closed(np.asarray(px, float), np.asarray(py, float), ds)
@@ -578,6 +590,256 @@ def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, m
                 blocked_points=int(blocked.sum()))
 
 
+# ---------------------------------------------------------------- 17 Dec (R): centre line of the free space
+
+CL_ANCHOR_M = 3.0          # one anchor on the driven lap every this many metres (at least CL_ANCHORS_MIN)
+CL_ANCHORS_MIN = 4
+CL_SNAP_MAX_M = 1.0        # an anchor farther than this from the skeleton = no centre line (fallback: fit)
+CL_LAP_PULL_M = 0.5        # edge weight x (1 + (distance to the driven lap / this)^2): picks the driven side of an
+                           # island; the line itself stays on skeleton cells (the centre)
+CL_LENGTH_RATIO = (0.6, 1.5)   # loop length / driven lap length outside this = wrong loop (fallback: fit)
+CL_REFINE_M = 0.30         # the smoothed skeleton loop is moved along its normal onto the ridge of the distance
+CL_REFINE_PASSES = 2       # transform (the exact centre between the walls; thinning is 1-2 cells off in bends),
+CL_REFINE_SMOOTH_M = 0.30  # at most this far, each pass followed by a light smoothing of this length
+
+
+class CenterlineError(Exception):
+    pass
+
+
+def zhang_suen(mask):
+    """binary thinning (Zhang & Suen 1984), numpy only (no scikit-image) -> 8-connected one-cell-wide skeleton"""
+    img = np.pad(np.asarray(mask, bool), 1).astype(np.uint8)
+    while True:
+        changed = False
+        for step in (0, 1):
+            P = img
+            p2, p3, p4 = P[:-2, 1:-1], P[:-2, 2:], P[1:-1, 2:]
+            p5, p6, p7 = P[2:, 2:], P[2:, 1:-1], P[2:, :-2]
+            p8, p9 = P[1:-1, :-2], P[:-2, :-2]
+            nb = [p2, p3, p4, p5, p6, p7, p8, p9]
+            B = sum(n.astype(np.int16) for n in nb)
+            A = sum(((nb[k] == 0) & (nb[(k + 1) % 8] == 1)).astype(np.int16) for k in range(8))
+            c = P[1:-1, 1:-1] == 1
+            if step == 0:
+                m = c & (B >= 2) & (B <= 6) & (A == 1) & ((p2 & p4 & p6) == 0) & ((p4 & p6 & p8) == 0)
+            else:
+                m = c & (B >= 2) & (B <= 6) & (A == 1) & ((p2 & p4 & p8) == 0) & ((p2 & p6 & p8) == 0)
+            if m.any():
+                img[1:-1, 1:-1][m] = 0
+                changed = True
+        if not changed:
+            return img[1:-1, 1:-1].astype(bool)
+
+
+def _nb8(sk):
+    """number of 8-neighbours that are set, per cell"""
+    P = np.pad(sk, 1).astype(np.int16)
+    return (P[:-2, :-2] + P[:-2, 1:-1] + P[:-2, 2:] + P[1:-1, :-2] + P[1:-1, 2:] + P[2:, :-2] + P[2:, 1:-1]
+            + P[2:, 2:])
+
+
+def prune_spurs(sk, max_pass=100000):
+    """remove end cells (<= 1 neighbour) until none is left: only loops (and the cells joining them) remain"""
+    sk = sk.copy()
+    for _ in range(max_pass):
+        end = sk & (_nb8(sk) <= 1)
+        if not end.any():
+            break
+        sk[end] = False
+    return sk
+
+
+def free_region(gm, lap_xy):
+    """cells the centre line may use: seen free, not occupied, + unknown pockets enclosed by free cells with no
+    occupied cell in them (scan shadows), the 4-connected component holding the driven lap -> (mask, filled cells)"""
+    from scipy import ndimage
+    passable = gm.free & ~gm.occ
+    lab, n = ndimage.label(~passable)
+    border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])))
+    has_occ = set(np.unique(lab[gm.occ]))
+    pocket = np.isin(lab, [k for k in range(1, n + 1) if k not in border and k not in has_occ])
+    passable = passable | pocket
+    lab, n = ndimage.label(passable)
+    i = np.clip(((lap_xy[:, 0] - gm.ox) / gm.res).astype(int), 0, gm.w - 1)
+    j = np.clip(((lap_xy[:, 1] - gm.oy) / gm.res).astype(int), 0, gm.h - 1)
+    ids = lab[j, i]
+    ids = ids[ids > 0]
+    if not ids.size:
+        raise CenterlineError('the driven lap is not on free map cells')
+    return lab == np.bincount(ids).argmax(), int(pocket.sum())
+
+
+def skeleton_loop(gm, lap_xy, ds=0.05):
+    """the free space's skeleton loop along the driven lap (lap_xy, driving order) -> (x, y, info). Skeleton =
+    zhang_suen of free_region, spurs pruned; graph of 8-neighbour cells, edge = step length x (1 + (d_lap /
+    CL_LAP_PULL_M)^2); the loop = Dijkstra shortest paths between anchors spaced CL_ANCHOR_M along the lap, in
+    the lap's order (so the loop runs the way the car drove). CenterlineError when there is no such loop."""
+    from scipy import sparse
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial import cKDTree
+    region, pockets = free_region(gm, lap_xy)
+    rows = np.nonzero(region.any(axis=1))[0]
+    cols = np.nonzero(region.any(axis=0))[0]
+    r0, r1, c0, c1 = max(rows[0] - 1, 0), rows[-1] + 2, max(cols[0] - 1, 0), cols[-1] + 2
+    sk_full = zhang_suen(region[r0:r1, c0:c1])
+    sk = prune_spurs(sk_full)
+    jj, ii = np.nonzero(sk)
+    if jj.size < 8:
+        raise CenterlineError('no loop in the skeleton of the free space (%d cells after pruning)' % jj.size)
+    X = gm.ox + (ii + c0 + 0.5) * gm.res
+    Y = gm.oy + (jj + r0 + 0.5) * gm.res
+    lx, ly, _ = resample_closed(lap_xy[:, 0], lap_xy[:, 1], ds)
+    lap_len = ds * lx.size
+    d_lap = cKDTree(np.c_[lx, ly]).query(np.c_[X, Y])[0]
+    idx = -np.ones(sk.shape, int)
+    idx[jj, ii] = np.arange(jj.size)
+    src, dst, w = [], [], []
+    P = np.pad(idx, 1, constant_values=-1)
+    H, W = sk.shape
+    for dj, di in ((0, 1), (1, -1), (1, 0), (1, 1)):
+        a, b = P[1:1 + H, 1:1 + W], P[1 + dj:1 + dj + H, 1 + di:1 + di + W]
+        m = (a >= 0) & (b >= 0)
+        pa, pb = a[m], b[m]
+        step = gm.res * math.hypot(dj, di)
+        pen = 1.0 + (0.5 * (d_lap[pa] + d_lap[pb]) / CL_LAP_PULL_M) ** 2
+        src += [pa, pb]
+        dst += [pb, pa]
+        w += [step * pen, step * pen]
+    G = sparse.csr_matrix((np.concatenate(w), (np.concatenate(src), np.concatenate(dst))), shape=(jj.size,) * 2)
+    na = max(CL_ANCHORS_MIN, int(lap_len // CL_ANCHOR_M))
+    ak = (np.arange(na) * lx.size) // na
+    tree = cKDTree(np.c_[X, Y])
+    dsnap, anchors = tree.query(np.c_[lx[ak], ly[ak]])
+    if dsnap.max() > CL_SNAP_MAX_M:
+        raise CenterlineError('lap point %.2f m from the skeleton (> %.1f m) at (%.2f, %.2f)' % (
+            dsnap.max(), CL_SNAP_MAX_M, lx[ak][np.argmax(dsnap)], ly[ak][np.argmax(dsnap)]))
+    loop = []
+    for k in range(na):
+        a, b = int(anchors[k]), int(anchors[(k + 1) % na])
+        dist, pred = dijkstra(G, indices=a, return_predecessors=True)
+        if not np.isfinite(dist[b]):
+            raise CenterlineError('skeleton not connected between lap anchors %d and %d' % (k, (k + 1) % na))
+        seg, v = [], b
+        while v != a:
+            seg.append(v)
+            v = pred[v]
+        loop += [a] + seg[::-1][:-1]
+    loop = np.array(loop)
+    keep = np.r_[True, loop[1:] != loop[:-1]]
+    loop = loop[keep]
+    repeated = loop.size - np.unique(loop).size        # out-and-back excursions (an anchor on a side loop)
+    n_raw = loop.size
+    loop = _loop_erase(loop)
+    loop = np.roll(loop, -int(np.nonzero(loop == anchors[0])[0][0])) if (loop == anchors[0]).any() else loop
+    px, py = X[loop], Y[loop]
+    length = float(np.sum(np.hypot(np.diff(np.r_[px, px[0]]), np.diff(np.r_[py, py[0]]))))
+    ratio = length / lap_len
+    if not CL_LENGTH_RATIO[0] <= ratio <= CL_LENGTH_RATIO[1]:
+        raise CenterlineError('skeleton loop %.2f m vs driven lap %.2f m: not one loop along the lap'
+                              % (length, lap_len))
+    info = dict(region_cells=int(region.sum()), unknown_pockets_filled=pockets, skeleton_cells=int(sk_full.sum()),
+                pruned_cells=int(sk_full.sum() - sk.sum()), loop_cells=int(loop.size), cells_used_twice=int(repeated),
+                excursion_cells_erased=int(n_raw - loop.size),
+                anchors=int(na), anchor_snap_max_m=round(float(dsnap.max()), 3), loop_length_m=round(length, 3),
+                lap_length_m=round(lap_len, 3), skeleton_max_dev_from_lap_m=round(float(d_lap[loop].max()), 3))
+    return px, py, info
+
+
+def _loop_erase(seq):
+    """cyclic loop erasure: while a cell occurs twice, the shorter of the two arcs between its visits is cut (an
+    out-and-back excursion or a small side loop; the long arc is the lap) -> array"""
+    seq = [int(v) for v in seq]
+    while True:
+        pos, hit = {}, None
+        for i, v in enumerate(seq):
+            if v in pos:
+                hit = (pos[v], i)
+                break
+            pos[v] = i
+        if hit is None:
+            return np.array(seq, int)
+        p, q = hit
+        seq = seq[:p] + seq[q:] if q - p <= len(seq) - (q - p) else seq[p:q]
+
+
+def narrow_lanes(path, clear, clear_des):
+    """runs of points with clearance < clear_des -> [dict(s_from, s_to, clearance_min_m, lane_width_min_m)]"""
+    low = np.asarray(clear) < clear_des
+    out, n = [], low.size
+    if not low.any():
+        return out
+    if low.all():
+        starts = [0]
+    else:
+        starts = [i for i in range(n) if low[i] and not low[i - 1]]
+    width = np.asarray(path['wall_left']) + np.asarray(path['wall_right']) if path.get('wall_left') is not None \
+        else np.full(n, np.nan)
+    for i0 in starts:
+        k = [i0]
+        while low[(k[-1] + 1) % n] and len(k) < n:
+            k.append((k[-1] + 1) % n)
+        k = np.array(k)
+        out.append(dict(s_from=round(float(path['s'][k[0]]), 2), s_to=round(float(path['s'][k[-1]]), 2),
+                        clearance_min_m=round(float(np.min(clear[k])), 3),
+                        lane_width_min_m=round(float(np.nanmin(width[k])), 3) if np.isfinite(width[k]).any() else None))
+    return out
+
+
+def centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des=0.45, max_move=0.6):
+    """17 Dec --method centerline (DEFAULT): the skeleton loop of the free space (skeleton_loop), started at the
+    point nearest the driven lap's first pose and running the way the car drove, smoothed (periodic spline,
+    smooth_m) and resampled every ds. Feasible (|kappa| <= margin x the per-side limit) -> this line. Infeasible ->
+    fit_path() started FROM the centre line (moves of at most max_move from it, clearance clear_des). No loop
+    (CenterlineError) -> fit_path() from the driven lap as before, with the reason (centerline_failed).
+    -> the build_path dict + method ('centerline' / 'centerline+fit' / 'fit (centerline failed)'), centerline info"""
+    lap = np.c_[np.asarray(px, float), np.asarray(py, float)]
+    x0, y0, _ = resample_closed(lap[:, 0], lap[:, 1], ds)
+    try:
+        cx, cy, info = skeleton_loop(gm, lap, ds)
+    except CenterlineError as e:
+        p = fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, max_move)
+        p.update(method='fit (centerline failed)', centerline_failed=str(e), centerline=None)
+        return p
+    k = int(np.argmin(np.hypot(cx - lap[0, 0], cy - lap[0, 1])))
+    cx, cy = np.roll(cx, -k), np.roll(cy, -k)
+    _, _, gap, x, y = _smooth_closed(cx, cy, ds, smooth_m)
+    x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
+    offs = np.arange(-CL_REFINE_M, CL_REFINE_M + 1e-9, 0.01)
+    shift = 0.0
+    for _ in range(CL_REFINE_PASSES):
+        yaw = geometry(x, y)[0]
+        nx, ny = -np.sin(yaw), np.cos(yaw)
+        X, Y = x[:, None] + offs[None, :] * nx[:, None], y[:, None] + offs[None, :] * ny[:, None]
+        d = gm.lookup(X.ravel(), Y.ravel(), cap=50.0)[0].reshape(X.shape) - 1e-4 * np.abs(offs)[None, :]
+        o = offs[np.argmax(d, axis=1)]
+        shift = max(shift, float(np.abs(o).max()))
+        x, y = x + o * nx, y + o * ny
+        x, y = _smooth_closed(x, y, ds, CL_REFINE_SMOOTH_M)[3:5]
+        x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
+    k = int(np.argmin(np.hypot(x - lap[0, 0], y - lap[0, 1])))
+    x, y = np.roll(x, -k), np.roll(y, -k)
+    yaw, s, kap = geometry(x, y)
+    kl, kr = kappa_limits(wheelbase, margin)
+    feasible = bool(kap.max() <= kl + 1e-6 and -kap.min() <= kr + 1e-6)
+    kap_lap = geometry(*_smooth_closed(px, py, ds, smooth_m)[3:5])[2]
+    cl = dict(info, ridge_shift_max_m=round(shift, 3), feasible_before_fit=feasible,
+              kappa_pct_of_lock_before_fit=dict(left=round(100 * float(kap.max()) / kappa_limits(wheelbase, 1.0)[0], 1),
+                                                right=round(100 * float(-kap.min()) / kappa_limits(wheelbase, 1.0)[1], 1)))
+    if not feasible:
+        p = fit_path(x, y, ds, ds, wheelbase, margin, gm, clear_des, max_move)
+        p.update(method='centerline+fit', centerline=cl, kappa_lap=dict(left=float(kap_lap.max()),
+                                                                        right=float(-kap_lap.min())))
+    else:
+        p = dict(x=x, y=y, yaw=yaw, s=s, kappa=kap, gap=0.0, iters=0, kappa_left_max=kl, kappa_right_max=kr,
+                 feasible=True, length=float(s[-1] + math.hypot(x[0] - x[-1], y[0] - y[-1])), method='centerline',
+                 centerline=cl, blocked_points=0,
+                 kappa_lap=dict(left=float(kap_lap.max()), right=float(-kap_lap.min())))
+    p['gap'] = float(math.hypot(lap[0, 0] - lap[-1, 0], lap[0, 1] - lap[-1, 1]))     # the driven lap's closure gap
+    p['max_dev_from_lap_m'] = float(np.max(np.hypot(*(np.array(_nearest(p['x'], p['y'], x0, y0))))))
+    return p
+
+
 def worst_point(path, wheelbase):
     """-> dict(side, s, pct_of_lock, kappa) at the largest |kappa| as a share of that side's 100 % lock"""
     kL, kR = kappa_limits(wheelbase, 1.0)
@@ -713,7 +975,7 @@ def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
 
 
 def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0.35, clear_des=0.45, start=None,
-        method='fit', max_move=0.6, speck_cells=SPECK_CELLS):
+        method='centerline', max_move=0.6, speck_cells=SPECK_CELLS):
     gm = GridMap(map_yaml)
     gm_line, specks = despeck(gm, speck_cells)     # 11 Dec: specks ignored for the line, clearance and wall room
     scans, core, imu, lx = load_run(folder)
@@ -754,7 +1016,11 @@ def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0
                    feasible=path['feasible'], clearance_iterations=path['iters'], clearance_target_m=clear_des,
                    max_deviation_from_lap_m=round(path['max_dev_from_lap_m'], 3),
                    # 11 Dec
-                   method=method, max_move_m=max_move, kappa_target=KAPPA_TARGET if method == 'fit' else None,
+                   method=path.get('method', method), method_requested=method, max_move_m=max_move,
+                   kappa_target=KAPPA_TARGET if 'fit' in path.get('method', method) else None,
+                   # 17 Dec (R): centre line details, why it fell back to fit, lanes narrower than --clear-m
+                   centerline=path.get('centerline'), centerline_failed=path.get('centerline_failed'),
+                   narrow_lanes=narrow_lanes(path, clear, clear_des),
                    kappa_pct_of_lock=dict(left=round(100 * float(path['kappa'].max()) / lockL, 1),
                                           right=round(100 * float(-path['kappa'].min()) / lockR, 1)),
                    kappa_lap_smoothed=dict(left=round(lap_kappa['left'], 4), right=round(lap_kappa['right'], 4),
@@ -892,6 +1158,7 @@ def self_test():
     assert lapped is not None and lapped[1] > 0.9 * len(P), lapped
     self_test_11dec(wheelbase)
     self_test_lap()
+    self_test_centerline(wheelbase)
     print('PASS: race_path: closed path resampled at 0.05 m, closure gap spread, |kappa| checked against %.0f %% '
           'of the steering limits (left %.3f / right %.3f 1/m at 0.349 / 0.315 rad, wheelbase %.3f m), sharp corners '
           'reported not feasible, clearance push keeps > 0.4 m, straights ~0 and bends ~1/R; scan-to-map global search and tracking (2 %% odometry scale error) '
@@ -1046,6 +1313,94 @@ def self_test_11dec(wheelbase):
     print('      by pure_pursuit_driver.load_path.')
 
 
+def _stadium_grid(hx, r_out, r_in, extra=None, cut=None, res=0.05):
+    """occupancy grid: stadium outer wall r_out, island r_in (None = no island), extra(X, Y) -> more occupied,
+    cut(X, Y) -> cells made free"""
+    W, H = int((2 * hx + 2 * r_out + 2.0) / res), int((2 * r_out + 2.0) / res)
+    ox, oy = -(hx + r_out + 1.0), -(r_out + 1.0)
+    X, Y = np.meshgrid(ox + (np.arange(W) + 0.5) * res, oy + (np.arange(H) + 0.5) * res)
+
+    def st(r):
+        return np.hypot(np.maximum(np.abs(X) - hx, 0.0), Y) - r
+    occ = np.abs(st(r_out)) < 0.05
+    if r_in is not None:
+        occ |= np.abs(st(r_in)) < 0.05
+    if extra is not None:
+        occ |= extra(X, Y)
+    if cut is not None:
+        occ &= ~cut(X, Y)
+    return GridMap(occ=occ, res=res, origin=(ox, oy))
+
+
+def _stadium_lap(hx, r, n=600, cw=False):
+    pts = np.array([_stadium_pose(s, hx, r)[:2] for s in np.linspace(0, 4 * hx + 2 * math.pi * r, n, endpoint=False)])
+    return pts[::-1] if cw else pts
+
+
+def self_test_centerline(wheelbase):
+    """17 Dec (R): --method centerline on synthetic stadium tracks (corridor 1.5 m, centre r 1.25)"""
+    from scipy.spatial import cKDTree
+    true_c = _stadium_lap(2.0, 1.25, 2000)
+    ct = cKDTree(true_c)
+    gm = _stadium_grid(2.0, 2.0, 0.5)
+    res = {}
+    for cw in (False, True):
+        lap = _stadium_lap(2.0, 0.85, cw=cw)                  # driven 0.40 m off the centre, near the island
+        p = build_path(lap[:, 0], lap[:, 1], 0.05, 0.6, wheelbase, 0.85, gm, 0.45, widen_max_m=0.6, method='centerline')
+        dev = ct.query(np.c_[p['x'], p['y']])[0]
+        c = clearance(gm, p['x'], p['y'])
+        assert p['method'] == 'centerline' and p['feasible'], p['method']
+        assert dev.max() < 0.07, dev.max()                     # on the corridor centre, not on the driven lap
+        assert c.min() > 0.62, c.min()                         # 0.75 - wall half thickness - smoothing
+        assert abs(p['length'] - (8.0 + 2 * math.pi * 1.25)) < 0.3, p['length']
+        assert math.hypot(p['x'][0] - lap[0, 0], p['y'][0] - lap[0, 1]) < 0.45     # s = 0 next to the lap start
+        h_lap = math.atan2(lap[1, 1] - lap[0, 1], lap[1, 0] - lap[0, 0])
+        assert abs(math.remainder(p['yaw'][0] - h_lap, 2 * math.pi)) < math.radians(20)   # the driven direction
+        assert np.allclose(np.diff(p['s']), 0.05, atol=0.004)
+        res[cw] = dev.max()
+    # a niche in the outer wall (spur of the skeleton, pruned) + a box on the bottom straight at the centre: two
+    # lanes of 0.55 m; the lap passes below it -> the line takes the lower lane, which is reported as narrow
+
+    def extra(X, Y):
+        niche = ((np.abs(np.abs(X) - 0.325) < 0.05) & (Y > 1.95) & (Y < 2.75)) | ((np.abs(X) < 0.375) &
+                                                                                 (np.abs(Y - 2.725) < 0.05))
+        return niche | ((np.abs(X) < 0.15) & (np.abs(Y + 1.25) < 0.15))          # niche walls + the box
+    g2 = _stadium_grid(2.0, 2.0, 0.5, extra, cut=lambda X, Y: (np.abs(X) < 0.275) & (np.abs(Y - 2.0) < 0.1))
+    lap = _stadium_lap(2.0, 1.25)
+    lap[:, 1] = np.where((np.abs(lap[:, 0]) < 1.0) & (lap[:, 1] < 0), -1.70, lap[:, 1])
+    p = build_path(lap[:, 0], lap[:, 1], 0.05, 0.3, wheelbase, 0.85, g2, 0.45, widen_max_m=0.6, method='centerline')
+    assert p['method'] in ('centerline', 'centerline+fit') and p['centerline']['pruned_cells'] > 5, p['centerline']
+    at0 = np.abs(p['x']) < 0.05
+    assert at0.any() and (p['y'][at0 & (p['y'] < 0)] < -1.45).all(), p['y'][at0]      # lower lane
+    assert (p['y'][at0 & (p['y'] > 0)] < 1.6).all()                                    # not into the niche
+    p['wall_left'], p['wall_right'] = wall_room(g2, p['x'], p['y'], p['yaw'])
+    nl = narrow_lanes(p, clearance(g2, p['x'], p['y']), 0.45)
+    assert len(nl) == 1 and nl[0]['clearance_min_m'] < 0.3 and nl[0]['lane_width_min_m'] < 0.6, nl
+    # centre r 0.8 (island r 0.1, outer r 1.5): 89 % of the left lock (> 85 %) -> fit started from the centre line
+    g3 = _stadium_grid(1.5, 1.5, 0.1)
+    lap = _stadium_lap(1.5, 0.8)
+    p3 = build_path(lap[:, 0], lap[:, 1], 0.05, 0.6, wheelbase, 0.85, g3, 0.45, widen_max_m=0.6, method='centerline')
+    assert p3['method'] == 'centerline+fit' and not p3['centerline']['feasible_before_fit'] and p3['feasible'], \
+        (p3['method'], p3['centerline'])
+    assert clearance(g3, p3['x'], p3['y']).min() > 0.43
+    # no loop in the free space (no island): fit from the driven lap as before, with the reason
+    g4 = _stadium_grid(2.0, 2.0, None)
+    lap = _stadium_lap(2.0, 1.25)
+    p4 = build_path(lap[:, 0], lap[:, 1], 0.05, 0.6, wheelbase, 0.85, g4, 0.45, widen_max_m=0.6, method='centerline')
+    assert p4['method'] == 'fit (centerline failed)' and 'loop' in p4['centerline_failed'], p4.get('centerline_failed')
+    # loop erasure: an out-and-back excursion and a wrap past the start are cut, the lap is kept
+    assert list(_loop_erase([1, 2, 3, 9, 8, 9, 3, 4, 5, 6])) == [1, 2, 3, 4, 5, 6]
+    assert list(_loop_erase([1, 2, 3, 4, 5, 6, 7, 8, 2])) == [2, 3, 4, 5, 6, 7, 8]
+    sk = zhang_suen(np.pad(np.ones((9, 30), bool), 3))
+    assert sk.sum() >= 15 and prune_spurs(sk).sum() == 0                 # a bar thins to a line, a line prunes away
+    print('PASS: race_path 17 Dec centerline: skeleton loop of the free space on the corridor centre (%.3f / %.3f m '
+          'off, CCW / CW lap driven 0.40 m off-centre), s = 0 at the lap start, driving direction kept, 0.05 m;'
+          % (res[False], res[True]))
+    print('      niche spur pruned, box: the lap\'s lane taken and reported narrow (%.2f m, width %.2f m); centre r 0.8 '
+          'infeasible -> fit from the centre line (feasible, clearance >= 0.45); no loop -> fit from the lap '
+          '(centerline_failed); cyclic loop erasure. No ROS.' % (nl[0]['clearance_min_m'], nl[0]['lane_width_min_m']))
+
+
 def _square(side):
     """closed square of points (4 sharp corners), counter-clockwise"""
     n = 40
@@ -1071,10 +1426,12 @@ def main():
     ap.add_argument('--steer-margin', type=float, default=0.85,
                     help='path curvature <= this x the steering limit (headroom for the controller)')
     ap.add_argument('--flag-m', type=float, default=0.35)
-    ap.add_argument('--method', choices=('fit', 'push'), default='fit',
-                    help='11 Dec: fit (default) = minimal move inside the corridor with the curvature limit; push = the '
-                         '6 Dec clearance push + widen loop')
-    ap.add_argument('--max-move-m', type=float, default=0.6, help='largest move of the line from the driven lap')
+    ap.add_argument('--method', choices=('centerline', 'fit', 'push'), default='centerline',
+                    help='17 Dec: centerline (default) = skeleton loop of the free space, fit started from it only '
+                         'when infeasible; fit (11 Dec) = minimal move of the driven lap inside the corridor with the '
+                         'curvature limit; push = the 6 Dec clearance push + widen loop')
+    ap.add_argument('--max-move-m', type=float, default=0.6,
+                    help='largest move of the line from the driven lap (centerline: from the centre line, if fit runs)')
     ap.add_argument('--speck-cells', type=int, default=SPECK_CELLS,
                     help='ignore occupied blobs of <= this many cells (0 = keep every cell)')
     ap.add_argument('--start-pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
@@ -1092,6 +1449,11 @@ def main():
         print('INFEASIBLE: the line needs %.0f %% of the %s steering lock at s = %.2f m (limit %.0f %%)'
               % (w['pct_of_lock'], w['side'], w['s'], 100 * a.steer_margin))
     print('flagged points (clearance < %.2f m): %d' % (a.flag_m, len(s['flagged'])))
+    print('line method: %s%s' % (s['method'], ' (centre line failed: %s)' % s['centerline_failed']
+                                  if s.get('centerline_failed') else ''))
+    for q in s.get('narrow_lanes') or []:
+        print('NARROW LANE: s %.2f-%.2f m, clearance min %.3f m < %.2f m, lane width min %s m'
+              % (q['s_from'], q['s_to'], q['clearance_min_m'], a.clear_m, q['lane_width_min_m']))
     print('-> %s/path_%s.csv / .json / .png, track_poses.csv' % (a.out, tag))
     return 0
 

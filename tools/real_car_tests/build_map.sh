@@ -26,6 +26,9 @@
 #   mark, lap end = race_path.find_lap: back within 0.6 m and 45 deg after leaving by 2 m; distance + heading) next to the
 #   RF2O / EKF / SLAM closure table of the rebuild; a SLAM lap-end error > 0.30 m (or no lap) refuses the racing line
 #   (exit 4, nothing copied) unless SESSION_MAP_FORCE=1 (printed). Map at 0.5 m/s (16 Dec: 1.0 drifted).
+#   17 Dec (R7): the racing line is race_path --method centerline (the centre of the free space; fit from the centre
+#   line only where it is infeasible); SESSION_LINE_METHOD=fit = the 11-16 Dec line (minimal move of the driven lap).
+#   The method used, a centre-line failure (then fit from the lap) and every narrow lane (< 0.45 m) are printed.
 #   Prints the time of every step and the total.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,6 +37,12 @@ JETSON="${JETSON:-ftenth@10.172.154.86}"
 LOCAL_EVID="${LOCAL_EVID:-$HOME/Data/real_car_evidence}"
 EXCLUDE='20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/'
 CLEAR_FLAG_M=0.40
+line_method() {   # 17 Dec (R7): SESSION_LINE_METHOD -> race_path --method (default centerline; fit = the 11 Dec line)
+    case "${SESSION_LINE_METHOD:-centerline}" in
+        centerline|fit) echo "${SESSION_LINE_METHOD:-centerline}" ;;
+        *) echo "SESSION_LINE_METHOD must be centerline or fit, got '${SESSION_LINE_METHOD}'" >&2; return 1 ;;
+    esac
+}
 SPECK_CELLS=8
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8"
 
@@ -165,7 +174,12 @@ PY
         out=$(lap_closure_check "$td/traj.csv"); rc=$?
         [ $rc = "$2" ] || { echo "FAIL lap closure $1 rc $rc: $out"; fail=1; }
     done
+    # 17 Dec (R7): line method default centerline, fit by switch, anything else refused
+    [ "$(SESSION_LINE_METHOD= line_method)" = centerline ] && [ "$(SESSION_LINE_METHOD=fit line_method)" = fit ] \
+        && ! SESSION_LINE_METHOD=push line_method 2>/dev/null >/dev/null || { echo "FAIL line_method"; fail=1; }
+    [ "$(unset SESSION_LINE_METHOD; line_method)" = centerline ] || { echo "FAIL line_method unset"; fail=1; }
     rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (R7): racing line --method centerline by default, SESSION_LINE_METHOD=fit = the 11 Dec line, other values refused."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec: lap closure from the SLAM trajectory (find_lap from the start mark): 0.10 m off passes, 0.45 m off and no return refused (limit $MAP_CLOSE_MAX_M m, SESSION_MAP_FORCE=1 overrides)."
     [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
     return $fail
@@ -285,9 +299,11 @@ done_step "3 map checks"
 
 # 4. racing line
 step "4. racing line"
-echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M"
+method=$(line_method) || exit 2
+echo "line method: $method (SESSION_LINE_METHOD=${SESSION_LINE_METHOD:-<unset> = centerline}; fit = the 11-16 Dec line)"
+echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M --method $method"
 python3 "$HERE/race_path.py" "$FINAL/clean/map_clean.yaml" "$RUN_DIR" --out "$FINAL/path" --tag "$tag" \
-    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" > "$OUT/race_path.log" 2>&1 || { tail -20 "$OUT/race_path.log"; exit 1; }
+    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" > "$OUT/race_path.log" 2>&1 || { tail -20 "$OUT/race_path.log"; exit 1; }
 python3 - "$FINAL/path/path_$tag.json" "$CLEAR_FLAG_M" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1]))
@@ -310,6 +326,11 @@ for side in ('left', 'right'):
             print('FLAG: the path needs %.0f %% of the %s steering lock (kappa %.3f vs lock %.3f 1/m; 85 %% margin %.3f)%s' % (
                 pct, side, abs(km[side]), lock[side], kl[side],
                 ': NOT followable by PP there, widen that corner / re-drive the lap' if pct > 100.0 else ''))
+print('line method used: %s%s' % (g('method'), (' (CENTRE LINE FAILED: %s; fit from the driven lap)' % j['centerline_failed'])
+                                    if j.get('centerline_failed') else ''))
+for q in j.get('narrow_lanes') or []:
+    print('NARROW LANE: s %.2f-%.2f m, clearance min %.3f m < %.2f m, lane width min %s m' % (
+        q['s_from'], q['s_to'], q['clearance_min_m'], j.get('clearance_target_m', 0.45), q['lane_width_min_m']))
 if cl is not None and cl < flag:
     print('FLAG: minimum wall clearance %.3f m < %.2f m (6 Dec: 0.33 m at the west hairpin -> 2 front-scan stops at 1.0 m/s)' % (cl, flag))
 PY
