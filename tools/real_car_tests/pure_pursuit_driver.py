@@ -65,6 +65,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import params as vp  # noqa: E402
+import mpc_core  # noqa: E402  (controller mpc; vendored from f1tenth_uj_sim, see MPC_CORE_SOURCE)
+
+MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 63ed07f3e4e6'
 
 SPEED_CEILING = 3.0      # = mux MAX_SPEED_CEILING (17 Dec: 3.0 for race 2.5 / 3.0 --profile; 13 Dec 2.0; was 1.5); the mux cap is the limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
@@ -79,7 +82,17 @@ DEFAULTS = dict(
     max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
     amcl_age_from_motion_start=True, steer_delay_s=0.0,
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
+    controller='pp', mpc_delay_s=0.25, mpc_tau_s=0.11, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08,
+    yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1,
 )
+# 16 Dec (opt-in, default controller pp = today's steering, unchanged): controller mpc = the delay-aware MPC of the
+#   AI project (mpc_core.py, vendored): plans 1.2 s of steering on the single-track model of this car, rolls the
+#   commands already sent through the steering delay (mpc_delay_s 0.25 = mpc_core.CAR_DELAY_S: the true delay lies in
+#   ~0.10-0.30 s and 0.25 is the robust choice over that range, see mpc_core.py), servo lag mpc_tau_s (0.11 s, fitted
+#   on the 13 Dec bags: 0.10 s dead + 0.11 s lag); estimates the steering offset online from the gyro yaw rate
+#   (yaw_rate_topic; offset limited to mpc_offset_max_rad, 0 = off) and predicts a late pose forward by its age.
+#   Only the steering changes: speed (constant / profile + accel ramp), every stop check, the mux, the guard and the
+#   status topic are PP's. The status adds controller, steer_pp (what PP would have steered) and mpc_offset_rad.
 # 14 Dec (H1, opt-in): lookahead_curv_k > 0: Ld = max(lookahead_min_m, Ld_base / (1 + k kappa_ahead)), kappa_ahead =
 #   max |curvature| of the path from the closest point over the next Ld_base metres (path CSV column curvature);
 #   0 = exactly today's Ld. (Not standard F1TENTH practice: ForzaETH uses the speed-only L1 = q + m v.)
@@ -117,6 +130,14 @@ def validate(p):
     if not (math.isfinite(v) and 0.0 <= v <= 0.6):
         raise ValueError('steer_delay_s %r outside [0, 0.6]' % (q['steer_delay_s'],))
     q['steer_delay_s'] = v
+    if q['controller'] not in ('pp', 'mpc', 'mpc_shadow'):                    # 16 Dec
+        raise ValueError('controller %r: pp, mpc or mpc_shadow' % (q['controller'],))
+    for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
+                      ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and lo <= v <= hi):
+            raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
     for k in ('speed_profile', 'amcl_age_from_motion_start', 'lookahead_min_from_xte'):
@@ -248,6 +269,21 @@ class Tracker:
         self.events = {}
         self.moving_since, self.stand_since = None, None
         self.last_steer = 0.0                       # 11 Dec: curvature for steer_delay_s
+        self.mpc = None
+        if self.p.controller in ('mpc', 'mpc_shadow'):   # 16 Dec
+            p = self.p
+            v = self.profile if self.profile is not None else np.full(path['n'], p.speed_mps)
+            model = dict(mpc_core.CAR, lf=self.L / 2, lr=self.L / 2, ref_x=-self.L / 2)   # base_link = rear axle
+            dt = 1.0 / p.publish_hz
+            kap = np.asarray(path['kappa'], float)
+            if not np.any(kap):                     # a path without a curvature column: from the heading
+                dyaw = np.diff(np.unwrap(np.append(path['yaw'], path['yaw'][0])))
+                kap = np.convolve(dyaw / np.maximum(path['seg'], 1e-6), np.ones(5) / 5, mode='same')
+            self.mpc = mpc_core.MPC(mpc_core.Path(path['x'], path['y'], path['yaw'], kap, v),
+                                    p=model, delay=p.mpc_delay_s, dt=dt, N=int(round(p.mpc_horizon_s / dt)),
+                                    tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad,
+                                    steer_right=p.max_steer_right_rad, xte_stop=1e9, herr_stop=1e9,
+                                    bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s, **mpc_core.CAR_TUNING)
 
     def motion_age(self, v, now):
         """seconds since the current motion started (None while standing); a motion ends only after STAND_RESET_S
@@ -330,9 +366,11 @@ class Tracker:
         return None
 
     def step(self, pose, v_meas, now, pose_age=0.0, std_xy=None, std_yaw_deg=None, amcl_age=None,
-             mux_mode='AUTO_ACTIVE', mux_fresh=True):
-        """-> dict(publish, speed, steer, reason, xte, heading_err, Ld, target, v_target, idx)"""
+             mux_mode='AUTO_ACTIVE', mux_fresh=True, yaw_rate=None):
+        """-> dict(publish, speed, steer, reason, xte, heading_err, Ld, target, v_target, idx)
+        yaw_rate: gyro z [rad/s] or None (controller mpc only)"""
         p, P = self.p, self.path
+        pose_meas = pose
         m_age = self.motion_age(abs(v_meas) if v_meas is not None else 0.0, now)
         if pose is None:
             return dict(publish=False, reason='NO_POSE', speed=0.0, steer=0.0)
@@ -375,8 +413,25 @@ class Tracker:
         elif self.active_since is None:
             self.active_since = now
         speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
+        extra = {}
+        if self.mpc is not None:                    # 16 Dec: MPC steering, PP's everything else
+            steer_pp = steer
+            steer_mpc = None
+            if active and reason is None:
+                out, _, _ = self.mpc(pose_meas[0], pose_meas[1], pose_meas[2], v, vy=None, r=yaw_rate,
+                                     age=max(0.0, pose_age or 0.0))
+                steer_mpc = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, float(out[0])))
+                if p.controller == 'mpc':
+                    steer = steer_mpc
+                else:                               # mpc_shadow: PP drives, the MPC is told what was really sent
+                    self.mpc.correct_last(steer)
+            else:
+                self.mpc.reset()                    # its delay pipe only knows commands the car really got
+            self.last_steer = steer
+            extra = dict(controller=p.controller, steer_pp=steer_pp, steer_mpc=steer_mpc,
+                         mpc_offset_rad=round(self.mpc.bias, 4), yaw_rate=yaw_rate)
         return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
-                    xte=xte, heading_err=herr, Ld=Ld, Ld_base=Ld_base, kappa_ahead=kap, target=(tx, ty),
+                    **extra, xte=xte, heading_err=herr, Ld=Ld, Ld_base=Ld_base, kappa_ahead=kap, target=(tx, ty),
                     v_target=v_target, idx=k, active=active,
                     amcl_age_eff=amcl_age, projected=None if proj is None else [round(q, 4) for q in proj])
 
@@ -395,7 +450,7 @@ class Tracker:
 # ---------------------------------------------------------------- kinematic bicycle simulation
 
 def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_delay_s=0.1, steer_tau_s=0.08,
-             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0):
+             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0, steer_offset=0.0):
     """Kinematic bicycle (rear axle), integration 5 ms, control every dt_ctrl, steering: transport delay
     steer_delay_s + first-order lag steer_tau_s; speed: first-order lag speed_tau_s.
     start = (along m, left m, yaw deg) offset from path point 0. noise = (xy_std m, yaw_std deg, corr s): Gauss-Markov
@@ -430,14 +485,14 @@ def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_dela
             age = t - dropout[0] + dt_ctrl
         else:
             age = 0.02
-        r = tr.step(meas, v, t, pose_age=age)
+        r = tr.step(meas, v, t, pose_age=age, yaw_rate=v * math.tan(delta) / wheelbase)
         if r['publish']:
             cmd_speed, cmd_steer = r['speed'], r['steer']
             last_pub = t
         elif t - last_pub > 0.22:                       # the mux's command TTL: stop (and latch) without commands
             cmd_speed = 0.0
         qdelay.append(cmd_steer)
-        target_delta = qdelay.pop(0)
+        target_delta = qdelay.pop(0) + steer_offset          # 16 Dec: a steering offset (the car's drift)
         for _ in range(nsub):
             delta += (target_delta - delta) * dt / steer_tau_s
             v += (cmd_speed - v) * dt / speed_tau_s
@@ -773,9 +828,64 @@ def self_test_14dec(wheelbase):
           'bad values refused. publish_hz range (10, 50].' % shorter)
 
 
+def self_test_16dec_mpc(wheelbase):
+    """16 Dec: controller mpc (opt-in). Default pp unchanged; vendored core = the sim repo's. Oval R 1.0 m (the
+    tightest bend of the race lines), kinematic car, steering 0.25 / 0.30 s late (15 Dec slides: 0.23-0.36 s) + 0.11 s
+    servo lag + a 0.03 rad steering offset (the 15 Dec drift): the MPC finishes, beats PP (with and without its
+    steer_delay_s 0.25) at 2 m/s and finds the offset."""
+    import hashlib
+    sha = hashlib.sha256((HERE / 'mpc_core.py').read_bytes()).hexdigest()[:12]
+    assert MPC_CORE_SOURCE.endswith(sha), ('mpc_core.py is not the vendored copy', sha, MPC_CORE_SOURCE)
+    assert validate({}).controller == 'pp'
+    for bad in (dict(controller='lqr'), dict(mpc_delay_s=0.7), dict(mpc_tau_s=0.0), dict(mpc_horizon_s=5.0)):
+        try:
+            validate(bad)
+            raise AssertionError('%r accepted' % bad)
+        except ValueError:
+            pass
+    ov = oval_path(3.0, 1.0)
+    ta, tb = Tracker(ov, {}, wheelbase), Tracker(ov, dict(controller='pp'), wheelbase)
+    assert ta.mpc is None and tb.mpc is None
+    res = {}
+    for late in (0.25, 0.30):
+        for name, prm in (('pp', {}), ('pp-comp', dict(steer_delay_s=0.25)), ('mpc', dict(controller='mpc'))):
+            for v in (1.0, 2.0):
+                o, tr = simulate(ov, dict(speed_mps=v, max_xte_m=0.6, max_heading_err_deg=60.0, **prm), wheelbase,
+                                 laps=3.0, steer_delay_s=late, steer_tau_s=0.11, steer_offset=0.03)
+                m = metrics(o, dict(DEFAULTS, speed_mps=v), settle_m=ov['length'])     # from lap 2
+                m['done'] = bool(o['s'][-1] >= 2.99 * ov['length'])
+                m['offset'] = None if tr.mpc is None else round(tr.mpc.bias, 4)
+                res[(late, name, v)] = m
+    for late in (0.25, 0.30):
+        for v in (1.0, 2.0):
+            m = res[(late, 'mpc', v)]
+            assert m['done'] and m['xte_max'] <= 0.26 and m['xte_rms'] <= 0.09, (late, v, m)
+            assert abs(m['offset'] - 0.03) < 0.012, (late, v, m)
+        for name in ('pp', 'pp-comp'):
+            mp = res[(late, name, 2.0)]
+            assert res[(late, 'mpc', 2.0)]['xte_rms'] < mp['xte_rms'] or not mp['done'], (late, name, mp)
+    tr = Tracker(ov, dict(controller='mpc'), wheelbase)
+    tr.step((0.0, 0.0, 0.0), 0.5, 0.0, mux_mode='AUTO_ACTIVE', yaw_rate=0.0)
+    r = tr.step((0.0, 0.0, 0.0), 0.5, 0.05, mux_mode='ARMED', yaw_rate=0.0)
+    assert r['controller'] == 'mpc' and 'steer_pp' in r and all(u == 0.0 for u in tr.mpc.sent)   # reset when not driving
+    o_pp, _ = simulate(ov, dict(speed_mps=1.0), wheelbase, laps=1.0, steer_delay_s=0.25, steer_tau_s=0.11)
+    o_sh, tr = simulate(ov, dict(speed_mps=1.0, controller='mpc_shadow'), wheelbase, laps=1.0, steer_delay_s=0.25,
+                        steer_tau_s=0.11)
+    assert np.array_equal(o_pp['cmd_steer'], o_sh['cmd_steer'])           # shadow: the car gets PP's steering only
+    assert all(u == c for u, c in zip(tr.mpc.sent, o_sh['cmd_steer'][-tr.mpc.D:]))   # and the MPC knows it
+    print('PASS 16 Dec controller mpc: default pp unchanged; mpc_shadow sends exactly PP\'s steering; mpc_core sha %s; oval R 1.0 m, 0.03 rad steering offset, '
+          'from lap 2, XTE RMS / max m: %s' % (sha, '; '.join(
+              'steering %.2f s late, %.0f m/s: PP %.3f / %.3f, PP steer_delay_s 0.25 %.3f / %.3f, MPC %.3f / %.3f '
+              '(offset found %.3f rad)' % ((late, v) + tuple(res[(late, n, v)][k] for n in ('pp', 'pp-comp', 'mpc')
+                                                             for k in ('xte_rms', 'xte_max'))
+                                           + (res[(late, 'mpc', v)]['offset'],))
+              for late in (0.25, 0.30) for v in (1.0, 2.0))))
+
+
 def self_test():
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
     self_test_14dec(wheelbase)
+    self_test_16dec_mpc(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))
@@ -968,6 +1078,7 @@ def main_node():
     from ackermann_msgs.msg import AckermannDriveStamped
     from geometry_msgs.msg import PointStamped, PoseStamped, PoseWithCovarianceStamped
     from nav_msgs.msg import Odometry, Path as PathMsg
+    from sensor_msgs.msg import Imu
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
     from rclpy.node import Node
@@ -1020,6 +1131,9 @@ def main_node():
                                   reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, amcl_qos)
             self.create_subscription(Odometry, p.speed_topic, self.on_speed, 20)
+            self.wz, self.wz_at = None, None
+            if p.controller != 'pp':                # 16 Dec: gyro yaw rate for the MPC (offset estimate, state)
+                self.create_subscription(Imu, p.yaw_rate_topic, self.on_imu, 50)
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_timer(1.0 / p.publish_hz, self.tick)
             pm = PathMsg()
@@ -1040,11 +1154,17 @@ def main_node():
                 'only; steering left %.3f / right %.3f rad; Ld clamp(%.2f + %.2f v, %.2f, %.2f); stops publishing on '
                 'pose > %.2f s, XTE > %.2f m, heading > %.0f deg, AMCL std > %.2f m / %.0f deg. Pose: TF %s -> %s if '
                 'present, else %s composed with TF %s -> %s. Not a safety system: the mux gates, the PS4 hold and the '
-                'physical cutoff stay in charge.' % (
+                'physical cutoff stay in charge.%s' % (
                     p.publish_hz, p.path_csv, P['n'], P['length'], prof, p.max_steer_left_rad, p.max_steer_right_rad,
                     p.lookahead_base_m, p.lookahead_gain_s, p.lookahead_min_m, p.lookahead_max_m, p.max_pose_age_s,
                     p.max_xte_m, p.max_heading_err_deg, p.max_xy_std_m, p.max_yaw_std_deg, p.map_frame, p.base_frame,
-                    p.amcl_pose_topic, p.odom_frame, p.base_frame))
+                    p.amcl_pose_topic, p.odom_frame, p.base_frame,
+                    '' if p.controller == 'pp' else
+                    ' STEERING = %s (16 Dec, %s): delay %.2f s, servo lag %.2f s, horizon %.1f s, offset estimate '
+                    'from %s (max %.3f rad); status: steer_pp, steer_mpc, mpc_offset_rad.' % (
+                        'MPC' if p.controller == 'mpc' else 'PP, MPC IN SHADOW (computed, not sent)',
+                        MPC_CORE_SOURCE, p.mpc_delay_s, p.mpc_tau_s, p.mpc_horizon_s, p.yaw_rate_topic,
+                        p.mpc_offset_max_rad)))
 
         def on_amcl(self, msg):
             self.amcl_pending = msg
@@ -1074,6 +1194,9 @@ def main_node():
 
         def on_speed(self, msg):
             self.v, self.v_at = msg.twist.twist.linear.x, time.monotonic()
+
+        def on_imu(self, msg):
+            self.wz, self.wz_at = msg.angular_velocity.z, time.monotonic()
 
         def on_status(self, msg):
             try:
@@ -1114,8 +1237,9 @@ def main_node():
             v = self.v if self.v_at is not None and mono - self.v_at < p.speed_ttl_s else 0.0
             pose, age, src, amcl_age = self.pose(now_s)
             std_xy, std_yaw = self.std if src == 'amcl+odom' else (None, None)
+            wz = self.wz if self.wz_at is not None and mono - self.wz_at < p.yaw_rate_ttl_s else None
             r = self.tr.step(pose, v, mono, pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age,
-                             mux_mode=mux_mode, mux_fresh=fresh)
+                             mux_mode=mux_mode, mux_fresh=fresh, yaw_rate=wz)
             self.tr.log_events(r['reason'], self.get_logger().warn)
             if src != self.source:
                 self.get_logger().warn('pose source: %s' % src)
