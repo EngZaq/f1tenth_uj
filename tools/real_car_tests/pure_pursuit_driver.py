@@ -79,8 +79,11 @@ DEFAULTS = dict(
     amcl_age_from_motion_start=True, steer_delay_s=0.0,
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
     controller='pp', mpc_delay_s=0.25, mpc_tau_s=0.11, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08,
-    yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1,
+    yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0,
 )
+# 16 Dec: yaw_rate_topic = speed_topic -> the yaw rate is that Odometry's twist angular z (the Gym: /ego_racecar/odom;
+#   no Imu topic there); else an Imu topic. mpc_ref_x_m: where the pose is, metres ahead of the centre of mass; -1 =
+#   the car's own value -wheelbase / 2 (base_link = rear axle); the Gym's pose is its centre of mass: 0.
 # 16 Dec (opt-in, default controller pp = today's steering, unchanged): controller mpc = the delay-aware MPC of the
 #   AI project (mpc_core.py, vendored): plans 1.2 s of steering on the single-track model of this car, rolls the
 #   commands already sent through the steering delay (mpc_delay_s 0.25 = mpc_core.CAR_DELAY_S: the true delay lies in
@@ -129,7 +132,7 @@ def validate(p):
     if q['controller'] not in ('pp', 'mpc', 'mpc_shadow'):                    # 16 Dec
         raise ValueError('controller %r: pp, mpc or mpc_shadow' % (q['controller'],))
     for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
-                      ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0)):
+                      ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
@@ -249,7 +252,8 @@ class Tracker:
         if self.p.controller in ('mpc', 'mpc_shadow'):   # 16 Dec
             p = self.p
             v = self.profile if self.profile is not None else np.full(path['n'], p.speed_mps)
-            model = dict(mpc_core.CAR, lf=self.L / 2, lr=self.L / 2, ref_x=-self.L / 2)   # base_link = rear axle
+            model = dict(mpc_core.CAR, lf=self.L / 2, lr=self.L / 2,          # base_link = rear axle (car)
+                         ref_x=-self.L / 2 if p.mpc_ref_x_m == -1.0 else p.mpc_ref_x_m)
             dt = 1.0 / p.publish_hz
             kap = np.asarray(path['kappa'], float)
             if not np.any(kap):                     # a path without a curvature column: from the heading
@@ -1093,7 +1097,7 @@ def main_node():
             self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, amcl_qos)
             self.create_subscription(Odometry, p.speed_topic, self.on_speed, 20)
             self.wz, self.wz_at = None, None
-            if p.controller != 'pp':                # 16 Dec: gyro yaw rate for the MPC (offset estimate, state)
+            if p.controller != 'pp' and p.yaw_rate_topic != p.speed_topic:   # 16 Dec: gyro yaw rate for the MPC
                 self.create_subscription(Imu, p.yaw_rate_topic, self.on_imu, 50)
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_timer(1.0 / p.publish_hz, self.tick)
@@ -1155,6 +1159,8 @@ def main_node():
 
         def on_speed(self, msg):
             self.v, self.v_at = msg.twist.twist.linear.x, time.monotonic()
+            if self.tr.p.controller != 'pp' and self.tr.p.yaw_rate_topic == self.tr.p.speed_topic:
+                self.wz, self.wz_at = msg.twist.twist.angular.z, self.v_at
 
         def on_imu(self, msg):
             self.wz, self.wz_at = msg.angular_velocity.z, time.monotonic()
