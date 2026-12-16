@@ -1,0 +1,8 @@
+# ros2 bag play --qos-profile-overrides-path for bag REPLAYS (tools/real_car_tests/amcl_shadow.launch.py).
+# Recorded /tf_static is played VOLATILE by default; tf2 listeners subscribe TRANSIENT_LOCAL, which does not match a
+# volatile publisher, so base_link -> laser would never arrive. Keys as in ros2bag.api (Humble).
+/tf_static:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: transient_local

@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>f1tenth_imu_cpp</name>
+  <version>0.1.0</version>
+  <description>C++ port of f1tenth_imu/bmi160_node.py (14 Dec, item B): BMI160 over i2c-dev -> /imu/data_raw. Same
+    parameters, registers, calibration and covariances; sampling thread on clock_nanosleep TIMER_ABSTIME; gyro
+    calibration retries on motion. Chosen with imu_impl:=cpp (default python).</description>
+  <maintainer email="f1tenthju@gmail.com">Moatasem</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>ament_index_cpp</depend>
+  <exec_depend>f1tenth_imu</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

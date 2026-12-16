@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>f1tenth_ps4_link</name>
+  <version>0.1.0</version>
+  <description>PS4 controller link heartbeat (14 Dec): reads the controller's hidraw node read-only in a C++ thread
+    (like run_test.py LinkWatch) and publishes /ps4/hidraw_link (std_msgs/String JSON) at 100 Hz.</description>
+  <maintainer email="f1tenthju@gmail.com">Moatasem</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
