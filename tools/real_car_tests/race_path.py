@@ -13,7 +13,8 @@ Track-independent, one command:
    Why not the SLAM trajectory CSV (hall_loop_map.py): it is sampled live during the SLAM run, before later loop
    closures move the map; on 5 Dec it is 0.3-0.8 m off the final map along the straights.
 2. One full lap: from 2 s after the car first drives (the hand placement / turn before it is skipped) until the
-   heading has turned by one full turn and the car is back within LAP_CLOSE_M of the lap start.
+   car, having left the start by > 2.0 m and driven > 5.0 m, is back within LAP_CLOSE_M (0.6 m) of the lap start with
+   the heading within 45 deg (17 Dec, find_lap; no time window, no heading-turn count).
 3. Path: resampled every --ds m (0.05) along the arc, the lap's closure gap spread linearly over the lap, smoothed
    as a periodic smoothing spline (--smooth-m). Points closer than --clear-m to an occupied cell are pushed away
    (at most 0.3 m off the lap). Closed loop: the last point joins the first with the same smoothness. The curvature
@@ -321,18 +322,37 @@ def locate_run(gm, scans, odo, laser_x, t_move, start=None):
 
 # ---------------------------------------------------------------- lap and path
 
+LAP_LEAVE_M = 2.0                              # 17 Dec (L): the car must first get this far from the lap start
+LAP_MIN_DRIVEN_M = 5.0                         # ... and drive this far along its track
+LAP_HEADING_DEG = 45.0                         # ... and come back within LAP_CLOSE_M heading within this of the start
+
+
 def find_lap(tr, t_start):
-    """One full lap: from t_start until the heading has turned by 2 pi (- 0.5 rad) and the pose is back within
-    LAP_CLOSE_M of the lap start (nearest sample within the following 15 s). -> (i0, i1) or None"""
+    """17 Dec (L): one full lap from t_start. The lap ends the first time after the car has left the start by more than
+    LAP_LEAVE_M (2.0 m) and driven more than LAP_MIN_DRIVEN_M (5.0 m) that it is back within LAP_CLOSE_M (0.6 m) of
+    the start with the heading within LAP_HEADING_DEG (45 deg) of the start heading; the end sample is the closest one
+    to the start during that pass (while it stays within LAP_CLOSE_M and the heading rule). No time window and no
+    heading-turn count (16 Dec 175936: the S track reached the 2 pi count at 66 s, back at the start only at 91 s;
+    the old 15 s window missed it). -> (i0, i1) or None"""
     i0 = int(np.searchsorted(tr[:, 0], t_start))
-    yaw = np.unwrap(tr[:, 3])
+    if i0 >= len(tr) - 1:
+        return None
+    x0, y0, h0 = tr[i0, 1], tr[i0, 2], tr[i0, 3]
+    d = np.hypot(tr[:, 1] - x0, tr[:, 2] - y0)
+    driven = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(tr[:, 1]), np.diff(tr[:, 2])))])
+    driven = driven - driven[i0]
+    dh = np.abs(np.angle(np.exp(1j * (tr[:, 3] - h0))))
+    near = (d <= LAP_CLOSE_M) & (dh <= math.radians(LAP_HEADING_DEG))
+    left = False
     for k in range(i0 + 1, len(tr)):
-        if abs(yaw[k] - yaw[i0]) >= 2 * math.pi - 0.5:
-            win = tr[:, 0] <= tr[k, 0] + 15.0                       # the start point comes within the next 15 s
-            win[:k] = False
-            d = np.hypot(tr[win, 1] - tr[i0, 1], tr[win, 2] - tr[i0, 2])
-            m = int(np.nonzero(win)[0][np.argmin(d)])
-            return (i0, m) if np.hypot(tr[m, 1] - tr[i0, 1], tr[m, 2] - tr[i0, 2]) <= LAP_CLOSE_M else None
+        if not left:
+            left = d[k] > LAP_LEAVE_M
+            continue
+        if driven[k] > LAP_MIN_DRIVEN_M and near[k]:
+            m = k
+            while m + 1 < len(tr) and near[m + 1]:
+                m += 1
+            return i0, int(k + np.argmin(d[k:m + 1]))
     return None
 
 
@@ -871,10 +891,59 @@ def self_test():
     lapped = find_lap(np.column_stack([np.arange(len(P)) * 0.02, P, np.zeros((len(P), 4))]), 0.0)
     assert lapped is not None and lapped[1] > 0.9 * len(P), lapped
     self_test_11dec(wheelbase)
+    self_test_lap()
     print('PASS: race_path: closed path resampled at 0.05 m, closure gap spread, |kappa| checked against %.0f %% '
           'of the steering limits (left %.3f / right %.3f 1/m at 0.349 / 0.315 rad, wheelbase %.3f m), sharp corners '
           'reported not feasible, clearance push keeps > 0.4 m, straights ~0 and bends ~1/R; scan-to-map global search and tracking (2 %% odometry scale error) '
           'median < 3 cm, max < 8 cm (the straights are a corridor); an open trajectory has no lap. No ROS.' % (85, 0.85 * kl, 0.85 * kr, wheelbase))
+
+
+def self_test_lap():
+    """17 Dec (L): find_lap without a time window / turn count. Synthetic: a stadium lap closes; a start that is never
+    left by 2 m, a return with the opposite heading, a lap shorter than 5 m and a half lap do not; a long S-shaped lap
+    whose heading count reaches 2 pi long before the return closes at the return. Real: the 16 Dec 175936 S-track
+    poses (testdata/lap_175936.csv, every 5th scan-matched pose in maps_20261216c) must close near 91 s."""
+    def T(pts, dt=0.05):
+        a = np.asarray(pts, float)
+        return np.column_stack([np.arange(len(a)) * dt, a[:, 0], a[:, 1], a[:, 2], np.zeros((len(a), 4))])
+    s = np.arange(0.0, 2 * (4 * 2.0 + 2 * math.pi * 1.25), 0.05)
+    lap2 = T([_stadium_pose(v) for v in s])
+    i0, i1 = find_lap(lap2, 0.0)
+    L1 = 4 * 2.0 + 2 * math.pi * 1.25
+    assert abs(i1 * 0.05 - L1) < 0.11 and abs(lap2[i1, 1] - lap2[0, 1]) < 0.06, (i1, lap2[i1, 1:3])   # the first return
+    assert find_lap(lap2[:len(s) // 4], 0.0) is None                                     # half a lap
+    wig = T([(0.3 * math.sin(v), 0.0, 0.0) for v in np.arange(0, 60, 0.05)])            # never 2 m away
+    assert find_lap(wig, 0.0) is None
+    back = T([(v, 0.0, 0.0) for v in np.arange(0, 3.0, 0.05)] + [(3.0 - v, 0.0, math.pi) for v in np.arange(0, 3.0, 0.05)])
+    assert find_lap(back, 0.0) is None                                                   # back, opposite heading
+    small = np.arange(0.0, 2 * math.pi * 0.7, 0.05)                                     # loop R 0.7 = 4.4 m < 5 m
+    circ = T([(1.2 * math.sin(v / 1.2), 1.2 - 1.2 * math.cos(v / 1.2), v / 1.2) for v in np.arange(0, 2 * math.pi * 1.2 + 0.3, 0.05)])
+    assert find_lap(T([(0.7 * math.sin(v / 0.7), 0.7 - 0.7 * math.cos(v / 0.7), v / 0.7) for v in small]), 0.0) is None
+    assert circ[find_lap(circ, 0.0)[1], 0] > 6.0                                         # R 1.2 (7.5 m) closes
+    # S track: two full turns of heading before coming back (the turn count fired early on 16 Dec)
+    pts, x, y, th = [], 0.0, 0.0, 0.0
+    for seg_len, k in ((3.0, 0.0), (2 * math.pi * 1.0, 1.0), (1.0, 0.0), (math.pi * 1.0, -1.0), (1.0, 0.0),
+                       (math.pi * 1.0, 1.0), (5.0, 0.0)):
+        for _ in range(int(round(seg_len / 0.05))):
+            pts.append((x, y, th))
+            th += k * 0.05
+            x += 0.05 * math.cos(th)
+            y += 0.05 * math.sin(th)
+    st = T(pts)
+    r = find_lap(st, 0.0)
+    near = [k for k in range(len(st)) if math.hypot(st[k, 1], st[k, 2]) < 0.6 and k > 200]
+    assert (r is None and not near) or (r is not None and r[1] >= near[0]), (r, near[:3])
+    f = HERE / 'testdata' / 'lap_175936.csv'
+    rows = np.array([[float(v) for v in l.split(',')] for l in open(f) if l[0].isdigit() or l[0] == '-'])
+    tr = np.column_stack([rows, np.zeros((len(rows), 4))])
+    mv = int(np.nonzero(np.hypot(np.diff(rows[:, 1]), np.diff(rows[:, 2])) > 0.003)[0][0])
+    lap = find_lap(tr, rows[mv, 0] + 2.0)
+    assert lap is not None, 'the 175936 S-track lap must close'
+    gap = math.hypot(rows[lap[1], 1] - rows[lap[0], 1], rows[lap[1], 2] - rows[lap[0], 2])
+    assert gap <= LAP_CLOSE_M and 80.0 < rows[lap[1], 0] < 100.0, (rows[lap[1], 0], gap)
+    print('PASS: race_path 17 Dec find_lap: stadium closes at the first return; half lap, never 2 m away, back with the '
+          'opposite heading, a 4.4 m loop: no lap; S track with extra turns closes at the return; 16 Dec 175936 '
+          '(testdata) closes at %.1f s, gap %.3f m, from %.1f s.' % (rows[lap[1], 0], gap, rows[lap[0], 0]))
 
 
 def _rounded_lap(r_end=0.7, hx=2.0, r=1.25, step=0.02):
