@@ -43,7 +43,8 @@ steering offset from the gyro (`yaw_rate_topic` `/ekf_shadow/in/imu`, status `mp
 pose forward. Everything else is Pure Pursuit's (speed / profile, ramp, every stop check, `/pure_pursuit/status`,
 `auto_supervisor.py --driver pure_pursuit`). Offline: `python3 pure_pursuit_driver.py --self-test` (PASS 16 Dec
 line); sim repo `python3 tools/ai_racing_line/mpc.py car` (PP vs MPC on the car model, 1.5-3.0 m/s).
-Order on the car, one step at a time, same line and session as a PP run:
+Step-by-step commands and terminals: `MPC_CAR_TESTS.md`; after each run `mpc_analyze.py --latest` says GO / NO-GO
+and prints the next command. Order on the car, one step at a time, same line and session as a PP run:
 1. `-p controller:=mpc_shadow` at the last PP speed that passed: PP drives; bag the run. Check in the status:
    `steer_mpc` close to `steer_pp` on straights, `mpc_offset_rad` steady (it is the drift: 0.02-0.04 rad expected).
 2. `-p controller:=mpc` at 1.0 m/s, then 1.5 and 2.0 (mux cap = the driver's speed as always).
