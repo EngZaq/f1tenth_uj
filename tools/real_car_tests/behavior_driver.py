@@ -72,7 +72,7 @@ BEHAVIOR_SOURCES = {
     'obstacle_detector_core.py': '853d8791a331',
     'planner_driver_core.py': '04a166012bef',
     'tracker_core.py': 'f5cfb3c1bf92',
-    'motion_core.py': '5b425405895d',
+    'motion_core.py': '65ea3fb1a80a',
 }
 SPEED_CEILING = 1.5      # = reactive_driver's ceiling (the FTG fallback refuses more); the mux cap is the real limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
@@ -283,12 +283,13 @@ def self_test():
     yld = [k for k, r in enumerate(o) if r['moving'] == 'YIELD']
     assert yld, 'crossing box never made the car yield'
     assert all(o[k]['speed'] == 0.0 for k in yld), 'speed not 0 while yielding'
-    t_in = (1.6 - 1.1) / 0.4                        # the box reaches the lane wall (|y| = 1.1 m) here
-    assert 0.05 * yld[0] < t_in + (1.1 - 0.4 - 0.125) / 0.4, 'yield after the box entered the corridor'
+    t_car = (1.6 - 0.155 - 0.125) / 0.4             # the box edge would reach the car's own width here (3.3 s)
+    assert 0.05 * yld[0] < t_car - 0.2, 'yield too late: %.2f s' % (0.05 * yld[0])
     assert o[-1]['moving'] == 'NONE' and o[-1]['speed'] > 0.2 and o[-1]['state'] == 'FOLLOW', o[-1]
     t_go = 0.05 * (yld[-1] + 1)
-    print('  crossing box: YIELD %.2f-%.2f s (box in the lane |y| < 1.1 m: %.2f-%.2f s), driving again at %.2f s'
-          % (0.05 * yld[0], 0.05 * yld[-1], (1.6 - 1.1) / 0.4, (1.6 + 1.1) / 0.4, t_go))
+    print('  crossing box: YIELD %.2f-%.2f s (box in the lane |y| < 1.1 m: %.2f-%.2f s, would reach the car\'s width at '
+          '%.2f s), driving again at %.2f s' % (0.05 * yld[0], 0.05 * yld[-1], (1.6 - 1.1) / 0.4, (1.6 + 1.1) / 0.4,
+                                               t_car, t_go))
     print('PASS behavior_driver self-test (sources identical, params, FTG crawl + wall margin + 85 % steering + '
           'ftg_* passed, FOLLOW, pose lost -> FTG, box in 1.1 m lane -> STOP, box in 2.2 m lane -> AVOID, '
           'blocked_action ftg -> FTG after 3 s, obstacle_action ftg -> FTG, moving off by default, moving on: '

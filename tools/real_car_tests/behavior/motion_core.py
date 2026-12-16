@@ -8,6 +8,7 @@ Input: tracker_core track dicts (map frame) and the racing path (frenet_core.Pat
   F26 ClassVote                            hysteresis: a class must hold `hold_s` before it is reported
   F27 predict_sd(...)                      constant-velocity prediction over `horizon_s`, in (s, d)
   F28 corridor_window(...)                 when the predicted object is inside the car's corridor |d - d_car| <= w
+  F30 DisplacementGate                     a moving class also needs the track to have MOVED disp_min in disp_window
 
 Classes (MotionParams):
   STATIC    speed < v_static (0.10 m/s: a still box reads < 0.06 m/s at 4 cm detector noise, 95 %)
@@ -15,8 +16,12 @@ Classes (MotionParams):
   CROSSING  |vd| >= cross_ratio * |vs| (heading at least 45 deg off the path direction)
   SAME      moving along the path, same direction as the car (vs > 0)
   ONCOMING  moving along the path against the car (vs < 0)
-Why Frenet and not map-frame headings: on a curved track "same direction" means "along the path at that point";
-a box pulled around a bend changes its map heading by 90 deg but stays SAME.
+  F30 (16 Dec, real bags): SAME / ONCOMING / CROSSING only if the track also moved >= disp_min (0.35 m) within the last
+  disp_window (3 s, or since it was first tracked); else STATIC. On run 181248 (15 Dec) the still boxes, seen from the
+  driving car, read up to 0.30 m/s (the detector sees a different face as the car passes, so the box centre slides)
+  but drifted at most 0.27 m for any window: without the gate they caused 2 YIELDs and 2 TRAILs while driving, with
+  it none. Cost: an object slower than about 0.12 m/s counts as still (the planner treats it as a box), and a moving
+  one is called moving 0.35 m after it is first tracked (0.9 s at 0.4 m/s, 1.4 s at 0.25 m/s).
 """
 from dataclasses import dataclass
 
@@ -33,11 +38,13 @@ class MotionParams:
     cross_ratio: float = 1.0      # |vd| / |vs| at or above = CROSSING (1.0 = 45 deg)
     max_std_vel: float = 0.10     # m/s, track velocity 1-sigma above this = UNSURE
     hold_s: float = 0.2           # s a new class must hold before ClassVote reports it
+    disp_min: float = 0.35        # m a track must have moved within disp_window to be called moving (F30)
+    disp_window: float = 3.0      # s (still boxes on 181248: drift stays below 0.27 m for any window)
     horizon_s: float = 1.5        # s of prediction
     step_s: float = 0.1           # s between prediction points
 
     def __post_init__(self):
-        for k in ('v_static', 'cross_ratio', 'max_std_vel', 'horizon_s', 'step_s'):
+        for k in ('v_static', 'cross_ratio', 'max_std_vel', 'horizon_s', 'step_s', 'disp_min', 'disp_window'):
             v = getattr(self, k)
             if not (np.isfinite(v) and v > 0):
                 raise ValueError('%s must be finite and > 0, got %r' % (k, v))
@@ -92,6 +99,32 @@ class ClassVote:
         for k in list(self.state):
             if k not in keep_ids:
                 del self.state[k]
+
+
+class DisplacementGate:
+    """F30: per track id, the positions of the last `disp_window` s. moved(id, t, x, y) -> distance from the oldest
+    kept position (the first one while the track is younger than the window). gate(cls, ...) turns a moving class into
+    STATIC when the track has not moved `disp_min`."""
+
+    def __init__(self, p=MotionParams()):
+        self.p = p
+        self.hist = {}           # id -> list of (t, x, y), oldest first
+
+    def moved(self, tid, t, x, y):
+        h = self.hist.setdefault(tid, [])
+        h.append((t, x, y))
+        while len(h) > 1 and t - h[1][0] >= self.p.disp_window:      # keep one point at or before t - window
+            h.pop(0)
+        return float(np.hypot(x - h[0][1], y - h[0][2]))
+
+    def gate(self, cls, tid, t, x, y):
+        d = self.moved(tid, t, x, y)
+        return STATIC if cls in (SAME, ONCOMING, CROSSING) and d < self.p.disp_min else cls
+
+    def forget(self, keep_ids):
+        for k in list(self.hist):
+            if k not in keep_ids:
+                del self.hist[k]
 
 
 def predict_sd(path, x, y, vx, vy, p=MotionParams()):
@@ -158,6 +191,7 @@ class MovingLayer:
         self.p = p or MovingParams()
         self.tracker = Tracker(self.p.tracker)
         self.vote = ClassVote(self.p.motion)
+        self.gate = DisplacementGate(self.p.motion)
         self.yield_until = -np.inf
         self.objects = []
         self.t = None
@@ -170,13 +204,16 @@ class MovingLayer:
         p = self.p
         self.t = t
         tracks = self.tracker.step(t, dets_xy)
-        self.vote.forget({o['id'] for o in tracks})
+        ids = {o['id'] for o in tracks}
+        self.vote.forget(ids)
+        self.gate.forget(ids)
         L = path.length if path.closed else None
         s_front = s_car + p.front_m
         objs, conflict, v_lim, why = [], None, np.inf, None
         for o in tracks:
             s, d, vs, vd = frenet_velocity(path, o['x'], o['y'], o['vx'], o['vy'])
-            cls = self.vote.update(o['id'], classify(vs, vd, o['std_vel'], p.motion), t)
+            cls = self.vote.update(o['id'], self.gate.gate(classify(vs, vd, o['std_vel'], p.motion), o['id'], t,
+                                                           o['x'], o['y']), t)
             ds = s - s_front
             if L:
                 ds = (ds + L / 2) % L - L / 2                  # signed, nearest way round
