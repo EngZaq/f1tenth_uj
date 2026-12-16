@@ -25,7 +25,8 @@
 #                                          <run>/ftg_shadow (run = the newest AUTO run folder, <= 15 min old)
 #   session.sh brake <speed> <current> [ramp]   PS4 brake-test stack (BRAKE_TABLE_TEST_PLAN.md files); terminal 2:
 #                                          session.sh run -> run_test.py --test teleop_ps4 (ramp: P4, see below)
-#   session.sh judge [current]             post-run checks on the newest run, PASS / FAIL summary
+#   session.sh judge [current]             post-run checks on the newest run, PASS / FAIL summary; 17 Dec: refused while
+#                                          the supervisor / runner, a bag recorder or the phase still runs (stop first)
 #   session.sh logs [name]                 follow the component logs
 #   session.sh status                      what runs (phase, components, PP / AMCL status once)
 #   session.sh stop                        Ctrl-C every component, then clean
@@ -654,8 +655,23 @@ steer_judge_line() {   # run json -> "steering: drive->servo X ms, servo->yaw Td
     python3 tools/real_car_tests/steer_delay.py "$1" --stages --json "$2" 2> "$2.log" | sed -n 's/^  \(steering: .*\)$/\1/p' | tail -1
 }
 
+judge_busy() {   # 17 Dec (J): -> 0 (and a list) when the run's supervisor / runner, a bag recorder or the phase still
+                 # run (16 Dec 183038: judged before stop: supervisor_events.csv missing, AMCL record open -> skipped)
+    local p busy=1 pat
+    for pat in 'auto_supervisor\.py' 'run_test\.py --test' 'bag record'; do
+        for p in $(pids_for "$pat"); do echo "  still running: pid $p $(ps -o args= -p "$p" 2>/dev/null | cut -c1-100)"; busy=0; done
+    done
+    if use_tmux && tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then echo "  tmux session '$TMUX_SESSION' (the phase) still runs"; busy=0; fi
+    [ -s "$STATE_DIR/pids" ] && { echo "  phase components listed in $STATE_DIR/pids"; busy=0; }
+    return $busy
+}
+
 phase_judge() {
-    local cur="${1:-}" run amcl verdicts=() out s
+    local cur="${1:-}" run amcl verdicts=() out s busy
+    if busy=$(judge_busy); then
+        printf '%s\n' "$busy"
+        die "judge: run session.sh stop first (quit the supervisor / runner with q, then session.sh stop, then session.sh judge)"
+    fi
     run=$(ls -d "$EVID"/real_car_tests/*_armed 2>/dev/null | sort | tail -1)
     [ -n "$run" ] || die "no run in $EVID/real_car_tests"
     say "judge: newest run $(basename "$run")"
@@ -966,8 +982,22 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     done
     out=$( SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan"* && "$out" == *"[launch]"*"slam:=false guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan ekf_inputs"* ]] || { echo "FAIL race dry run guard switches: $out"; fail=1; }
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=fixed"*"(none: fixed"* && "$out" != *guard_length_mode* ]] || { echo "FAIL race dry run guard default"; fail=1; }
+    # 17 Dec (J): judge refuses while a supervisor / runner / bag recorder / the phase runs; passes when none does
+    bash -c "exec -a 'python3 tools/real_car_tests/auto_supervisor.py --driver pure_pursuit' sleep 30" & local jp=$!
+    sleep 0.3
+    out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; phase_judge 2>&1 ); rc=$?
+    [ $rc = 2 ] && [[ "$out" == *"still running: pid $jp"*"REFUSED: judge: run session.sh stop first"* ]] || { echo "FAIL judge with a supervisor running (rc $rc): $out"; fail=1; }
+    kill $jp; wait $jp 2>/dev/null
+    bash -c "exec -a 'ros2 bag record -o /x/20261216_183020_amcl_shadow /amcl_shadow/pose' sleep 30" & jp=$!
+    sleep 0.3
+    out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; phase_judge 2>&1 ); [ $? = 2 ] && [[ "$out" == *"bag record -o /x/20261216_183020_amcl_shadow"* ]] || { echo "FAIL judge with a recorder running: $out"; fail=1; }
+    kill $jp; wait $jp 2>/dev/null
+    echo "launch 12345" > "$t/pids"
+    out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; phase_judge 2>&1 ); [ $? = 2 ] && [[ "$out" == *"phase components listed"* ]] || { echo "FAIL judge with phase pids: $out"; fail=1; }
+    rm -f "$t/pids"
+    out=$( STATE_DIR="$t"; SESSION_NO_TMUX=1; EVID="$t/none"; phase_judge 2>&1 ); [[ "$out" != *"stop first"* && "$out" == *"no run in"* ]] || { echo "FAIL judge refused with nothing running: $out"; fail=1; }
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused. 17 Dec J: judge refused (exit 2, \"run session.sh stop first\") while a supervisor / runner, a bag recorder or the phase runs."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail
