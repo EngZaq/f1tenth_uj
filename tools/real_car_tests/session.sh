@@ -124,12 +124,30 @@ SESSION_PS4_LINK="${SESSION_PS4_LINK:-python}"         # python (LinkWatch threa
 SESSION_IMU_IMPL="${SESSION_IMU_IMPL:-python}"         # python (f1tenth_imu bmi160_node) | cpp (f1tenth_imu_cpp)
 SESSION_GUARD_IMPL="${SESSION_GUARD_IMPL:-python}"     # python (numpy guard) | cpp (f1tenth_guard_cpp, mux refuses w/o it)
 SESSION_MUX_FORWARD="${SESSION_MUX_FORWARD:-0}"        # 0 (20 Hz mux timer) | 1 (mux ticks on each driver command, <= 50/s)
+# 17 Dec (G6): mux guard length / path (G1 / G2), defaults = today (fixed / arc = nothing passed). brake_table: the
+# brake-table length at the phase's brake current (auto_brake_a: 15 A for race 2.0, else 5 A); plan: race (Pure
+# Pursuit) only, the map phase's wall follower / FTG publish no plan (arc). Printed by every AUTO phase.
+SESSION_GUARD_LENGTH="${SESSION_GUARD_LENGTH:-fixed}"   # fixed (0.80 m / speed-dependent) | brake_table
+SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-arc}"         # arc (commanded steer) | plan (/pure_pursuit/plan; brake_table)
+guard_switches() {   # speed phase(map|race) -> the launch arguments of SESSION_GUARD_LENGTH / SESSION_GUARD_PATH
+    local sw=""
+    [ "$SESSION_GUARD_LENGTH" = brake_table ] || { echo ""; return 0; }
+    sw=" guard_length_mode:=brake_table guard_brake_current_a:=$(auto_brake_a "$1")"
+    [ "$SESSION_GUARD_PATH" = plan ] && [ "${2:-}" = race ] && sw+=" guard_path_source:=plan"
+    echo "$sw"
+}
+guard_say() {   # speed phase -> one printed line
+    say "[guard] SESSION_GUARD_LENGTH=$SESSION_GUARD_LENGTH SESSION_GUARD_PATH=$SESSION_GUARD_PATH -> mux:$(guard_switches "$1" "$2")$( [ "$SESSION_GUARD_LENGTH" = fixed ] && echo ' (none: fixed 0.80 m / speed-dependent, arc = today)')$( [ "$SESSION_GUARD_PATH" = plan ] && [ "$2" != race ] && echo ' (map phase: no PP plan, arc)')"
+}
 check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
     case "$SESSION_PS4_LINK" in python|cpp) ;; *) die "SESSION_PS4_LINK must be python or cpp, got '$SESSION_PS4_LINK'" ;; esac
     case "$SESSION_IMU_IMPL" in python|cpp) ;; *) die "SESSION_IMU_IMPL must be python or cpp, got '$SESSION_IMU_IMPL'" ;; esac
     case "$SESSION_GUARD_IMPL" in python|cpp) ;; *) die "SESSION_GUARD_IMPL must be python or cpp, got '$SESSION_GUARD_IMPL'" ;; esac
     case "$SESSION_MUX_FORWARD" in 0|1) ;; *) die "SESSION_MUX_FORWARD must be 0 or 1, got '$SESSION_MUX_FORWARD'" ;; esac
+    case "$SESSION_GUARD_LENGTH" in fixed|brake_table) ;; *) die "SESSION_GUARD_LENGTH must be fixed or brake_table, got '$SESSION_GUARD_LENGTH'" ;; esac
+    case "$SESSION_GUARD_PATH" in arc|plan) ;; *) die "SESSION_GUARD_PATH must be arc or plan, got '$SESSION_GUARD_PATH'" ;; esac
+    [ "$SESSION_GUARD_PATH" = arc ] || [ "$SESSION_GUARD_LENGTH" = brake_table ] || die "SESSION_GUARD_PATH=plan needs SESSION_GUARD_LENGTH=brake_table"
     case "$SESSION_JOY_COALESCE_MS" in ''|*[!0-9]*) die "SESSION_JOY_COALESCE_MS must be an integer 1..20 ms, got '$SESSION_JOY_COALESCE_MS'" ;; esac
     [ "$SESSION_JOY_COALESCE_MS" -ge 1 ] && [ "$SESSION_JOY_COALESCE_MS" -le 20 ] || die "SESSION_JOY_COALESCE_MS must be 1..20 ms (autorepeat 50 Hz = 20 ms), got '$SESSION_JOY_COALESCE_MS'"
 }
@@ -462,7 +480,8 @@ phase_map() {
     clock_policy
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
-    start launch "$(auto_launch_cmd "$v")$(stack_switches)"
+    guard_say "$v" map
+    start launch "$(auto_launch_cmd "$v")$(guard_switches "$v" map)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no driver started. Fix, then session.sh stop / session.sh map $v"; return 1; }
     start joy "$JOY_CMD"
     start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
@@ -502,7 +521,8 @@ phase_race() {
     begin_phase "race_v$v"
     say "RACE phase $v m/s on $map, path $path. Car ON THE TAPED FOOTPRINT (= map origin) before this; never carry it after."
     echo "No live SLAM in the race (slam:=false): /map = the saved map from map_republisher, AMCL on the same file."
-    start launch "$(auto_launch_cmd "$v" noslam $prof)$(stack_switches)"
+    guard_say "$v" race
+    start launch "$(auto_launch_cmd "$v" noslam $prof)$(guard_switches "$v" race)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no AMCL / PP started. Fix, then session.sh stop / session.sh race $v"; return 1; }
     start map_pub "$(map_pub_cmd "$map")"
     if [ "$DRY" != 1 ]; then
@@ -933,8 +953,18 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     bash -c "exec -a 'ros2 topic hz /scan' sleep 30" & local fp3=$!
     sleep 0.2; out=$( topic_tool_warning 2>&1 ); [[ "$out" == *"WARNING: ros2 topic hz / echo running"*"$fp3"* ]] || { echo "FAIL topic tool warning: $out"; fail=1; }
     kill $fp1 $fp2 $fp3; wait $fp1 $fp2 $fp3 2>/dev/null
+    # 17 Dec G6: guard switches: defaults pass nothing; brake_table at the phase current; plan in race only
+    [ -z "$(guard_switches 1.0 race)" ] || { echo "FAIL default guard switches"; fail=1; }
+    [ "$(SESSION_GUARD_LENGTH=brake_table; guard_switches 2.0 race)" = " guard_length_mode:=brake_table guard_brake_current_a:=15" ] || { echo "FAIL guard brake_table 2.0"; fail=1; }
+    [ "$(SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; guard_switches 1.0 race)" = " guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan" ] || { echo "FAIL guard plan race"; fail=1; }
+    [ "$(SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; guard_switches 0.5 map)" = " guard_length_mode:=brake_table guard_brake_current_a:=5" ] || { echo "FAIL guard plan map"; fail=1; }
+    for bad in "SESSION_GUARD_LENGTH=long" "SESSION_GUARD_PATH=map" "SESSION_GUARD_PATH=plan"; do
+        out=$( eval "$bad"; check_switches 2>&1 ); [ $? = 2 ] || { echo "FAIL $bad accepted"; fail=1; }
+    done
+    out=$( SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan"* && "$out" == *"[launch]"*"slam:=false guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan ekf_inputs"* ]] || { echo "FAIL race dry run guard switches: $out"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=fixed"*"(none: fixed"* && "$out" != *guard_length_mode* ]] || { echo "FAIL race dry run guard default"; fail=1; }
     local sw_fail=$fail
-    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs."
+    [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused."
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
     return $fail

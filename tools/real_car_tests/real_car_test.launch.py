@@ -251,6 +251,41 @@ def guard_impl_params(txt):
     raise RuntimeError('guard_impl must be python or cpp, got %r' % txt)
 
 
+GUARD_LENGTH_MODES = ('fixed', 'brake_table')
+GUARD_PATH_SOURCES = ('arc', 'plan')
+BRAKE_TABLE_YAML = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'config', 'real_car',
+                                'brake_table.yaml')
+
+
+def guard_length_params(mode_txt, source_txt, current_txt, table_txt=''):
+    """17 Dec G1 / G2: launch guard_length_mode fixed (default: nothing passed, the mux's 0.80 m / speed-dependent
+    guard) | brake_table (+ guard_brake_table = config/real_car/brake_table.yaml unless given, guard_brake_current_a
+    = guard_brake_current_a, default 5.0); guard_path_source arc (default, nothing passed) | plan (needs brake_table).
+    -> mux '-p' list"""
+    m = str(mode_txt).strip().lower() or 'fixed'
+    src = str(source_txt).strip().lower() or 'arc'
+    if m not in GUARD_LENGTH_MODES:
+        raise RuntimeError('guard_length_mode must be fixed or brake_table, got %r' % mode_txt)
+    if src not in GUARD_PATH_SOURCES:
+        raise RuntimeError('guard_path_source must be arc or plan, got %r' % source_txt)
+    if src == 'plan' and m != 'brake_table':
+        raise RuntimeError('guard_path_source:=plan needs guard_length_mode:=brake_table')
+    if m == 'fixed':
+        if str(current_txt).strip() not in ('', '5', '5.0'):
+            raise RuntimeError('guard_brake_current_a only with guard_length_mode:=brake_table')
+        return []
+    try:
+        a = float(str(current_txt).strip() or '5.0')
+    except ValueError:
+        raise RuntimeError('guard_brake_current_a must be a number, got %r' % current_txt)
+    table = os.path.realpath(os.path.expanduser(str(table_txt).strip() or BRAKE_TABLE_YAML))
+    if not os.path.isfile(table):
+        raise RuntimeError('guard brake table not found: %s' % table)
+    out = ['-p', 'guard_length_mode:=brake_table', '-p', 'guard_brake_table:=%s' % table,
+           '-p', 'guard_brake_current_a:=%.1f' % a]
+    return out + (['-p', 'guard_path_source:=plan'] if src == 'plan' else [])
+
+
 def mux_forward_params(txt):
     """14 Dec: launch mux_forward_on_arrival false (default: nothing passed, 20 Hz timer only) | true = mux
     forward_on_arrival:=true (a driver command runs the mux tick at once, at most 50 / s). -> mux '-p' list"""
@@ -532,6 +567,22 @@ def self_test():
         raise AssertionError('imu_impl rust accepted')
     except RuntimeError:
         pass
+    # 17 Dec G1 / G2: guard_length_mode / guard_path_source (defaults = nothing passed)
+    assert guard_length_params('', '', '') == [] and guard_length_params('fixed', 'arc', '') == []
+    bt = guard_length_params('brake_table', '', '15')
+    assert bt[:2] == ['-p', 'guard_length_mode:=brake_table'] and bt[-1] == 'guard_brake_current_a:=15.0', bt
+    assert bt[3].endswith('config/real_car/brake_table.yaml') and os.path.isfile(bt[3].split(':=', 1)[1])
+    assert guard_length_params('brake_table', 'plan', '')[-2:] == ['-p', 'guard_path_source:=plan']
+    assert 'guard_brake_current_a:=5.0' in guard_length_params('brake_table', 'arc', '')
+    for bad in (('fast', '', ''), ('', 'map', ''), ('fixed', 'plan', ''), ('fixed', '', '15'),
+                ('brake_table', '', 'x'), ('brake_table', '', '5', '/nonexistent.yaml')):
+        try:
+            guard_length_params(*bad)
+            raise AssertionError('guard length accepted %r' % (bad,))
+        except RuntimeError:
+            pass
+    print('PASS: 17 Dec guard_length_mode fixed (default, not passed) / brake_table (+ brake_table.yaml + current, '
+          'default 5.0 A); guard_path_source arc (default) / plan (only with brake_table); bad values refused.')
     print('PASS: 14 Dec guard_impl python (default, not passed) / cpp -> mux guard_impl:=cpp; mux_forward_on_arrival '
           'false (default, not passed) / true -> forward_on_arrival:=true; imu_impl python (f1tenth_imu bmi160_node, '
           'default) / cpp (f1tenth_imu_cpp bmi160_node_cpp), node name bmi160 in both; other values refused.')
@@ -700,7 +751,11 @@ def generate_launch_description():
                      LaunchConfiguration('guard_speed_dependent').perform(context)) + guard_decel_params(
                      LaunchConfiguration('guard_decel_mps2').perform(context),
                      LaunchConfiguration('guard_speed_dependent').perform(context)) + guard_impl_params(
-                     LaunchConfiguration('guard_impl').perform(context)) + mux_forward_params(
+                     LaunchConfiguration('guard_impl').perform(context)) + guard_length_params(
+                     LaunchConfiguration('guard_length_mode').perform(context),
+                     LaunchConfiguration('guard_path_source').perform(context),
+                     LaunchConfiguration('guard_brake_current_a').perform(context),
+                     LaunchConfiguration('guard_brake_table').perform(context)) + mux_forward_params(
                      LaunchConfiguration('mux_forward_on_arrival').perform(context)) + [
                  '-p', 'max_speed_mps:=%s' % speed_txt,
                  '-p', 'max_steer_rad:=%s' % max_steer.perform(context)] + mux_steer_side_params(
@@ -752,6 +807,18 @@ def generate_launch_description():
         DeclareLaunchArgument('guard_impl', default_value='python',
                               description='14 Dec: mux swept-path guard core python (default, not passed) or cpp '
                                           '(f1tenth_guard_cpp, bit-identical; mux refuses to start without it).'),
+        DeclareLaunchArgument('guard_length_mode', default_value='fixed',
+                              description='17 Dec G1: fixed (default, nothing passed: the 0.80 m / speed-dependent '
+                                          'guard) | brake_table (v x 0.10 + d_brake(v) + 0.15 m from '
+                                          'config/real_car/brake_table.yaml at guard_brake_current_a).'),
+        DeclareLaunchArgument('guard_path_source', default_value='arc',
+                              description='17 Dec G2: arc (default) | plan (sweep along /pure_pursuit/plan; needs '
+                                          'guard_length_mode:=brake_table; FTG / wall follower: always arc).'),
+        DeclareLaunchArgument('guard_brake_current_a', default_value='',
+                              description='17 Dec: active brake current of the brake-table rows (default 5.0; '
+                                          'session.sh: 15 for race 2.0). Only with guard_length_mode:=brake_table.'),
+        DeclareLaunchArgument('guard_brake_table', default_value='',
+                              description='17 Dec: brake table yaml (default config/real_car/brake_table.yaml).'),
         DeclareLaunchArgument('mux_forward_on_arrival', default_value='false',
                               description='14 Dec: true = the mux ticks on each /exploration/drive arrival (at most '
                                           '50 / s); false (default) = 20 Hz timer only.'),
