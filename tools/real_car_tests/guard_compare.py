@@ -579,7 +579,7 @@ def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30,
     tracker = ppd.Tracker(path, {}, wheelbase=pg.WHEELBASE_M) if path is not None else None
     t0 = run.scan_t[0, 1] + t_start_rel
     # recorded trajectory (odom) from t0: arc length
-    tt = np.arange(t0, min(t0 + 8.0, run.odom[-1, 0]), 0.005)
+    tt = np.arange(t0, min(t0 + max(8.0, (gap_m + 1.5) / max(speed, 0.1) + 2.0), run.odom[-1, 0]), 0.005)
     P = np.array([run.odom_at(x) for x in tt])
     s = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(P[:, 0]), np.diff(P[:, 1])))])
     bumper = pg.FRONT_BODY_X_M
@@ -623,9 +623,10 @@ def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30,
         if r is None:
             s_car += ds
             continue
-        for cname, (stop, det) in r.items():
+        for cname, val in r.items():
             if cname == '_v':
                 continue
+            stop, det = val
             if stop and cname not in first:
                 first[cname] = dict(gap_m=round(gap, 3), **{k_: v for k_, v in det.items() if k_ in ('travel', 'ttc', 'source')})
         s_car += ds
@@ -637,6 +638,50 @@ def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30,
                           verdict='PASS' if f and f['gap_m'] >= req - 1e-9 else 'FAIL')
     return dict(run=run.name, label=label, speed=speed, brake_a=brake_a, t_start=t_start_rel, gap_m=gap_m,
                 box_centre=[round(bx, 3), round(by, 3)], results=res)
+
+
+def s2_times(run, lead_m=2.3, min_frac=0.85):
+    """-> {'straight': t_rel, 'bend': t_rel}: the first AUTO_ACTIVE scan time at >= min_frac x the run speed whose
+    recorded path over the next lead_m turns < 5 deg (straight) / > 40 deg (bend), with no S-a stop in the next 3 s"""
+    target = float(run.meta.get('speed') or 0.0)
+    out = {}
+    t0 = run.scan_t[0, 1]
+    for i in range(0, len(run.scan_t), 4):
+        t_bag, ts = run.scan_t[i]
+        if not run.active(t_bag) or run.v_meas(t_bag) < min_frac * target:
+            continue
+        tt = np.arange(ts, min(ts + max(6.0, (lead_m + 1.5) / max(target, 0.1) + 1.0), run.odom[-1, 0]), 0.01)
+        if tt.size < 10:
+            continue
+        P = np.array([run.odom_at(x) for x in tt])
+        sarc = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(P[:, 0]), np.diff(P[:, 1])))])
+        if sarc[-1] < lead_m + 1.0:
+            continue
+        j = int(np.searchsorted(sarc, lead_m))
+        turn = abs(math.degrees(P[j, 2] - P[0, 2]))
+        kind = 'straight' if turn < 5.0 else ('bend' if turn > 40.0 else None)
+        if kind and kind not in out:
+            out[kind] = round(ts - t0, 2)
+        if len(out) == 2:
+            break
+    return out
+
+
+def s2(runs_by_speed, table):
+    """runs_by_speed {speed: (Run, brake A)}; 2.5 / 3.0 use the 2.0 run's geometry"""
+    rows = []
+    for speed in (0.5, 1.0, 2.0, 2.5, 3.0):
+        src = runs_by_speed[min(speed, 2.0)]
+        run, a = src
+        for kind, t in sorted(s2_times(run).items()):
+            r = s2_case(run, table, t, speed, a, '%s (%s %s at %.2f s)' % (kind, run.name[:15],
+                                                                           'recorded' if speed <= 2.0 else 'scaled', t))
+            if r:
+                rows.append(r)
+                print(json.dumps(dict(speed=speed, kind=kind, res={k: (v['verdict'], (v['first_stop'] or {}).get('gap_m'),
+                                                                     v['required_m']) for k, v in r['results'].items()})),
+                      flush=True)
+    return rows
 
 
 # ---------------------------------------------------------------- S3: the 0.50 m gap rule (synthetic)
@@ -785,11 +830,21 @@ def main():
     ap.add_argument('--cache', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--brake-table', default=str(BRAKE_TABLE_YAML))
-    ap.add_argument('--s2', action='store_true', help='also the S2 injection cases (needs 165008 / 182616 / 183038)')
+    ap.add_argument('--s2', action='store_true', help='S2 injection only: --runs = one run per speed (0.5 / 1.0 / 2.0)')
     a = ap.parse_args()
     table = load_brake_table(a.brake_table)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.s2:
+        by = {}
+        for r in a.runs:
+            c, m = extract(r, a.cache)
+            run = Run(c, m, a.evidence)
+            by[float(run.meta['speed'])] = (run, 15.0 if float(run.meta['speed']) >= 2.0 else 5.0)
+        rows = s2(by, table)
+        (out / 's2.json').write_text(json.dumps(rows, indent=1, default=float))
+        print('-> %s/s2.json' % out)
+        return 0
     s1 = []
     for r in a.runs:
         c, m = extract(r, a.cache)
