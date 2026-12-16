@@ -9,7 +9,7 @@
 # runs it). Target: terminal 1 = session.sh <phase> + session.sh logs, terminal 2 = session.sh run.
 #
 #   session.sh clean                       leftover cleanup (pkill list, sleep 3, ros2 daemon stop) + preflight clean
-#   session.sh map <speed>                 mapping lap: launch (odom_source ekf, live SLAM) + joy_node + odom monitor;
+#   session.sh map <speed>                 mapping lap (mapping speed 0.5 m/s, 17 Dec): launch (odom_source ekf, live SLAM) + joy_node + odom monitor;
 #                                          terminal 2: session.sh run -> auto_supervisor --driver reactive (records)
 #                                          + the 6 Dec wall driver (started by this command after the preflight)
 #   session.sh race <speed> [map_dir] [--profile]   (2.0: --profile required, 13 Dec)
@@ -480,6 +480,7 @@ phase_map() {
     clock_policy
     begin_phase "map_v$v"
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
+    say "mapping speed 0.5 m/s (17 Dec M: 16 Dec map at 1.0 drifted, SLAM lap-end 1.47 m; at 0.5 it closed in 0.08 m; build_map.sh refuses a lap-end error > 0.30 m)$( [ "$v" = 0.5 ] || echo ": THIS RUN IS AT $v m/s")"
     guard_say "$v" map
     start launch "$(auto_launch_cmd "$v")$(guard_switches "$v" map)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no driver started. Fix, then session.sh stop / session.sh map $v"; return 1; }
@@ -912,6 +913,8 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     # 14 Dec (G2): ps4_link_node next to joy_node in map / race / brake (print only: placeholder path); run lines
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[joy]"*"[ps4_link]"*"ps4_link_node --ros-args -p hidraw_path:=<hidraw"* ]] || { echo "FAIL race ps4_link line: $out"; fail=1; }
     out=$( DRY=1; EVID="$t"; phase_map 0.3 2>&1 ); [[ "$out" == *"[ps4_link]"* ]] || { echo "FAIL map ps4_link"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_map 0.5 2>&1 ); [[ "$out" == *"mapping speed 0.5 m/s"* && "$out" != *"THIS RUN IS AT"* ]] || { echo "FAIL map 0.5 text"; fail=1; }
+    out=$( DRY=1; EVID="$t"; phase_map 1.0 2>&1 ); [[ "$out" == *"THIS RUN IS AT 1.0 m/s"* ]] || { echo "FAIL map 1.0 text"; fail=1; }
     out=$( DRY=1; EVID="$t"; phase_brake 1.0 5 2>&1 ); [[ "$out" == *"[ps4_link]"* ]] || { echo "FAIL brake ps4_link"; fail=1; }
     printf 'PHASE=race\nSPEED=2.0\nDRIVER=pure_pursuit\nPS4_LINK=cpp\n' > "$t/state.env"
     out=$( STATE="$t/state.env"; run_cmd "x" ); [[ "$out" == *"auto_supervisor.py --driver pure_pursuit --ps4-link-source cpp --note"* ]] || { echo "FAIL run_cmd cpp: $out"; fail=1; }

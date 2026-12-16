@@ -22,6 +22,10 @@
 #   rsync keeps the 134341 exclude and is followed by zstd -t on each copied .zstd (a failure stops with the name).
 #   TAG: default = the run's date (YYYYMMDD). A second map on the same day: --tag 20261210_2 (sorts after).
 #   Env: JETSON (default ftenth@10.172.154.86), LOCAL_EVID (default ~/Data/real_car_evidence).
+#   17 Dec (M): after the map checks, the lap closure is printed (SLAM trajectory in the final map: lap start = the start
+#   mark, lap end = race_path.find_lap: back within 0.6 m and 45 deg after leaving by 2 m; distance + heading) next to the
+#   RF2O / EKF / SLAM closure table of the rebuild; a SLAM lap-end error > 0.30 m (or no lap) refuses the racing line
+#   (exit 4, nothing copied) unless SESSION_MAP_FORCE=1 (printed). Map at 0.5 m/s (16 Dec: 1.0 drifted).
 #   Prints the time of every step and the total.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,6 +54,31 @@ print('\033[31;1mINFEASIBLE RACING LINE: needs %.0f %% of the %s steering lock a
                                             '?' if w.get('s') is None else '%.2f' % w['s'],
                                             100 * float(j.get('steer_margin') or 0.85)))
 sys.exit(1)
+PY
+}
+MAP_CLOSE_MAX_M=0.30   # 17 Dec (M): SLAM lap-end error above this refuses the race line (SESSION_MAP_FORCE=1 overrides)
+lap_closure_check() {   # SLAM trajectory csv (t,x,y,yaw in the final map) -> prints the lap closure; 0 ok, 1 refused
+    python3 - "$1" "$MAP_CLOSE_MAX_M" "$HERE" <<'PY'
+import math, sys
+import numpy as np
+sys.path.insert(0, sys.argv[3])
+import race_path as rp
+lim = float(sys.argv[2])
+a = np.genfromtxt(sys.argv[1], delimiter=',', names=True)
+tr = np.column_stack([a['t'], a['x'], a['y'], a['yaw'], np.zeros((a.size, 4))])
+lap = rp.find_lap(tr, tr[0, 0])
+if lap is None:
+    print('lap closure (SLAM trajectory in the final map, find_lap from the start mark): NO LAP: the car never came back '
+          'within %.1f m of the start with the heading within %.0f deg after leaving it by %.1f m' % (
+              rp.LAP_CLOSE_M, rp.LAP_HEADING_DEG, rp.LAP_LEAVE_M))
+    sys.exit(1)
+i0, i1 = lap
+d = math.hypot(tr[i1, 1] - tr[i0, 1], tr[i1, 2] - tr[i0, 2])
+h = math.degrees(math.atan2(math.sin(tr[i1, 3] - tr[i0, 3]), math.cos(tr[i1, 3] - tr[i0, 3])))
+print('lap closure (SLAM trajectory in the final map): start (%.2f, %.2f) at %.1f s -> lap end (%.2f, %.2f) at %.1f s: '
+      'distance %.3f m, heading %+.1f deg (limit %.2f m)' % (tr[i0, 1], tr[i0, 2], 0.0, tr[i1, 1], tr[i1, 2],
+                                                           tr[i1, 0] - tr[0, 0], d, h, lim))
+sys.exit(0 if d <= lim else 1)
 PY
 }
 ssh_help() {
@@ -112,7 +141,32 @@ self_test() {   # no ROS, no Jetson: the INFEASIBLE refusal on a feasible / infe
     out=$(JETSON=nobody@127.0.0.2 SSH_OPTS="$SSH_OPTS -o ConnectTimeout=2" bash -c "$(declare -f ssh_check ssh_help); ssh_check" < /dev/null)
     [[ "$out" == *"ssh-keygen -t ed25519"* && "$out" == *"ssh-copy-id nobody@127.0.0.2"* ]] || { echo "FAIL ssh help: $out"; fail=1; }
     [[ "$SSH_OPTS" == *"BatchMode=yes"* ]] || { echo "FAIL BatchMode"; fail=1; }
+    # 17 Dec (M): lap closure on a SLAM trajectory: a stadium lap back at the start 0.10 m off passes, 0.45 m off and
+    # one that never comes back are refused
+    for case in "0.10 0" "0.45 1" "none 1"; do
+        set -- $case
+        python3 - "$td/traj.csv" "$1" <<'PY'
+import math, sys
+off = sys.argv[2]
+with open(sys.argv[1], 'w') as f:
+    f.write('t,x,y,yaw\n')
+    pts = [(0.0, 0.0, 0.0)] * 40
+    L = 2 * math.pi * 1.5
+    for k in range(int(L / 0.05) + 40):
+        s = k * 0.05
+        a = s / 1.5
+        r = 1.5 + (0.0 if off == 'none' else float(off) * min(1.0, s / L)) if s <= L else 1.5 + (0 if off == 'none' else float(off))
+        if off == 'none' and s > 0.5 * L:
+            break
+        pts.append((r * math.sin(a), 1.5 - r * math.cos(a), a))
+    for i, (x, y, th) in enumerate(pts):
+        f.write('%.3f,%.4f,%.4f,%.4f\n' % (i * 0.05, x, y, th))
+PY
+        out=$(lap_closure_check "$td/traj.csv"); rc=$?
+        [ $rc = "$2" ] || { echo "FAIL lap closure $1 rc $rc: $out"; fail=1; }
+    done
     rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec: lap closure from the SLAM trajectory (find_lap from the start mark): 0.10 m off passes, 0.45 m off and no return refused (limit $MAP_CLOSE_MAX_M m, SESSION_MAP_FORCE=1 overrides)."
     [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
     return $fail
 }
@@ -217,6 +271,16 @@ if r:
         t['x'], t['y'], t['yaw_deg'], r['median_m'], r['p95_m'], 100 * r['within_5cm'], 100 * r['within_10cm'], 100 * r['overlap_share']))
 print('map checks: %s' % j['verdict'])
 PY
+echo "RF2O / EKF / SLAM closure at the start mark (rebuild.log, as before):"
+grep -A5 '^| map | lap closure at the start mark' "$OUT/rebuild.log" | sed 's/^/  /'
+if ! lap_closure_check "$OUT/rebuild/ekf/map_lc_on_trajectory.csv"; then
+    if [ "${SESSION_MAP_FORCE:-0}" = 1 ]; then
+        printf '\033[33mSESSION_MAP_FORCE=1: the lap closure check FAILED and is overridden by the operator; racing line built anyway.\033[0m\n'
+    else
+        printf '\033[31;1mMAP REFUSED FOR RACING: SLAM lap-end error above %.2f m (or no lap). Re-map at 0.5 m/s (16 Dec: 1.0 m/s drifted, 0.5 closed in 0.08 m), or SESSION_MAP_FORCE=1 to build the line anyway.\033[0m\n' "$MAP_CLOSE_MAX_M"
+        exit 4
+    fi
+fi
 done_step "3 map checks"
 
 # 4. racing line
