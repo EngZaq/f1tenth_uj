@@ -1,0 +1,15 @@
+# brake_table.yaml (17 Dec, item G1): measured brake distances (brake command -> rest, m) per active brake current and
+# speed, for the mux guard_length_mode brake_table (checked length past the bumper = v x 0.10 + d_brake(v) + 0.15 m,
+# minimum 0.20 m) and tools/real_car_tests/guard_compare.py. Several rows at one current / speed: the LARGEST is used.
+# Below the lowest speed of a current: v^2 scaling from it; between rows: linear; above the highest: v^2 scaling from
+# it and the guard reports length_extrapolated true. New brake tests: add rows (current_a, speed_mps, d_brake_m, source).
+# Source 16 Dec analysis: wheel distance 12 Dec + Moatasem's videos 885-887. NOTE: the 12 Dec 15 A RF2O / LiDAR / ttr
+# stop measures were up to 2x the wheel distance (run_info brake_gate DISAGREE rows); the rows below are the
+# wheel + video values Moatasem accepted.
+rows:
+  - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.45, source: "12 Dec wheels + video 885-887 (min)"}
+  - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.58, source: "12 Dec wheels + video 885-887 (max)"}
+  - {current_a: 15, speed_mps: 2.0, d_brake_m: 0.42, source: "12 Dec wheels + video 885-887 (min)"}
+  - {current_a: 15, speed_mps: 2.0, d_brake_m: 0.55, source: "12 Dec wheels + video 885-887 (max)"}
+  - {current_a: 15, speed_mps: 2.5, d_brake_m: 0.57, source: "12 Dec wheels + video 885-887 (min)"}
+  - {current_a: 15, speed_mps: 2.5, d_brake_m: 0.70, source: "12 Dec wheels + video 885-887 (max)"}
