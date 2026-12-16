@@ -41,7 +41,7 @@ v_max_mps with speed_profile). Evidence folder <stamp>_auto_pp_v<speed>_...; the
   After q the recorder gets up to 60 s to close, then zstd -t: BAG CHECK PASS / FAIL printed and written to
   run_info.json bag_check; the same for <run>/ekf_inputs and <run>/ftg_shadow when present (still recording ->
   RECORDING: session.sh stop runs --check-bags <run> once they are closed).
-  python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
+  python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit|behavior]
   python3 auto_supervisor.py --check-bags RUN_DIR      (bag check of a finished run, no ROS)
   python3 auto_supervisor.py --self-test
 """
@@ -106,7 +106,11 @@ DRIVERS = dict(reactive=dict(status='/reactive_driver/status', node='reactive_dr
                              tag='auto_reactive', script='reactive_driver.py', bag=[]),
                pure_pursuit=dict(status='/pure_pursuit/status', node='pure_pursuit_driver',
                                  module='pure_pursuit_driver', tag='auto_pp', script='pure_pursuit_driver.py',
-                                 bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']))
+                                 bag=['/pure_pursuit/status', '/pure_pursuit/xte', '/amcl_shadow/pose']),
+               # 9 Dec (Ahmad): --driver behavior = behavior_driver.py (planner + FTG fallback + FSM; 16 Dec: moving)
+               behavior=dict(status='/behavior_driver/status', node='behavior_driver', module='behavior_driver',
+                             tag='auto_behavior', script='behavior_driver.py',
+                             bag=['/behavior_driver/status', '/amcl_shadow/pose']))
 
 
 class ClockWatch:
@@ -451,6 +455,10 @@ def self_test():
     ok = dict(method='brake')
     assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0) == []
     assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0, driver='pure_pursuit') == []   # 6 Dec
+    assert auto_problems(st, drv, 1, ok, None, True, 12620.0, 8414.0, driver='behavior') == []       # 9 Dec
+    assert 'start behavior_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0,
+                                                       driver='behavior')[0]
+    assert DRIVERS['behavior']['tag'] == 'auto_behavior' and '/behavior_driver/status' in DRIVERS['behavior']['bag']
     assert 'start pure_pursuit_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0,
                                                            driver='pure_pursuit')[0]
     assert 'start reactive_driver.py' in auto_problems(st, None, 1, ok, None, True, 12620.0, 8414.0)[0]
@@ -1106,7 +1114,8 @@ def main():
     ap.add_argument('--out-root')
     ap.add_argument('--note', default='')
     ap.add_argument('--driver', choices=sorted(DRIVERS), default='reactive',
-                    help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); default reactive')
+                    help='6 Dec: pure_pursuit = pure_pursuit_driver.py (/pure_pursuit/status); 9 Dec: behavior = '
+                         'behavior_driver.py (/behavior_driver/status); default reactive')
     ap.add_argument('--check-bags', metavar='RUN_DIR', help='13 Dec: bag check of a finished run (no ROS)')
     ap.add_argument('--ps4-link-source', choices=rt.PS4_LINK_SOURCES, default='python',
                     help='14 Dec: hidraw link heartbeat: python (default, LinkWatch reader thread) or cpp '
