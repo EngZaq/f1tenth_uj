@@ -40,6 +40,10 @@ measure). With steer_delay_s > 0 the pose is first moved v x steer_delay_s ahead
 pose. The stop checks (XTE, heading, ages) stay on the measured pose.
 Debug: /pure_pursuit/status (JSON), /pure_pursuit/lookahead (PointStamped), /pure_pursuit/xte (Float32),
 /pure_pursuit/lookahead_m (Float32), /pure_pursuit/target_speed (Float32), /pure_pursuit/path (nav_msgs/Path, latched).
+17 Dec (P3): /pure_pursuit/plan (nav_msgs/Path, frame base_link, stamped with the pose time = the odometry / map TF
+stamp used): the path from the closest point forward 3.0 m every 0.05 m (61 points), every tick with a pose; the mux
+uses it with guard_path_source:=plan. 17 Dec (P): the C++ port is f1tenth_pure_pursuit_cpp pure_pursuit_driver (same
+node name, parameters, topics; status key impl = cpp / python); this file stays the default and the fallback.
 
   python3 pure_pursuit_driver.py --ros-args -p path_csv:=<path.csv> [-p speed_mps:=0.3 ...]   node
   python3 pure_pursuit_driver.py --sim <path.csv> [--out DIR]      kinematic bicycle tests (straight, circle, path)
@@ -189,6 +193,26 @@ def speed_profile(path, v_max, a_lat, a_accel, a_brake):
     vv = 0.5 * (v + np.roll(v, -1))
     lap = float(np.sum(seg / np.maximum(vv, 1e-3)))
     return v, dict(lap_time_s=round(lap, 2), v_min=round(float(v.min()), 3), v_max=round(float(v.max()), 3))
+
+
+PLAN_LENGTH_M = 3.0      # 17 Dec (P3): /pure_pursuit/plan = the path from the closest point forward this far,
+PLAN_SPACING_M = 0.05    # every this many metres, in base_link (the mux's guard_path_source plan)
+
+
+def plan_points(path, k, pose, length=PLAN_LENGTH_M, spacing=PLAN_SPACING_M):
+    """17 Dec (P3): path points from index k (closest) forward `length` m of arc every `spacing` m, in the base_link
+    frame of `pose` (x, y, yaw map) -> (px, py). Closed path wraps. (= guard_compare.plan_points; f1tenth_pure_pursuit_cpp
+    pp_core plan_points gives the same numbers.)"""
+    s, L = path['s'], path['length']
+    su = s[k] + np.arange(0.0, length + 1e-9, spacing)
+    ss = np.concatenate([s, [L]])
+    xx = np.concatenate([path['x'], [path['x'][0]]])
+    yy = np.concatenate([path['y'], [path['y'][0]]])
+    su = np.mod(su, L)
+    gx, gy = np.interp(su, ss, xx), np.interp(su, ss, yy)
+    c, sn = math.cos(pose[2]), math.sin(pose[2])
+    dx, dy = gx - pose[0], gy - pose[1]
+    return c * dx + sn * dy, -sn * dx + c * dy
 
 
 # ---------------------------------------------------------------- pose composition (pure)
@@ -908,6 +932,18 @@ def self_test():
     # 6 Dec: supervisor fields (auto_supervisor --driver pure_pursuit)
     assert supervisor_fields(validate({})) == dict(mode='pure_pursuit', speed_param=0.3, limits=[0.349, -0.315])
     assert supervisor_fields(validate(dict(speed_profile=True, v_max_mps=1.5)))['speed_param'] == 1.5
+    # 17 Dec P3: the plan = 61 points from the closest point forward 3.0 m every 0.05 m in base_link; wraps
+    ov = oval_path(2.0, 1.0)
+    k0 = 10
+    pose0 = (float(ov['x'][k0]), float(ov['y'][k0]) + 0.1, float(ov['yaw'][k0]) + 0.05)
+    px_, py_ = plan_points(ov, k0, pose0)
+    assert len(px_) == 61 and abs(px_[0] - (math.cos(pose0[2]) * 0.0 + math.sin(pose0[2]) * -0.1)) < 1e-9
+    arc = np.sum(np.hypot(np.diff(px_), np.diff(py_)))
+    assert abs(arc - 3.0) < 0.02, arc                                      # chords of a 3.0 m arc
+    pw, _ = plan_points(ov, ov['n'] - 3, pose0)                            # wraps past the end of the CSV
+    assert len(pw) == 61 and np.all(np.isfinite(pw))
+    print('PASS: pure_pursuit_driver 17 Dec P3: /pure_pursuit/plan = 61 points, closest point forward 3.0 m every '
+          '0.05 m (chord sum %.3f m), base_link of the pose, wraps at the CSV end.' % arc)
     print('PASS: pure_pursuit_driver: parameters checked; AMCL x odometry composition exact; speed profile '
           '(sqrt(a_lat/|k|), accel + brake passes); straight and R 1.5 m circle at 0.3/0.7/1.0 m/s XTE RMS <= 0.08, '
           'max <= 0.20 m, clamp <= 0.5 s (0.1 s steering delay); 0.3 m / 15 deg start converges; 0.5 s pose dropout '
@@ -975,6 +1011,8 @@ def main_node():
             self.vt_pub = self.create_publisher(Float32, '/pure_pursuit/target_speed', 10)
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.path_pub = self.create_publisher(PathMsg, '/pure_pursuit/path', latched)
+            self.plan_pub = self.create_publisher(PathMsg, '/pure_pursuit/plan', 10)     # 17 Dec P3
+            self.pose_stamp = None
             # 10 Dec: TRANSIENT_LOCAL + reliable, depth 1 = what amcl offers on its pose topic (6 Dec bag metadata):
             # PP started after AMCL still gets AMCL's latched pose (6 Dec 155059 sat in NO_POSE for the whole run)
             amcl_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -1050,6 +1088,7 @@ def main_node():
                 tf = self.tfb.lookup_transform(p.map_frame, p.base_frame, Time())
                 age = now_s - stamp_s(tf.header.stamp)
                 if age <= p.max_pose_age_s:
+                    self.pose_stamp = tf.header.stamp
                     return ((tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)),
                             age, 'tf', None)
             except TransformException:
@@ -1061,6 +1100,7 @@ def main_node():
             except TransformException:
                 return None, None, 'none', None
             o = (tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation))
+            self.pose_stamp = tf.header.stamp
             return compose(self.C, o), now_s - stamp_s(tf.header.stamp), 'amcl+odom', now_s - self.amcl_stamp
 
         def tick(self):
@@ -1095,11 +1135,23 @@ def main_node():
                 self.xte_pub.publish(Float32(data=float(r['xte'])))
                 self.ld_pub.publish(Float32(data=float(r['Ld'])))
                 self.vt_pub.publish(Float32(data=float(r['v_target'])))
+                # 17 Dec P3: the plan from the closest point (measured pose), base_link, stamped with the pose time
+                px, py = plan_points(self.tr.path, r['idx'], pose)
+                pl = PathMsg()
+                pl.header.stamp = self.pose_stamp
+                pl.header.frame_id = p.base_frame
+                for qx, qy in zip(px, py):
+                    ps = PoseStamped()
+                    ps.header = pl.header
+                    ps.pose.position.x, ps.pose.position.y = float(qx), float(qy)
+                    ps.pose.orientation.w = 1.0
+                    pl.poses.append(ps)
+                self.plan_pub.publish(pl)
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items() if k != 'target'}
             st.update(source=src, pose_age_s=None if age is None else round(age, 3),
                       amcl_age_s=None if amcl_age is None else round(amcl_age, 2),
                       amcl_age_from_motion_start=p.amcl_age_from_motion_start, mux_mode=mux_mode, mux_fresh=fresh,
-                      v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(p))
+                      v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(p), impl='python')
             self.st_pub.publish(String(data=json.dumps(st, default=str)))
 
     rclpy.init()
