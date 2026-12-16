@@ -2,7 +2,9 @@
 """gen_vectors.py (14 Dec, item D): test vectors for test_guard_core from the numpy lines of
 physical_path_guard.swept_path_guard (python impl, lines "dx=..." to "farthest=..." and the colliding np.any), in
 exact hex floats. Cases: straight / left / right / full-lock trajectories at 0.80 m and the 2.0 m/s speed-dependent
-travel, rays at exactly +-90 deg (the parallel rule), ranges with inf / nan / 0 / near obstacles.
+travel, rays at exactly +-90 deg (the parallel rule), ranges with inf / nan / 0 / near obstacles. 17 Dec (G4): three
+polyline trajectories from physical_path_guard.plan_trajectory (an S-bend plan, a plan offset 0.15 m with a kink, a
+right-hand plan at the 3.0 m/s brake-table length), appended after the 14 Dec cases (those stay byte-identical).
     python3 gen_vectors.py > vectors.txt"""
 import math
 import sys
@@ -15,8 +17,12 @@ sys.path.insert(0, str(HERE.parents[3] / 'f1tenth_bringup' / 'scripts'))
 import physical_path_guard as g  # noqa: E402
 
 
-def numpy_sweep(steer, travel, angles, ranges, margin, unknown_end):
-    cx, cy, co, si = g._trajectory(steer, travel)
+def numpy_sweep(steer, travel, angles, ranges, margin, unknown_end, poses=None):
+    if poses is None:
+        cx, cy, co, si = g._trajectory(steer, travel)
+    else:                                 # 17 Dec G4: a polyline (plan) trajectory, as swept_path_guard(trajectory=)
+        cx, cy = poses[:, 0][:, None], poses[:, 1][:, None]
+        co, si = np.cos(poses[:, 2])[:, None], np.sin(poses[:, 2])[:, None]
     ox = co * (g.LIDAR_X_M - cx) + si * (g.LIDAR_Y_M - cy)
     oy = -si * (g.LIDAR_X_M - cx) + co * (g.LIDAR_Y_M - cy)
     dx = co * np.cos(angles)[None, :] + si * np.sin(angles)[None, :]
@@ -56,6 +62,24 @@ def main():
         r[rng.random(angles.size) < 0.03] = 0.0
         r[90:95] = [0.25, 0.30, 0.35, 0.5, 1.0]
         v = numpy_sweep(steer, travel, angles, r, g.EXTRA_MARGIN_M, ue)
+        out.append('case %s' % name)
+        out.append('n %d %d' % (v['ox'].size, angles.size))
+        for k in ('ox', 'oy', 'co', 'si', 'ca', 'sa', 'ranges', 'box', 'farthest'):
+            out.append('%s %s' % (k, hx(v[k])))
+        out.append('hit %s' % ' '.join(str(int(x)) for x in v['hit']))
+    rng2 = np.random.default_rng(20261217)
+    t = np.arange(0.0, 3.0, 0.05)
+    plans = (('plan_sbend', t, 0.3 * np.sin(t * 2.0), 1.10),
+             ('plan_offset_kink', t, 0.15 + np.where(t > 0.6, 0.4 * (t - 0.6), 0.0), 0.88),
+             ('plan_right_3mps', 1.2 * np.sin(t / 1.2), -(1.2 - 1.2 * np.cos(t / 1.2)), 1.458))
+    for name, px, py, length in plans:
+        poses = g.plan_trajectory(px, py, length)
+        r = rng2.uniform(0.05, 3.0, angles.size)
+        r[rng2.random(angles.size) < 0.1] = np.inf
+        r[rng2.random(angles.size) < 0.03] = np.nan
+        r[90:95] = [0.25, 0.30, 0.35, 0.5, 1.0]
+        ue = max(g.UNKNOWN_END_M, length + 0.4)
+        v = numpy_sweep(0.0, length, angles, r, g.EXTRA_MARGIN_M, ue, poses=poses)
         out.append('case %s' % name)
         out.append('n %d %d' % (v['ox'].size, angles.size))
         for k in ('ox', 'oy', 'co', 'si', 'ca', 'sa', 'ranges', 'box', 'farthest'):

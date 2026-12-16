@@ -18,7 +18,9 @@ import json
 import math
 import time
 from physical_path_guard import (swept_path_guard, speed_dependent_travel, LOOKAHEAD_TRAVEL_M, UNKNOWN_END_M,
-                                 SPEED_TRAVEL_ZONE_EXTRA_M, SPEED_TRAVEL_DECEL_MPS2, GUARD_IMPLS, load_cpp_guard)
+                                 SPEED_TRAVEL_ZONE_EXTRA_M, SPEED_TRAVEL_DECEL_MPS2, GUARD_IMPLS, load_cpp_guard,
+                                 GUARD_LENGTH_MODES, GUARD_PATH_SOURCES, PLAN_MAX_AGE_S, load_brake_table,
+                                 brake_table_length, plan_to_current, plan_trajectory)
 from physical_stop_evidence import make_snapshot, save_snapshot
 
 MAX_SPEED = 0.35
@@ -91,6 +93,80 @@ GUARD_DECEL_RANGE = (1.0, 5.0)
 #   driver command reaches /drive without waiting up to 50 ms for the 20 Hz timer (median ~25 ms). The timer keeps
 #   running; every check of tick() runs on each extra tick exactly as on a timer tick.
 ARRIVAL_TICK_MIN_S = 0.02
+# guard_length_mode (17 Dec G1, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default fixed = unchanged): brake_table
+#   = the AUTO swept-path travel is the brake-table length physical_path_guard.brake_table_length (v x 0.10 + d_brake(v)
+#   + 0.15 m past the bumper, >= 0.20 m, never below the length at 0.5 m/s = G3 start / re-arm), v = max(commanded,
+#   measured /odom_vesc_observe speed), d_brake from guard_brake_table (yaml) at guard_brake_current_a; it replaces
+#   the fixed 0.80 m and guard_speed_dependent / guard_decel_mps2 (those are then unused, logged). Refuses to start
+#   without a readable table holding rows for that current. The unknown-ray zone ends at max(1.20, length + 0.40).
+#   Status swept_path: length_m, length_mode, length_extrapolated (speed above the highest measured row),
+#   length_speed_mps, v_meas_mps.
+# guard_path_source (17 Dec G2, same review; default arc = unchanged): plan = the same body + margin swept along
+#   /pure_pursuit/plan (nav_msgs/Path, base_link at the pose stamp, published by Pure Pursuit only) for the G1 length,
+#   moved to the current base_link by speed x age on the commanded arc. Falls back to the arc (status path_source says
+#   which and why) when the plan is older than 0.15 s (stamp or arrival), empty, not in base_link, shorter than the
+#   length, or absent (FTG / wall follower publish no plan: always arc). Needs guard_length_mode brake_table.
+GUARD_SPEED_TTL = 0.30
+WHEELBASE_M_MUX = 0.260   # = physical_path_guard.WHEELBASE_M (self-test corridor steer only)
+
+
+def validate_guard_length(mode, source, table_path, current_a):
+    """Start-up only: -> (mode, source, table or None); ValueError on any bad combination"""
+    m, src = str(mode), str(source)
+    if m not in GUARD_LENGTH_MODES:
+        raise ValueError('guard_length_mode must be fixed or brake_table, got %r' % (mode,))
+    if src not in GUARD_PATH_SOURCES:
+        raise ValueError('guard_path_source must be arc or plan, got %r' % (source,))
+    if src == 'plan' and m != 'brake_table':
+        raise ValueError('guard_path_source plan needs guard_length_mode brake_table')
+    if m == 'fixed':
+        return m, src, None
+    if not str(table_path):
+        raise ValueError('guard_length_mode brake_table needs guard_brake_table (config/real_car/brake_table.yaml)')
+    table = load_brake_table(str(table_path))
+    a = float(current_a)
+    if a not in table:
+        raise ValueError('guard_brake_table %s has no rows for guard_brake_current_a %.1f A (has %s)'
+                         % (table_path, a, sorted(table)))
+    return m, src, table
+
+
+def guard_call(mode, source, table, current_a, cmd_speed, cmd_steer, v_meas, plan, speed_dependent, decel):
+    """-> (keyword arguments of swept_path_guard, status fields). mode fixed: today's arguments exactly
+    (guard_travel_args). plan = None or (px, py, stamp age s, arrival age s, frame_id)."""
+    if mode == 'fixed':
+        return guard_travel_args(speed_dependent, cmd_speed, decel), {}
+    L = brake_table_length(table, current_a, cmd_speed, v_meas)
+    kw = {'lookahead_travel_m': L['length_m'],
+          'unknown_end_m': max(UNKNOWN_END_M, L['length_m'] + SPEED_TRAVEL_ZONE_EXTRA_M)}
+    st = {'length_m': round(L['length_m'], 4), 'length_mode': 'brake_table',
+          'length_extrapolated': L['extrapolated'], 'length_speed_mps': round(L['speed_used_mps'], 4),
+          'v_meas_mps': None if v_meas is None else round(v_meas, 4), 'path_source': 'arc'}
+    if source != 'plan':
+        return kw, st
+    why = None
+    if plan is None:
+        why = 'NO_PLAN'
+    else:
+        px, py, age, arrival_age, frame = plan
+        if frame != 'base_link':
+            why = 'PLAN_FRAME_%s' % frame
+        elif len(px) < 2:
+            why = 'PLAN_EMPTY'
+        elif not (-0.05 <= age <= PLAN_MAX_AGE_S) or arrival_age > PLAN_MAX_AGE_S:
+            why = 'PLAN_STALE(%.3f s)' % max(age, arrival_age)
+        else:
+            qx, qy = plan_to_current(px, py, max(0.0, age), max(cmd_speed, v_meas or 0.0), cmd_steer)
+            traj = plan_trajectory(qx, qy, L['length_m'])
+            if traj is None:
+                why = 'PLAN_SHORTER_THAN_LENGTH'
+            else:
+                kw['trajectory'] = traj
+                st['path_source'] = 'plan'
+                st['plan_age_s'] = round(age, 3)
+    if why:
+        st['path_source'] = 'arc_fallback:' + why
+    return kw, st
 
 
 def validate_guard_impl(impl):
@@ -605,6 +681,136 @@ def self_test_guard_impl():
           'cases; bad impl refused; forward_on_arrival at most one arrival tick per 20 ms.' % cases)
 
 
+def self_test_guard_length():
+    """17 Dec G1-G3 / G5: guard_length_mode / guard_path_source start-up checks, fixed = today's arguments, brake-table
+    lengths, the plan fallback rules, plan vs arc, and the 0.50 m gap rule (S3 corridors)"""
+    import os
+    import tempfile
+    from types import SimpleNamespace
+    table_yaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', 'config', 'real_car',
+                              'brake_table.yaml')
+    if not os.path.isfile(table_yaml):          # installed copy: a self-contained table with the same rows
+        table_yaml = os.path.join(tempfile.mkdtemp(), 'brake_table.yaml')
+        with open(table_yaml, 'w') as f:
+            f.write('rows:\n' + ''.join('  - {current_a: %g, speed_mps: %g, d_brake_m: %g}\n' % r for r in (
+                (5, 1.5, 0.45), (5, 1.5, 0.58), (15, 2.0, 0.42), (15, 2.0, 0.55), (15, 2.5, 0.57), (15, 2.5, 0.70))))
+    assert validate_guard_length('fixed', 'arc', '', 5.0) == ('fixed', 'arc', None)
+    for bad in (('fast', 'arc', '', 5), ('fixed', 'map', '', 5), ('fixed', 'plan', table_yaml, 5),
+                ('brake_table', 'arc', '', 5), ('brake_table', 'arc', '/nonexistent.yaml', 5),
+                ('brake_table', 'arc', table_yaml, 8.0)):
+        try:
+            validate_guard_length(*bad)
+        except (ValueError, OSError):
+            continue
+        raise AssertionError('guard length accepted %r' % (bad,))
+    _, _, tab = validate_guard_length('brake_table', 'plan', table_yaml, 15.0)
+    # fixed: exactly today's arguments, no extra status, whatever the plan / measured speed
+    for sd, dec in ((False, 1.0), (True, 1.0), (True, 2.2)):
+        for v in (0.0, 0.3, 1.0, 1.5, 2.0):
+            kw, st = guard_call('fixed', 'arc', None, 5.0, v, 0.1, 2.5, ([0, 1], [0, 0], 0.0, 0.0, 'base_link'), sd, dec)
+            assert kw == guard_travel_args(sd, v, dec) and st == {}
+    # lengths (G5): 5 A {1.5: 0.58}, 15 A {2.0: 0.55, 2.5: 0.70}
+    want = {}
+    for a in (5.0, 15.0):
+        for v in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
+            kw, st = guard_call('brake_table', 'arc', tab, a, v, 0.0, None, None, True, 2.2)
+            want[(a, v)] = (st['length_m'], st['length_extrapolated'])
+            rows = tab[a]
+            if v <= rows[0][0]:
+                d = rows[0][1] * (v / rows[0][0]) ** 2
+            elif v > rows[-1][0]:
+                d = rows[-1][1] * (v / rows[-1][0]) ** 2
+            else:
+                d = 0.55 + (0.70 - 0.55) * (v - 2.0) / 0.5 if a == 15.0 else rows[0][1]
+            assert abs(st['length_m'] - max(0.2, 0.1 * v + d + 0.15)) < 1e-4, (a, v, st)
+            assert st['length_extrapolated'] == (v > rows[-1][0] + 1e-9)
+            assert kw['unknown_end_m'] == max(UNKNOWN_END_M, kw['lookahead_travel_m'] + SPEED_TRAVEL_ZONE_EXTRA_M)
+    # G3 start / re-arm: standing (commanded 0, measured 0 / none) = the 0.5 m/s length; measured speed counts
+    assert guard_call('brake_table', 'arc', tab, 5.0, 0.0, 0.0, None, None, False, 1.0)[1]['length_m'] == want[(5.0, 0.5)][0]
+    assert guard_call('brake_table', 'arc', tab, 15.0, 1.0, 0.0, 2.0, None, False, 1.0)[1]['length_m'] == want[(15.0, 2.0)][0]
+    # plan fallback rules
+    px = [0.02 * i for i in range(150)]
+    py = [0.05] * 150
+    for plan, why in ((None, 'NO_PLAN'), ((px, py, 0.20, 0.01, 'base_link'), 'PLAN_STALE'),
+                      ((px, py, 0.05, 0.20, 'base_link'), 'PLAN_STALE'), ((px, py, 0.05, 0.01, 'map'), 'PLAN_FRAME_map'),
+                      (([0.0], [0.0], 0.05, 0.01, 'base_link'), 'PLAN_EMPTY'),
+                      ((px[:20], py[:20], 0.05, 0.01, 'base_link'), 'PLAN_SHORTER_THAN_LENGTH')):
+        kw, st = guard_call('brake_table', 'plan', tab, 5.0, 1.0, 0.0, 1.0, plan, False, 1.0)
+        assert 'trajectory' not in kw and st['path_source'].startswith('arc_fallback:' + why), (why, st)
+    kw, st = guard_call('brake_table', 'plan', tab, 5.0, 1.0, 0.0, 1.0, (px, py, 0.05, 0.01, 'base_link'), False, 1.0)
+    assert st['path_source'] == 'plan' and kw['trajectory'][0].tolist() == [0.0, 0.0, 0.0]
+    assert abs(kw['trajectory'][1][0] - (0.0 - 1.0 * 0.05)) < 1e-9 and abs(kw['trajectory'][1][1] - 0.05) < 1e-9
+    kw2, st2 = guard_call('brake_table', 'arc', tab, 5.0, 1.0, 0.0, 1.0, (px, py, 0.05, 0.01, 'base_link'), False, 1.0)
+    assert 'trajectory' not in kw2 and st2['path_source'] == 'arc'
+
+    class Scan:
+        def __init__(self, ranges):
+            self.angle_min, self.angle_increment, self.range_min, self.range_max = -math.pi, 2 * math.pi / 1440, .05, 25.
+            self.ranges = ranges
+
+    def scene(segs):
+        out = []
+        for i in range(1440):
+            a = -math.pi + i * 2 * math.pi / 1440
+            dx, dy, best = math.cos(a), math.sin(a), float('inf')
+            for (x0, y0, x1, y1) in segs:
+                ex, ey = x1 - x0, y1 - y0
+                den = dx * ey - dy * ex
+                if abs(den) < 1e-12:
+                    continue
+                t = (x0 * ey - y0 * ex) / den
+                u = (x0 * dy - y0 * dx) / den
+                if t > 0 and 0 <= u <= 1:
+                    best = min(best, t)
+            out.append(best)
+        return Scan(out)
+    lx = 0.215
+    # plan vs arc: an obstacle straight ahead 0.9 m from the lidar, the plan bends left away from it: the arc (steer 0)
+    # stops, the plan passes; an obstacle on the plan's left bend and a straight arc: the plan stops
+    obst = scene([(0.6, -0.15, 0.6, 0.0)])
+    bend = [(1.0 * math.sin(t), 1.0 - 1.0 * math.cos(t)) for t in [i * 0.02 for i in range(150)]]
+    plan = ([q[0] for q in bend], [q[1] for q in bend], 0.0, 0.0, 'base_link')
+    kw, st = guard_call('brake_table', 'arc', tab, 5.0, 1.0, 0.0, 1.0, None, False, 1.0)
+    assert swept_path_guard(obst, 1.0, 0.0, **kw)['reason'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+    kw, st = guard_call('brake_table', 'plan', tab, 5.0, 1.0, 0.0, 1.0, plan, False, 1.0)
+    assert st['path_source'] == 'plan' and swept_path_guard(obst, 1.0, 0.0, **kw)['blocking_return_count'] == 0
+    side = scene([(0.5 - lx, 0.35, 0.8 - lx, 0.35)])
+    assert swept_path_guard(side, 1.0, 0.0, **kw)['reason'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH'
+    assert swept_path_guard(side, 1.0, 0.0, **guard_call('brake_table', 'arc', tab, 5.0, 1.0, 0.0, 1.0, None, False,
+                                                          1.0)[0])['blocking_return_count'] == 0
+    # S3 gap rule: 0.50 m wide straight / R 1.0 m corridor / box-wall gap, car centred: no stop at 0.5 / 1.0 / 2.0 m/s
+    # (brake_table, arc and plan); 0.30 m: stop
+    for width, must_stop in ((0.50, False), (0.30, True)):
+        h = width / 2.0
+        straight = scene([(-1 - lx, h, 8 - lx, h), (-1 - lx, -h, 8 - lx, -h)])
+        arcs = []
+        for r in (1.0 - h, 1.0 + h):
+            pts = [(-1 - lx, -r + 1.0)] + [(r * math.sin(t) - lx, 1.0 - r * math.cos(t)) for t in
+                                            [i * math.pi / 180 for i in range(181)]]
+            arcs += [(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) for k in range(len(pts) - 1)]
+        curved = scene(arcs)
+        x0 = 0.305 + 1.5 - lx
+        gap = scene([(x0, h, x0 + .3, h), (x0 + .3, h, x0 + .3, h + .3), (x0 + .3, h + .3, x0, h + .3), (x0, h + .3, x0, h),
+                     (-1 - lx, -h, 8 - lx, -h)])
+        line = ([0.02 * i for i in range(300)], [0.0] * 300, 0.0, 0.0, 'base_link')
+        circ = ([1.0 * math.sin(0.02 * i) for i in range(150)], [1.0 - 1.0 * math.cos(0.02 * i) for i in range(150)],
+                0.0, 0.0, 'base_link')
+        for sc, steer, pl in ((straight, 0.0, line), (curved, math.atan(WHEELBASE_M_MUX), circ), (gap, 0.0, line)):
+            for v, a in ((0.5, 5.0), (1.0, 5.0), (2.0, 15.0)):
+                for src in ('arc', 'plan'):
+                    kw, st = guard_call('brake_table', src, tab, a, v, steer, v, pl, False, 1.0)
+                    r = swept_path_guard(sc, v, steer, **kw)
+                    stop, _, _ = auto_path_gate(r, True)
+                    assert (not stop) == must_stop, (width, v, src, r['reason'], st)
+    print('PASS: 17 Dec guard_length_mode / guard_path_source (defaults fixed / arc): fixed = guard_travel_args exactly '
+          '(3 configs x 5 speeds, no extra status); bad mode / source, plan without brake_table, missing table, a '
+          'current without rows refused; brake_table lengths m (extrapolated *): %s; standing = the 0.5 m/s length (G3), '
+          'v = max(commanded, measured); plan fallback NO_PLAN / STALE (stamp or arrival > 0.15 s) / FRAME / EMPTY / '
+          'SHORTER -> arc, a fresh plan moved by v x age; plan vs arc on two scenes; 0.50 m straight / R 1.0 m / '
+          'box-wall gap pass and 0.30 m stop at 0.5 / 1.0 / 2.0 m/s, arc and plan.' % ', '.join(
+              '%gA %.1f: %.3f%s' % (a, v, L, '*' if e else '') for (a, v), (L, e) in sorted(want.items())))
+
+
 def self_test():
     ok = evaluate_request('MANUAL_ACTIVE', True, False,
                           True, True, (.12, -.07), True, True, True, True)
@@ -693,6 +899,7 @@ def self_test():
     self_test_safety_mode()
     self_test_auto_low_visibility()
     self_test_guard_impl()
+    self_test_guard_length()
     print('No ROS imported and no real actuator commands emitted.')
 
 
@@ -701,7 +908,7 @@ def run_ros():
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy, DurabilityPolicy
     from sensor_msgs.msg import Joy, LaserScan
-    from nav_msgs.msg import Odometry, OccupancyGrid
+    from nav_msgs.msg import Odometry, OccupancyGrid, Path as PathMsg
     from ackermann_msgs.msg import AckermannDriveStamped
     from std_msgs.msg import String, Bool
 
@@ -741,6 +948,31 @@ def run_ros():
             if self.guard_impl == 'cpp':
                 self.get_logger().warn('GUARD IMPL CPP (14 Dec test option): swept-path matrix from %s '
                                        '(bit-identical to numpy; verdicts unchanged)' % load_cpp_guard().path)
+            # Start-up only (17 Dec G1 / G2): guard length (fixed | brake_table) and path (arc | plan); defaults =
+            # today. Refuses to start on a bad combination or a table without rows for the brake current.
+            self.declare_parameter('guard_length_mode', 'fixed')
+            self.declare_parameter('guard_path_source', 'arc')
+            self.declare_parameter('guard_brake_table', '')
+            self.declare_parameter('guard_brake_current_a', 5.0)
+            self.declare_parameter('guard_speed_topic', '/odom_vesc_observe')
+            self.guard_length_mode, self.guard_path_source, self.brake_table = validate_guard_length(
+                self.get_parameter('guard_length_mode').value, self.get_parameter('guard_path_source').value,
+                self.get_parameter('guard_brake_table').value, self.get_parameter('guard_brake_current_a').value)
+            self.guard_brake_current = float(self.get_parameter('guard_brake_current_a').value)
+            self.guard_v_meas, self.guard_v_at, self.plan = None, None, None
+            if self.guard_length_mode == 'brake_table':
+                self.get_logger().warn(
+                    'GUARD LENGTH BRAKE_TABLE (17 Dec test option): travel = v x 0.10 + d_brake(v) + 0.15 m (>= 0.20, '
+                    'never below the 0.5 m/s length), v = max(commanded, %s), table %s at %.1f A: %s; path source %s.%s'
+                    % (self.get_parameter('guard_speed_topic').value, self.get_parameter('guard_brake_table').value,
+                       self.guard_brake_current,
+                       ', '.join('%.1f m/s -> %.2f m%s' % (v, brake_table_length(self.brake_table, self.guard_brake_current,
+                                                                                 v, None)['length_m'],
+                                                       ' (extrapolated)' if brake_table_length(
+                                                           self.brake_table, self.guard_brake_current, v, None)['extrapolated']
+                                                       else '') for v in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)),
+                       self.guard_path_source,
+                       ' guard_speed_dependent / guard_decel_mps2 unused.' if self.guard_speed_dependent else ''))
             # Start-up only (14 Dec): tick on /exploration/drive arrival, default false = 20 Hz timer only.
             self.declare_parameter('forward_on_arrival', False)
             self.forward_on_arrival = bool(self.get_parameter('forward_on_arrival').value)
@@ -862,6 +1094,14 @@ def run_ros():
                         durability=DurabilityPolicy.TRANSIENT_LOCAL,
                         reliability=ReliabilityPolicy.RELIABLE)),
             ]
+            if self.guard_length_mode == 'brake_table':
+                # 17 Dec G1: measured speed for the brake-table length (max with the commanded speed)
+                self.subs.append(self.create_subscription(
+                    Odometry, str(self.get_parameter('guard_speed_topic').value), self.guard_speed_cb,
+                    qos_profile_sensor_data))
+            if self.guard_path_source == 'plan':
+                # 17 Dec G2: the Pure Pursuit plan (only PP publishes it)
+                self.subs.append(self.create_subscription(PathMsg, '/pure_pursuit/plan', self.plan_cb, 10))
             if self.safety_mode == 'teleop':
                 # Only in teleop: the raw controller stream, for the mux-side stale-input check.
                 self.subs.append(self.create_subscription(
@@ -894,6 +1134,14 @@ def run_ros():
             if self.forward_on_arrival and arrival_tick_due(self.auto_at, self.last_arrival_tick):
                 self.last_arrival_tick = self.auto_at
                 self.tick()
+
+        def guard_speed_cb(self, msg):
+            self.guard_v_meas, self.guard_v_at = abs(float(msg.twist.twist.linear.x)), time.monotonic()
+
+        def plan_cb(self, msg):
+            st = msg.header.stamp
+            self.plan = ([float(p.pose.position.x) for p in msg.poses], [float(p.pose.position.y) for p in msg.poses],
+                         int(st.sec) * 1000000000 + int(st.nanosec), time.monotonic(), msg.header.frame_id)
 
         def joy_cb(self, msg):
             self.joy_at = time.monotonic()
@@ -1043,10 +1291,18 @@ def run_ros():
             if self.auto_cmd is not None and scan_fresh:
                 guard_started = time.perf_counter()
                 guard_cpu = time.thread_time()
+                v_meas = (self.guard_v_meas if self.guard_v_at is not None and now - self.guard_v_at < GUARD_SPEED_TTL
+                          else None)
+                plan = None
+                if self.plan is not None:
+                    px, py, stamp_ns, arrived, frame = self.plan
+                    plan = (px, py, (self.get_clock().now().nanoseconds - stamp_ns) / 1e9, now - arrived, frame)
+                kw, guard_st = guard_call(self.guard_length_mode, self.guard_path_source, self.brake_table,
+                                          self.guard_brake_current, max(0.0, self.auto_cmd[0]), self.auto_cmd[1],
+                                          v_meas, plan, self.guard_speed_dependent, self.guard_decel)
                 path = swept_path_guard(
-                    self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1],
-                    **guard_travel_args(self.guard_speed_dependent, max(0.0, self.auto_cmd[0]), self.guard_decel),
-                    impl=self.guard_impl)
+                    self.scan, max(0.0, self.auto_cmd[0]), self.auto_cmd[1], **kw, impl=self.guard_impl)
+                path.update(guard_st)
                 guard_ms = (time.perf_counter()-guard_started)*1000.
                 path['compute_ms'] = round(guard_ms,2)
                 path['cpu_ms'] = round((time.thread_time()-guard_cpu)*1000.,2)   # 14 Dec: report only

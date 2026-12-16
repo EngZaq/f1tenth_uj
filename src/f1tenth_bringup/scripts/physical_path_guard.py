@@ -86,6 +86,101 @@ def _sweep_cpp(ox,oy,co,si,angles,ranges,x0,x1,y0,y1,unknown_end_m):
     return farthest,hit.astype(bool)
 
 
+# 17 Dec (Moatasem, FOR ZAID'S REVIEW; used only when the mux runs guard_length_mode:=brake_table and / or
+# guard_path_source:=plan, defaults fixed / arc = unchanged). G1: checked length past the bumper (= rear-axle travel of
+# the swept body) = v x 0.10 + d_brake(v) + 0.15 m, minimum 0.20 m; d_brake from config/real_car/brake_table.yaml at the
+# active brake current (largest row per speed; below the lowest measured speed v^2 scaling from it, linear between
+# rows, above the highest v^2 scaling from it and extrapolated = True); v = max(commanded, measured). G3: the length
+# is never taken below the one at 0.5 m/s (start / re-arm at standstill). G2: the same body + margin swept along the
+# Pure Pursuit plan (/pure_pursuit/plan, base_link at the pose stamp) instead of the commanded arc.
+BRAKE_REACTION_S=.10
+BRAKE_LENGTH_MARGIN_M=.15
+BRAKE_LENGTH_MIN_M=.20
+BRAKE_START_SPEED_MPS=.50
+PLAN_MAX_AGE_S=.15
+GUARD_LENGTH_MODES=('fixed','brake_table')
+GUARD_PATH_SOURCES=('arc','plan')
+
+
+def load_brake_table(path):
+    """brake_table.yaml (rows of current_a, speed_mps, d_brake_m) -> {current A: [(speed, d), ...] by speed, the
+    largest d per speed}. ValueError on an empty / malformed table."""
+    import yaml
+    with open(path) as f:
+        y=yaml.safe_load(f)
+    rows=(y or {}).get('rows') or []
+    tab={}
+    for r in rows:
+        a,v,d=float(r['current_a']),float(r['speed_mps']),float(r['d_brake_m'])
+        if not (math.isfinite(a) and math.isfinite(v) and math.isfinite(d) and a>0 and v>0 and d>0):
+            raise ValueError('brake table row %r: current, speed and distance must be finite and > 0' % (r,))
+        best=tab.setdefault(a,{})
+        best[v]=max(best.get(v,0.),d)
+    if not tab:
+        raise ValueError('brake table %s has no rows' % path)
+    return {a:sorted(b.items()) for a,b in tab.items()}
+
+
+def brake_distance(table,current_a,speed_mps):
+    """-> (d_brake m, extrapolated) from the rows of current_a (KeyError when that current has no row)"""
+    rows=table[float(current_a)]
+    v=abs(float(speed_mps))
+    v0,d0=rows[0]
+    if v<=v0:
+        return d0*(v/v0)**2,False
+    v1,d1=rows[-1]
+    if v>v1:
+        return d1*(v/v1)**2,True
+    for (va,da),(vb,db) in zip(rows[:-1],rows[1:]):
+        if va<=v<=vb:
+            return da+(db-da)*(v-va)/(vb-va),False
+    return d1,False
+
+
+def brake_table_length(table,current_a,v_cmd,v_meas):
+    """G1 + G3 -> dict(length_m, speed_used_mps, d_brake_m, extrapolated)"""
+    vs=[x for x in (v_cmd,v_meas) if x is not None and math.isfinite(float(x))]
+    v=max([0.]+[float(x) for x in vs])
+    v=max(v,BRAKE_START_SPEED_MPS)
+    d,ext=brake_distance(table,current_a,v)
+    return {'length_m':max(BRAKE_LENGTH_MIN_M,v*BRAKE_REACTION_S+d+BRAKE_LENGTH_MARGIN_M),'speed_used_mps':v,
+            'd_brake_m':d,'extrapolated':bool(ext)}
+
+
+def plan_to_current(px,py,age_s,speed_mps,steer_rad):
+    """plan points in base_link at the pose stamp -> the current base_link: the car moved speed x age along the arc of
+    the commanded steer since then (dead reckoning; age <= PLAN_MAX_AGE_S)"""
+    ds=max(0.,float(speed_mps))*max(0.,float(age_s))
+    k=math.tan(steer_rad)/WHEELBASE_M
+    if abs(k)<1e-9:
+        dx,dy,dth=ds,0.,0.
+    else:
+        dth=k*ds
+        dx,dy=math.sin(dth)/k,(1.-math.cos(dth))/k
+    c,s=math.cos(dth),math.sin(dth)
+    qx,qy=np.asarray(px,dtype=np.float64)-dx,np.asarray(py,dtype=np.float64)-dy
+    return c*qx+s*qy,-s*qx+c*qy
+
+
+def plan_trajectory(px,py,length_m,spacing=.04):
+    """plan polyline (current base_link, from the closest path point forward) -> (N, 3) rear-axle poses for
+    swept_path_guard(trajectory=...): the car's own pose (0, 0, 0) first, then the plan every `spacing` m up to
+    length_m of plan arc, yaw = the segment direction. None when the plan has < 2 points or is shorter than length_m."""
+    px,py=np.asarray(px,dtype=np.float64),np.asarray(py,dtype=np.float64)
+    if px.size<2 or px.size!=py.size or not (np.all(np.isfinite(px)) and np.all(np.isfinite(py))):
+        return None
+    seg=np.hypot(np.diff(px),np.diff(py))
+    s=np.concatenate([[0.],np.cumsum(seg)])
+    if s[-1]+1e-9<length_m:
+        return None
+    n=max(2,math.ceil(length_m/spacing)+1)
+    su=np.linspace(0.,length_m,n)
+    x,y=np.interp(su,s,px),np.interp(su,s,py)
+    yaw_seg=np.arctan2(np.diff(py),np.diff(px))
+    k=np.clip(np.searchsorted(s,su,side='right')-1,0,yaw_seg.size-1)
+    return np.vstack([[0.,0.,0.],np.column_stack([x,y,yaw_seg[k]])])
+
+
 def speed_dependent_travel(speed_mps,reaction_s=SPEED_TRAVEL_REACTION_S,decel_mps2=SPEED_TRAVEL_DECEL_MPS2,
                            margin_m=SPEED_TRAVEL_MARGIN_M,floor_m=LOOKAHEAD_TRAVEL_M):
     """max(floor, v t_react + v^2 / (2 a) + margin): 0.80 m up to ~1.0 m/s, 1.43 m at 1.5 m/s"""
@@ -127,7 +222,10 @@ def swept_path_guard(scan,speed_mps,steer_rad,
                      max_unknown_run_deg=MAX_UNKNOWN_RUN_DEG,
                      min_known_fraction=MIN_SWEPT_KNOWN_FRACTION,
                      unknown_end_m=UNKNOWN_END_M,
-                     impl='python'):
+                     impl='python', trajectory=None):
+    """trajectory (17 Dec G2, default None = the arc of steer_rad over lookahead_travel_m, unchanged): an (N, 3)
+    array of rear-axle poses (x, y, yaw) in the current base_link frame (plan_trajectory()), swept instead of the arc;
+    the report's path_lookahead_m stays the given travel."""
     if impl not in GUARD_IMPLS:
         raise ValueError('swept_path_guard impl must be python or cpp, got %r' % (impl,))
     bad={'ready':False,'reason':'BAD_SCAN_GEOMETRY','nearest_obstacle_m':None,
@@ -156,7 +254,14 @@ def swept_path_guard(scan,speed_mps,steer_rad,
     if angles.size<40:
         return dict(bad,reason='NO_FORWARD_SCAN_SECTOR')
 
-    cx,cy,co,si=_trajectory(steer_rad,lookahead_travel_m)
+    if trajectory is None:
+        cx,cy,co,si=_trajectory(steer_rad,lookahead_travel_m)
+    else:
+        tp=np.asarray(trajectory,dtype=np.float64)
+        if tp.ndim!=2 or tp.shape[1]!=3 or tp.shape[0]<2 or not np.all(np.isfinite(tp)):
+            return dict(bad,reason='BAD_PLAN_TRAJECTORY')
+        cx,cy=tp[:,0][:,None],tp[:,1][:,None]
+        co,si=np.cos(tp[:,2])[:,None],np.sin(tp[:,2])[:,None]
     # All rays transformed into each candidate rear-axle body frame.
     ox=co*(LIDAR_X_M-cx)+si*(LIDAR_Y_M-cy)
     oy=-si*(LIDAR_X_M-cx)+co*(LIDAR_Y_M-cy)

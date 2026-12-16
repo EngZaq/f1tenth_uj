@@ -10,6 +10,8 @@ extern "C" {
 
 int f1tenth_guard_abi_version(void);
 
+// 17 Dec (G4): the trajectory is any list of poses: the commanded arc or a Pure Pursuit plan polyline
+// (physical_path_guard.plan_trajectory); ABI 1 unchanged, test vectors cover both.
 // For every forward ray j (n_rays) against every trajectory pose i (n_traj), in the pose's rear-axle body frame:
 //   origin (ox[i], oy[i]), direction dx = co[i]*ca[j] + si[i]*sa[j], dy = (-si[i])*ca[j] + co[i]*sa[j],
 //   slab test against [x0, x1] x [y0, y1] (|direction| < 1e-10 = parallel: inside -> (-inf, inf), outside -> empty),

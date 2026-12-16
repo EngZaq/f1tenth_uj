@@ -63,7 +63,7 @@ TEST(GuardCore, AbiVersion) {EXPECT_EQ(f1tenth_guard_abi_version(), 1);}
 TEST(GuardCore, VectorsBitIdentical)
 {
   auto cases = load();
-  ASSERT_EQ(cases.size(), 5u) << "vectors.txt missing or incomplete (GUARD_VECTORS)";
+  ASSERT_EQ(cases.size(), 8u) << "vectors.txt missing or incomplete (GUARD_VECTORS)";   // 17 Dec: + 3 polyline plans
   for (const auto & c : cases) {
     const auto & b = c.v.at("box");
     std::vector<double> far(c.n_rays, -1.0);
