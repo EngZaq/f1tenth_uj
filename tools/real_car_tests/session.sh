@@ -245,6 +245,15 @@ map_pub_cmd() {   # map_yaml -> the saved map on /map every 2 s (race without li
 ftg_cap() {   # speed -> ftg_unknown_speed_mps: 0.2 at 0.3 m/s; from 0.5 m/s = the speed (no extra cap)
     case "$1" in 0.3) echo 0.2 ;; 0.5|0.7|1.0) echo "$1" ;; *) return 1 ;; esac
 }
+# 16 Dec (Ahmad): opt-in race driver. SESSION_RACE_DRIVER=behavior runs behavior_driver.py (planner on the race path
+# + FTG fallback + behaviour FSM; boxes; moving objects only with SESSION_BEHAVIOR_ARGS="-p moving:=true") instead of
+# Pure Pursuit, at 0.3 / 0.5 / 0.7 / 1.0 m/s only (no --profile). Default pure_pursuit = today's race line unchanged.
+SESSION_RACE_DRIVER="${SESSION_RACE_DRIVER:-pure_pursuit}"   # pure_pursuit | behavior
+behavior_cmd() {   # path_csv map_yaml speed -> the behaviour driver (v_avoid 0.3 at most; FTG crawl = ftg_cap)
+    local cap
+    cap=$(ftg_cap "$3") || return 1
+    echo "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=$1 -p map_yaml:=$2 -p speed_mps:=$3 -p v_avoid_mps:=0.3 -p ftg_unknown_speed_mps:=$cap -p blocked_action:=stop${SESSION_BEHAVIOR_ARGS:+ $SESSION_BEHAVIOR_ARGS}"
+}
 ftg_cmd() {   # speed -> Ahmad's ftg in SHADOW: own node name, output and status remapped away from the AUTO topics
     local cap
     cap=$(ftg_cap "$1") || die "ftg-shadow speed $1: only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only)"
@@ -364,7 +373,7 @@ clock_restore() {   # session.sh stop: NTP back on only if this session turned i
 # Every thread of a process (renice -p acts on one thread on Linux). Negative nice needs sudo (asks); without it the
 # exact command is printed and the phase goes on. Never chrt / real-time. SESSION_RENICE=0: off.
 SESSION_RENICE="${SESSION_RENICE:-1}"
-RENICE_HIGH=('physical_drive_mux\.py' 'vesc_driver_node' 'robot_localization/ekf_node' 'ekf_inputs_node' 'ekf_shadow_inputs\.py' 'rf2o_laser_odometry_node' 'nav2_amcl/amcl' 'bmi160_node' 'ps4_link_node' 'pure_pursuit_driver\.py' 'f1tenth_pure_pursuit_cpp/pure_pursuit_driver')
+RENICE_HIGH=('physical_drive_mux\.py' 'vesc_driver_node' 'robot_localization/ekf_node' 'ekf_inputs_node' 'ekf_shadow_inputs\.py' 'rf2o_laser_odometry_node' 'nav2_amcl/amcl' 'bmi160_node' 'ps4_link_node' 'pure_pursuit_driver\.py' 'f1tenth_pure_pursuit_cpp/pure_pursuit_driver' 'behavior_driver\.py')
 RENICE_LOW=('ros2 bag record' 'odom_consistency_monitor\.py' 'map_republisher\.py' '__node:=ftg_shadow')
 pids_for() {   # pgrep -f pattern -> pids, without shells / tmux / sudo wrappers whose command line only names it
     local p c
@@ -584,6 +593,11 @@ phase_race() {
         [ -n "$prof" ] || die "race speed $v needs --profile (13 Dec: flat 2.0 in the 1.06 1/m corner = 4.2 m/s^2 sideways; 17 Dec: 2.5 / 3.0 the same): session.sh race $v --profile"
     fi
     auto_vesc "$v" "race${prof:+_profile}" >/dev/null || die "race speed $v: only 0.3 / 0.5 / 0.7 / 1.0 / 1.5, and 2.0 / 2.5 / 3.0 with --profile (nothing above 3.0)"
+    case "$SESSION_RACE_DRIVER" in
+        pure_pursuit) ;;
+        behavior) [ -z "$prof" ] && ftg_cap "$v" >/dev/null || die "SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0 only, no --profile" ;;
+        *) die "SESSION_RACE_DRIVER must be pure_pursuit or behavior, got $SESSION_RACE_DRIVER" ;;
+    esac
     if [ -z "$md" ]; then md=$(newest_map_dir) || die "no single newest $EVID/maps_<date>*/final with clean/map_clean.yaml + path/path_*.csv (see above): give the map folder"; fi
     md="${md%/}"
     map="$md/clean/map_clean.yaml"
@@ -615,15 +629,24 @@ phase_race() {
     start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
     start amcl "$(amcl_cmd "$map")"
-    start pp "$(pp_cmd "$path" "$v" $prof)"
-    save_state "PHASE=race" "SPEED=$v" "DRIVER=pure_pursuit" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK" "PP_IMPL=$SESSION_PP_IMPL" "PP_HZ=$(pp_hz)"
+    if [ "$SESSION_RACE_DRIVER" = behavior ]; then
+        start behavior "$(behavior_cmd "$path" "$map" "$v")"
+    else
+        start pp "$(pp_cmd "$path" "$v" $prof)"
+    fi
+    save_state "PHASE=race" "SPEED=$v" "DRIVER=$SESSION_RACE_DRIVER" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK" "PP_IMPL=$SESSION_PP_IMPL" "PP_HZ=$(pp_hz)"
     renice_stack
     if [ "$DRY" != 1 ]; then
         sleep 6
-        echo "== PP status before arming (want source amcl+odom, std_xy <= 0.10, reason null):"
-        timeout 4 ros2 topic echo --once --full-length /pure_pursuit/status --field data 2>/dev/null | head -c 600; echo
+        if [ "$SESSION_RACE_DRIVER" = behavior ]; then
+            echo "== behaviour driver status before arming (want state FOLLOW, pose_ok true, pose_source amcl+odom, n_boxes 0):"
+            timeout 4 ros2 topic echo --once --full-length /behavior_driver/status --field data 2>/dev/null | head -c 700; echo
+        else
+            echo "== PP status before arming (want source amcl+odom, std_xy <= 0.10, reason null):"
+            timeout 4 ros2 topic echo --once --full-length /pure_pursuit/status --field data 2>/dev/null | head -c 600; echo
+        fi
     fi
-    say "terminal 2: session.sh run \"<note>\"   (= auto_supervisor.py --driver pure_pursuit)"
+    say "terminal 2: session.sh run \"<note>\"   (= auto_supervisor.py --driver $SESSION_RACE_DRIVER)"
 }
 
 phase_ftg_shadow() {   # speed [run dir]: Ahmad's ftg in shadow next to a running phase (records, never drives)
@@ -841,6 +864,7 @@ phase_status() {
 self_test() {
     local REPO_LOCAL="$REPO"
     local REPO=/home/ftenth/f1tenth_uj CFG=/home/ftenth/f1tenth_uj/config/real_car fail=0 got want out
+    local SESSION_RACE_DRIVER=pure_pursuit SESSION_BEHAVIOR_ARGS=     # 16 Dec: the checks below are the default lines
     # the 6 Dec 1.0 m/s AUTO line (OVERNIGHT_REPORT_2026-12-06.md, Task 5), with the launch file path spelled out
     want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true enable_autonomous_actuation:=true safety_mode:=autonomy max_speed_mps:=1.0 auto_low_visibility_test:=true auto_low_visibility_max_speed_mps:=1.0 max_steer_left_rad:=0.349 max_steer_right_rad:=0.315 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_t3_erpm9250.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec.yaml odom_source:=ekf guard_speed_dependent:=true"
     got=$(auto_launch_cmd 1.0); [ "$got" = "$want" ] || { echo "FAIL 1.0 launch:"; echo " got  $got"; echo " want $want"; fail=1; }
@@ -913,6 +937,16 @@ self_test() {
     want="$(auto_launch_cmd 1.0) slam:=false"
     [ "$(auto_launch_cmd 1.0 noslam)" = "$want" ] || { echo "FAIL race launch noslam"; fail=1; }
     [ "$(map_pub_cmd /m/map_clean.yaml)" = "python3 tools/real_car_tests/map_republisher.py --ros-args -p map_yaml:=/m/map_clean.yaml" ] || { echo "FAIL map_pub_cmd"; fail=1; }
+    # 16 Dec: opt-in behaviour race driver (default pure_pursuit unchanged)
+    [ "$(behavior_cmd /x.csv /m.yaml 0.5)" = "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=/x.csv -p map_yaml:=/m.yaml -p speed_mps:=0.5 -p v_avoid_mps:=0.3 -p ftg_unknown_speed_mps:=0.5 -p blocked_action:=stop" ] || { echo "FAIL behavior_cmd: $(behavior_cmd /x.csv /m.yaml 0.5)"; fail=1; }
+    [[ "$(behavior_cmd /x.csv /m.yaml 0.3)" == *"ftg_unknown_speed_mps:=0.2 "* ]] || { echo "FAIL behavior_cmd 0.3 crawl"; fail=1; }
+    behavior_cmd /x.csv /m.yaml 1.5 >/dev/null 2>&1 && { echo "FAIL behavior_cmd 1.5 accepted"; fail=1; }
+    for a in "1.5 /nonexistent" "0.5 /nonexistent --profile" "2.0 --profile /nonexistent"; do
+        out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race $a 2>&1 ); [[ "$out" == *"SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0 only"* ]] || { echo "FAIL behaviour race $a not refused: $out"; fail=1; }
+    done
+    out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race 0.5 /nonexistent 2>&1 ); [[ "$out" == *"/nonexistent: needs clean/map_clean.yaml"* ]] || { echo "FAIL behaviour race 0.5 refused on speed: $out"; fail=1; }
+    out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=wall; phase_race 0.5 /nonexistent 2>&1 ); [[ "$out" == *"must be pure_pursuit or behavior"* ]] || { echo "FAIL unknown race driver accepted: $out"; fail=1; }
+    [[ "$(SESSION_BEHAVIOR_ARGS='-p moving:=true'; behavior_cmd /x.csv /m.yaml 0.5)" == *"blocked_action:=stop -p moving:=true" ]] || { echo "FAIL SESSION_BEHAVIOR_ARGS"; fail=1; }
     [ "$(pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd plain: $(pp_cmd /x.csv 0.7)"; fail=1; }
     [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd profile"; fail=1; }
     [ "$(SESSION_PP_ARGS='-p lookahead_gain_s:=0.65'; pp_cmd /x.csv 2.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p lookahead_gain_s:=0.65" ] || { echo "FAIL pp_cmd SESSION_PP_ARGS after the defaults"; fail=1; }
