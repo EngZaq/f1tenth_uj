@@ -18,6 +18,7 @@ python3 tools/real_car_tests/pure_pursuit_driver.py --self-test     # must print
 python3 tools/real_car_tests/mpc_analyze.py --self-test             # PASS
 python3 tools/real_car_tests/mpc_analyze.py --bench                 # Jetson speed: must say PASS (MPC < 10 ms per tick)
 ```
+Or all of that in one go: `tools/real_car_tests/mpc_ready.sh` (must end with READY).
 Also: put the car (with battery) on a kitchen scale, write the mass in the session notes.
 
 ## 1. Session start (as always)
@@ -30,7 +31,8 @@ sudo nvpmodel -m 1 && sudo jetson_clocks          # session.sh refuses without 2
 
 ## 2. The runs
 
-Each run = two terminals on the Jetson, exactly like a normal PP race run:
+Each run = two terminals on the Jetson, exactly like a normal PP race run. Before the first run of the day, with the
+stack up (terminal 1 running `session.sh race ...`): `tools/real_car_tests/mpc_ready.sh --live` must say READY.
 
 - Terminal 1: start the phase (command in the table) and leave it running.
 - Terminal 2: `tools/real_car_tests/session.sh run "<name from the table>"`, arm, hold R1, drive **at least 3 laps**,
