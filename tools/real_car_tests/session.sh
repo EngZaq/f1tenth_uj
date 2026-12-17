@@ -12,7 +12,7 @@
 #   session.sh map <speed>                 mapping lap (mapping speed 0.5 m/s, 17 Dec): launch (odom_source ekf, live SLAM) + joy_node + odom monitor;
 #                                          terminal 2: session.sh run -> auto_supervisor --driver reactive (records)
 #                                          + the 6 Dec wall driver (started by this command after the preflight)
-#   session.sh race <speed> [map_dir] [--profile]   (2.0: --profile required, 13 Dec)
+#   session.sh race <speed> [map_dir] [--profile]   (2.0: --profile required, 13 Dec; 2.5 / 3.0 the same, 17 Dec)
 #                                          launch WITHOUT live SLAM (slam:=false) + map_republisher (the saved map
 #                                          on /map every 2 s, for the mux's 8 s map gate) + joy_node + odom monitor +
 #                                          AMCL (tuned_20261205, seed 0,0,0, std 0.10 m / 5 deg, recorded) + Pure
@@ -42,6 +42,10 @@
 # vesc_t3_erpm18510.yaml (brake_max 15), t1b_converter_teleop_t3_2dec_brake15A.yaml (brake_table [0, 15] = 15 A at
 # every stop; brake_current_a:=5.0 stays on the line), guard speed-dependent with guard_decel_mps2:=2.2 (from the 12 Dec
 # 15 A stops: smallest decel 2.64 / 1.2). Every other AUTO speed: 5 A and the files above, unchanged. Nothing above 2.0.
+# 17 Dec (Moatasem, approved): race 2.5 / 3.0 exactly like 2.0 (`race 2.5 --profile`, `race 3.0 --profile` only): 15 A
+# converter file, guard speed-dependent with guard_decel_mps2:=2.2, VESC vesc_t3_erpm23140.yaml / vesc_t3_erpm27750.yaml
+# (= vesc_t3_erpm18510.yaml except the ERPM limit). Each behind the auto_supervisor 15 A floor brake gate at that speed
+# (2.5: 12 Dec stops; 3.0: needs `session.sh brake 3.0 15` + judge first). Nothing above 3.0; map / ftg-shadow unchanged.
 # 13 Dec: every phase that starts the stack (map, race, brake) and ftg-shadow refuses unless 25 W + jetson_clocks
 # (all 6 CPU cores scaling_min_freq = scaling_max_freq; jetson_clocks resets at every boot, a battery change is a
 # boot; 12 Dec without it: 44 ms per driver decision instead of 11). Fix: sudo nvpmodel -m 1 && sudo jetson_clocks.
@@ -62,24 +66,27 @@ say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\033[31mREFUSED: %s\033[0m\n' "$*" >&2; exit 2; }
 
 # ------------------------------------------------------------------ per-speed values (6 Dec, unchanged)
-auto_vesc() {   # speed [race|race_profile] -> VESC yaml (AUTO); 12 Dec: 1.5 only with race; 13 Dec: 2.0 only race --profile
+auto_vesc() {   # speed [race|race_profile] -> VESC yaml (AUTO); 12 Dec: 1.5 only with race; 13 Dec: 2.0 only race --profile;
+                # 17 Dec: 2.5 / 3.0 only race --profile, as 2.0
     case "$1" in
         0.3) echo vesc_t3_erpm2780.yaml ;; 0.5) echo vesc_t3_erpm4630.yaml ;;
         0.7) echo vesc_t3_erpm6480.yaml ;; 1.0) echo vesc_t3_erpm9250.yaml ;;
         1.5) case "${2:-}" in race|race_profile) echo vesc_t3_erpm13880.yaml ;; *) return 1 ;; esac ;;
         2.0) [ "${2:-}" = race_profile ] || return 1; echo vesc_t3_erpm18510.yaml ;;
+        2.5) [ "${2:-}" = race_profile ] || return 1; echo vesc_t3_erpm23140.yaml ;;
+        3.0) [ "${2:-}" = race_profile ] || return 1; echo vesc_t3_erpm27750.yaml ;;
         *) return 1 ;;
     esac
 }
-auto_guard() { case "$1" in 1.0|1.5|2.0) echo true ;; *) echo false ;; esac; }
-auto_conv() {   # speed -> converter params file; 13 Dec: 2.0 = the 15 A brake_table file, every other speed 5 A
-    case "$1" in 2.0) echo t1b_converter_teleop_t3_2dec_brake15A.yaml ;; *) echo t1b_converter_teleop_t3_2dec.yaml ;; esac
+auto_guard() { case "$1" in 1.0|1.5|2.0|2.5|3.0) echo true ;; *) echo false ;; esac; }
+auto_conv() {   # speed -> converter params file; 13 Dec: 2.0 = the 15 A brake_table file (17 Dec: 2.5 / 3.0 too), every other speed 5 A
+    case "$1" in 2.0|2.5|3.0) echo t1b_converter_teleop_t3_2dec_brake15A.yaml ;; *) echo t1b_converter_teleop_t3_2dec.yaml ;; esac
 }
-auto_brake_a() { case "$1" in 2.0) echo 15 ;; *) echo 5 ;; esac; }
+auto_brake_a() { case "$1" in 2.0|2.5|3.0) echo 15 ;; *) echo 5 ;; esac; }
 GUARD_DECEL_2_0=2.2   # 13 Dec (2d): 12 Dec 15 A stops 120345 / 121109, largest of wheels / ttr / RF2O / EKF per stop,
                       # decel v^2 / (2 (d - 0.10 v)), smallest 2.64 m/s^2 / 1.2 = 2.20, rounded down to 0.1
-auto_guard_decel() { case "$1" in 2.0) echo "$GUARD_DECEL_2_0" ;; *) return 1 ;; esac; }   # race 2.0 only
-AUTO_SPEEDS="only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only; 2.0: session.sh race 2.0 --profile only; nothing above 2.0)"
+auto_guard_decel() { case "$1" in 2.0|2.5|3.0) echo "$GUARD_DECEL_2_0" ;; *) return 1 ;; esac; }   # race 2.0 / 2.5 / 3.0 only
+AUTO_SPEEDS="only 0.3 / 0.5 / 0.7 / 1.0 (1.5: session.sh race only; 2.0 / 2.5 / 3.0: session.sh race <v> --profile only; nothing above 3.0)"
 
 auto_launch_cmd() {   # speed [noslam [profile]] -> the 6 Dec AUTO launch line (11 Dec: noslam -> + slam:=false, race
                       # phase; 12 Dec: 1.5 only with noslam = the race phase; 13 Dec: 2.0 only with noslam + profile:
@@ -92,7 +99,7 @@ auto_launch_cmd() {   # speed [noslam [profile]] -> the 6 Dec AUTO launch line (
     echo "ros2 launch $REPO/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true enable_autonomous_actuation:=true safety_mode:=autonomy max_speed_mps:=$v auto_low_visibility_test:=true auto_low_visibility_max_speed_mps:=$v max_steer_left_rad:=0.349 max_steer_right_rad:=0.315 vesc_yaml:=$CFG/$vesc converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=$CFG/$(auto_conv "$v") odom_source:=ekf guard_speed_dependent:=$guard${2:+$( [ "$2" = noslam ] && echo ' slam:=false')}$dec"
 }
 
-brake_files() {   # speed current -> "VESC CONVERTER" (BRAKE_TABLE_TEST_PLAN.md + the 6 Dec 2.0 / 2.5 files)
+brake_files() {   # speed current -> "VESC CONVERTER" (BRAKE_TABLE_TEST_PLAN.md + the 6 Dec 2.0 / 2.5 files; 17 Dec 3.0 at 15 A only)
     local v="$1" a="$2" vesc conv
     case "$a" in
         5) conv=t1b_converter_teleop_t3_2dec.yaml ;;
@@ -105,6 +112,7 @@ brake_files() {   # speed current -> "VESC CONVERTER" (BRAKE_TABLE_TEST_PLAN.md 
         1.0:12|1.0:15|1.5:12|1.5:15) vesc=vesc_teleop_erpm13880_brake15.yaml ;;
         2.0:*) vesc=vesc_teleop_erpm18510_brake15.yaml ;;
         2.5:*) vesc=vesc_teleop_erpm23140_brake15.yaml ;;
+        3.0:15) vesc=vesc_teleop_erpm27750_brake15.yaml ;;
         *) return 1 ;;
     esac
     echo "$vesc $conv"
@@ -113,7 +121,7 @@ brake_files() {   # speed current -> "VESC CONVERTER" (BRAKE_TABLE_TEST_PLAN.md 
 brake_launch_cmd() {   # speed current -> the 6 Dec PS4 brake-test launch line (11 Dec: + odom_source:=ekf, so the
                        # EKF runs and the teleop bag's /ekf/odom gives teleop_onset.py a third stop measure)
     local f
-    f=$(brake_files "$1" "$2") || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5 and current 5 / 8 / 10 / 12 / 15 A only"
+    f=$(brake_files "$1" "$2") || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5 and current 5 / 8 / 10 / 12 / 15 A, or 3.0 at 15 A, only"
     set -- "$1" "$2" $f
     echo "ros2 launch $REPO/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=$1 max_steer_rad:=0.28 vesc_yaml:=$CFG/$3 converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=$CFG/$4 odom_source:=ekf"
 }
@@ -127,7 +135,7 @@ SESSION_IMU_IMPL="${SESSION_IMU_IMPL:-python}"         # python (f1tenth_imu bmi
 SESSION_GUARD_IMPL="${SESSION_GUARD_IMPL:-python}"     # python (numpy guard) | cpp (f1tenth_guard_cpp, mux refuses w/o it)
 SESSION_MUX_FORWARD="${SESSION_MUX_FORWARD:-0}"        # 0 (20 Hz mux timer) | 1 (mux ticks on each driver command, <= 50/s)
 # 17 Dec (G6): mux guard length / path (G1 / G2), defaults = today (fixed / arc = nothing passed). brake_table: the
-# brake-table length at the phase's brake current (auto_brake_a: 15 A for race 2.0, else 5 A); plan: race (Pure
+# brake-table length at the phase's brake current (auto_brake_a: 15 A for race 2.0 / 2.5 / 3.0, else 5 A); plan: race (Pure
 # Pursuit) only, the map phase's wall follower / FTG publish no plan (arc). Printed by every AUTO phase.
 SESSION_GUARD_LENGTH="${SESSION_GUARD_LENGTH:-fixed}"   # fixed (0.80 m / speed-dependent) | brake_table
 SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-arc}"         # arc (commanded steer) | plan (/pure_pursuit/plan; brake_table)
@@ -554,10 +562,10 @@ phase_race() {
         esac
     done
     [ -n "$v" ] || die "usage: session.sh race <speed> [map_dir] [--profile]"
-    if [ "$v" = 2.0 ] && [ -z "$prof" ]; then
-        die "race speed 2.0 needs --profile (13 Dec: flat 2.0 in the 1.06 1/m corner = 4.2 m/s^2 sideways): session.sh race 2.0 --profile"
+    if [ "$v" = 2.0 ] || [ "$v" = 2.5 ] || [ "$v" = 3.0 ]; then
+        [ -n "$prof" ] || die "race speed $v needs --profile (13 Dec: flat 2.0 in the 1.06 1/m corner = 4.2 m/s^2 sideways; 17 Dec: 2.5 / 3.0 the same): session.sh race $v --profile"
     fi
-    auto_vesc "$v" "race${prof:+_profile}" >/dev/null || die "race speed $v: only 0.3 / 0.5 / 0.7 / 1.0 / 1.5, and 2.0 with --profile (nothing above 2.0)"
+    auto_vesc "$v" "race${prof:+_profile}" >/dev/null || die "race speed $v: only 0.3 / 0.5 / 0.7 / 1.0 / 1.5, and 2.0 / 2.5 / 3.0 with --profile (nothing above 3.0)"
     if [ -z "$md" ]; then md=$(newest_map_dir) || die "no single newest $EVID/maps_<date>*/final with clean/map_clean.yaml + path/path_*.csv (see above): give the map folder"; fi
     md="${md%/}"
     map="$md/clean/map_clean.yaml"
@@ -570,7 +578,7 @@ phase_race() {
     find_ps4_hidraw
     clock_policy
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
-    say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$v" = 2.0 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
+    say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$(auto_brake_a "$v")" = 15 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
     begin_phase "race_v$v"
     say "RACE phase $v m/s on $map, path $path. Car ON THE TAPED FOOTPRINT (= map origin) before this; never carry it after."
     echo "No live SLAM in the race (slam:=false): /map = the saved map from map_republisher, AMCL on the same file."
@@ -642,7 +650,7 @@ phase_ftg_shadow() {   # speed [run dir]: Ahmad's ftg in shadow next to a runnin
 phase_brake() {
     local v="${1:-}" a="${2:-}" ramp="${3:-}"
     [ -n "$a" ] || die "usage: session.sh brake <speed> <current A> [ramp m/s^2]"
-    brake_files "$v" "$a" >/dev/null || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5, current 5 / 8 / 10 / 12 / 15 A"
+    brake_files "$v" "$a" >/dev/null || die "brake test: speed 1.0 / 1.5 / 2.0 / 2.5, current 5 / 8 / 10 / 12 / 15 A; 3.0 at 15 A only"
     check_switches
     power_gate brake
     find_ps4_hidraw
@@ -651,7 +659,7 @@ phase_brake() {
     start launch "$(brake_launch_cmd "$v" "$a")$(stack_switches)"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
     if [ "$DRY" != 1 ]; then
-        echo "== converter / VESC parameters (brake_table must be [0.0, $a.0] above 5 A; brake_max 15.0 for 12 / 15 A and 2.0 / 2.5 m/s)"
+        echo "== converter / VESC parameters (brake_table must be [0.0, $a.0] above 5 A; brake_max 15.0 for 12 / 15 A and 2.0 / 2.5 / 3.0 m/s)"
         ros2 param get /t1b_stop_converter brake_table; ros2 param get /vesc_driver brake_max; true
     fi
     start joy "$JOY_CMD"
@@ -842,16 +850,27 @@ self_test() {
     [ "$(auto_launch_cmd 1.0 noslam 1)" = "$(auto_launch_cmd 1.0 noslam)" ] || { echo "FAIL race 1.0 --profile line changed"; fail=1; }
     for v in 0.3 0.5 0.7 1.0; do [[ "$(auto_launch_cmd $v)" == *"t1b_converter_teleop_t3_2dec.yaml odom_source"* && "$(auto_launch_cmd $v)" != *guard_decel* ]] || { echo "FAIL map $v 5 A line"; fail=1; }; done
     ( auto_launch_cmd 2.0 ) >/dev/null 2>&1 && { echo "FAIL 2.0 map line accepted"; fail=1; }
-    ( auto_launch_cmd 2.5 noslam 1 ) >/dev/null 2>&1 && { echo "FAIL race 2.5 --profile accepted"; fail=1; }
-    for ph in "phase_race 2.0 --profile /nonexistent" "phase_race 2.0 /nonexistent --profile"; do
+    # 17 Dec: race 2.5 / 3.0 --profile = the 2.0 line with max_speed / low-visibility cap / VESC file of the speed
+    for v in 2.5 3.0; do
+        local e; e=$( [ $v = 2.5 ] && echo 23140 || echo 27750 )
+        want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true enable_autonomous_actuation:=true safety_mode:=autonomy max_speed_mps:=$v auto_low_visibility_test:=true auto_low_visibility_max_speed_mps:=$v max_steer_left_rad:=0.349 max_steer_right_rad:=0.315 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_t3_erpm$e.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec_brake15A.yaml odom_source:=ekf guard_speed_dependent:=true slam:=false guard_decel_mps2:=2.2"
+        got=$(auto_launch_cmd $v noslam 1); [ "$got" = "$want" ] || { echo "FAIL race $v --profile launch:"; echo " got  $got"; echo " want $want"; fail=1; }
+        [ "$got" = "$(auto_launch_cmd 2.0 noslam 1 | sed "s/:=2\.0 /:=$v /g; s/erpm18510/erpm$e/")" ] || { echo "FAIL race $v != the 2.0 line"; fail=1; }
+        ( auto_launch_cmd $v noslam ) >/dev/null 2>&1 && { echo "FAIL race $v without --profile accepted"; fail=1; }
+        ( auto_launch_cmd $v ) >/dev/null 2>&1 && { echo "FAIL $v map line accepted"; fail=1; }
+        [ "$(auto_brake_a $v)" = 15 ] && [ "$(auto_guard_decel $v)" = 2.2 ] && [ "$(auto_guard $v)" = true ] || { echo "FAIL $v per-speed values"; fail=1; }
+    done
+    ( auto_launch_cmd 3.5 noslam 1 ) >/dev/null 2>&1 && { echo "FAIL race 3.5 --profile accepted"; fail=1; }
+    for ph in "phase_race 2.0 --profile /nonexistent" "phase_race 2.0 /nonexistent --profile" "phase_race 2.5 --profile /nonexistent" "phase_race 3.0 --profile /nonexistent"; do
         out=$( DRY=1; EVID=/nonexistent; $ph 2>&1 ); [[ "$out" == *"/nonexistent: needs clean/map_clean.yaml"* ]] || { echo "FAIL $ph refused on speed: $out"; fail=1; }
     done
-    for ph in "phase_race 2.0 /nonexistent" "phase_race 2.5 --profile /nonexistent" "phase_race 2.1 --profile /nonexistent" "phase_ftg_shadow 2.0"; do
+    for ph in "phase_race 2.0 /nonexistent" "phase_race 2.5 /nonexistent" "phase_race 3.0 /nonexistent" "phase_race 3.5 --profile /nonexistent" "phase_race 2.1 --profile /nonexistent" "phase_ftg_shadow 2.0" "phase_ftg_shadow 2.5" "phase_map 3.0"; do
         out=$( DRY=1; EVID=/nonexistent; $ph 2>&1 ); [ $? = 2 ] && [[ "$out" == *"REFUSED"*"speed"* ]] || { echo "FAIL $ph not refused: $out"; fail=1; }
     done
     out=$( DRY=1; EVID=/nonexistent; phase_race 2.0 /nonexistent 2>&1 ); [[ "$out" == *"needs --profile"* ]] || { echo "FAIL race 2.0 refusal text: $out"; fail=1; }
+    out=$( DRY=1; EVID=/nonexistent; phase_race 3.0 /nonexistent 2>&1 ); [[ "$out" == *"race speed 3.0 needs --profile"* ]] || { echo "FAIL race 3.0 refusal text: $out"; fail=1; }
     [ "$(auto_conv 1.5)" = t1b_converter_teleop_t3_2dec.yaml ] && [ "$(auto_brake_a 1.5)" = 5 ] && [ "$(auto_brake_a 2.0)" = 15 ] || { echo "FAIL conv / brake per speed"; fail=1; }
-    auto_guard_decel 1.5 >/dev/null && { echo "FAIL guard decel outside 2.0"; fail=1; }
+    auto_guard_decel 1.5 >/dev/null && { echo "FAIL guard decel outside 2.0 / 2.5 / 3.0"; fail=1; }
     ( auto_launch_cmd 1.2 ) >/dev/null 2>&1 && { echo "FAIL 1.2 AUTO accepted"; fail=1; }
     # the 6 Dec brake example (SESSION_PLAN step 1: 1.0 m/s, 12 A); 11 Dec: + odom_source:=ekf (EKF in brake tests)
     want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=1.0 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm13880_brake15.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec_brake12A.yaml odom_source:=ekf"
@@ -860,10 +879,14 @@ self_test() {
     [ "$(brake_files 2.0 5)" = "vesc_teleop_erpm18510_brake15.yaml t1b_converter_teleop_t3_2dec.yaml" ] || { echo "FAIL brake 2.0/5"; fail=1; }
     [ "$(brake_files 2.5 15)" = "vesc_teleop_erpm23140_brake15.yaml t1b_converter_teleop_t3_2dec_brake15A.yaml" ] || { echo "FAIL brake 2.5/15"; fail=1; }
     brake_files 1.0 20 >/dev/null && { echo "FAIL 20 A accepted"; fail=1; }
-    brake_files 3.0 5 >/dev/null && { echo "FAIL 3.0 m/s accepted"; fail=1; }
+    brake_files 3.0 5 >/dev/null && { echo "FAIL 3.0 m/s at 5 A accepted"; fail=1; }
+    [ "$(brake_files 3.0 15)" = "vesc_teleop_erpm27750_brake15.yaml t1b_converter_teleop_t3_2dec_brake15A.yaml" ] || { echo "FAIL brake 3.0/15"; fail=1; }
+    want="ros2 launch /home/ftenth/f1tenth_uj/tools/real_car_tests/real_car_test.launch.py enable_real_actuation:=true safety_mode:=teleop max_speed_mps:=3.0 max_steer_rad:=0.28 vesc_yaml:=/home/ftenth/f1tenth_uj/config/real_car/vesc_teleop_erpm27750_brake15.yaml converter:=t1b stop_method:=brake brake_current_a:=5.0 converter_params_file:=/home/ftenth/f1tenth_uj/config/real_car/t1b_converter_teleop_t3_2dec_brake15A.yaml odom_source:=ekf"
+    got=$(brake_launch_cmd 3.0 15); [ "$got" = "$want" ] || { echo "FAIL brake 3.0/15"; echo " got  $got"; fail=1; }
+    brake_files 3.5 15 >/dev/null && { echo "FAIL 3.5 m/s accepted"; fail=1; }
     # every referenced config file exists in this checkout
     local f d="$(cd "$HERE/../.." && pwd)/config/real_car"
-    for f in vesc_t3_erpm2780.yaml vesc_t3_erpm4630.yaml vesc_t3_erpm6480.yaml vesc_t3_erpm9250.yaml vesc_t3_erpm13880.yaml vesc_t3_erpm18510.yaml vesc_teleop_erpm12620.yaml vesc_teleop_erpm13880.yaml vesc_teleop_erpm13880_brake15.yaml vesc_teleop_erpm18510_brake15.yaml vesc_teleop_erpm23140_brake15.yaml t1b_converter_teleop_t3_2dec.yaml t1b_converter_teleop_t3_2dec_brake8A.yaml t1b_converter_teleop_t3_2dec_brake10A.yaml t1b_converter_teleop_t3_2dec_brake12A.yaml t1b_converter_teleop_t3_2dec_brake15A.yaml amcl_tuned_20261205.yaml; do
+    for f in vesc_t3_erpm2780.yaml vesc_t3_erpm4630.yaml vesc_t3_erpm6480.yaml vesc_t3_erpm9250.yaml vesc_t3_erpm13880.yaml vesc_t3_erpm18510.yaml vesc_t3_erpm23140.yaml vesc_t3_erpm27750.yaml vesc_teleop_erpm27750_brake15.yaml vesc_teleop_erpm12620.yaml vesc_teleop_erpm13880.yaml vesc_teleop_erpm13880_brake15.yaml vesc_teleop_erpm18510_brake15.yaml vesc_teleop_erpm23140_brake15.yaml t1b_converter_teleop_t3_2dec.yaml t1b_converter_teleop_t3_2dec_brake8A.yaml t1b_converter_teleop_t3_2dec_brake10A.yaml t1b_converter_teleop_t3_2dec_brake12A.yaml t1b_converter_teleop_t3_2dec_brake15A.yaml amcl_tuned_20261205.yaml; do
         [ -f "$d/$f" ] || { echo "FAIL missing config/real_car/$f"; fail=1; }
     done
     [[ "$(pp_cmd /x.csv 0.7)" != *max_amcl_age_s* ]] || { echo "FAIL PP age override"; fail=1; }
@@ -1072,7 +1095,7 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     [[ "/home/ftenth/f1tenth_uj/install/f1tenth_pure_pursuit_cpp/lib/f1tenth_pure_pursuit_cpp/pure_pursuit_driver --ros-args" =~ ${RENICE_HIGH[10]} ]] && [[ " $PKILL_LIST " == *" pure_pursuit "* ]] || { echo "FAIL C++ PP renice / pkill pattern"; sw_fail=1; }
     [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused. 17 Dec J: judge refused (exit 2, \"run session.sh stop first\") while a supervisor / runner, a bag recorder or the phase runs. 17 Dec K: race without a map argument refused when the newest date has more than one usable maps_<date>* folder (listed); the chosen map folder, path CSV, length and file times printed before anything starts. 17 Dec P5: SESSION_PP_IMPL python (default, line unchanged) / cpp (ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver, publish_hz $PP_CPP_HZ_DEFAULT unless SESSION_PP_HZ), SESSION_PP_HZ 20..50 for both (SESSION_PP_ARGS still last), bad values refused, printed as [pp]; renice / pkill patterns cover the C++ binary."
     rm -rf "$t"
-    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5), 20 A / 3.0 m/s refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). No ROS."
+    [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5; 17 Dec 3.0 / 15 A exact), 20 A / 3.0 m/s at 5 A / 3.5 refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). 17 Dec: race 2.5 / 3.0 --profile = the 2.0 line with the speed's VESC file (vesc_t3_erpm23140 / 27750), 15 A, guard_decel 2.2; refused without --profile, in map / ftg-shadow and above 3.0. No ROS."
     return $fail
 }
 

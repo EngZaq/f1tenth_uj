@@ -22,14 +22,15 @@ Contents (each actuator topic has exactly one publisher and one subscriber):
   auto_low_visibility_test (3 Dec): false (default) | true = the mux's AUTO swept-path check does not stop on
     no-return rays (SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE / SWEEP_INSUFFICIENT_MEASURED_COVERAGE); a measured obstacle in the
     swept path and every other gate still stop. Needs safety_mode:=autonomy and max_speed_mps <= 0.3 (given).
-  auto_low_visibility_max_speed_mps (5 Dec): empty (default) = the mux cap 0.30 as before | a value in (0, 2.00]
-    (Moatasem's ceiling 5 Dec; 1.50 on 6 Dec; 2.00 on 13 Dec for race 2.0 --profile) = the mux parameter of the same
+  auto_low_visibility_max_speed_mps (5 Dec): empty (default) = the mux cap 0.30 as before | a value in (0, 3.00]
+    (Moatasem's ceiling 5 Dec; 1.50 on 6 Dec; 2.00 on 13 Dec for race 2.0 --profile; 3.00 on 17 Dec for race 2.5 / 3.0) = the mux parameter of the same
     name; then max_speed_mps <= that value is accepted.
   guard_decel_mps2 (13 Dec): empty (default) = not passed (the mux's 1.0 m/s^2, unchanged) | a value in [1.0, 5.0] =
     mux guard_decel_mps2 (deceleration of the speed-dependent guard travel; needs guard_speed_dependent:=true).
     session.sh passes 2.2 for race 2.0 --profile only (15 A brake_table).
   13 Dec: safety_mode autonomy refuses max_speed_mps above AUTONOMY_MAX_SPEED_CEILING 2.0 (= mux MAX_SPEED_CEILING,
-    which refuses the same at start-up); teleop keeps its 2.5 ceiling.
+    which refuses the same at start-up); teleop keeps its 2.5 ceiling. 17 Dec (Moatasem): both 3.0 (race 2.5 / 3.0
+    --profile at 15 A, PS4 brake test at 3.0; session.sh enforces the per-speed files and gates).
 No explorer, lap watcher, joystick or trial adapter. Exactly one converter: an unknown
 `converter` value starts none, and the mux then refuses (ownership check fails closed).
 
@@ -127,7 +128,7 @@ def mux_safety_params(mode, p, ps4, vis, max_speed, converter, stop_method):
         v = float(ms)
     except ValueError:
         raise RuntimeError('max_speed_mps must be a number, got %r' % ms)
-    ceil = min(2.5, float(ps4['speed_ceiling_mps']))   # = mux TELEOP_MAX_SPEED_CEILING (6 Dec; was 1.5)
+    ceil = min(3.0, float(ps4['speed_ceiling_mps']))   # = mux TELEOP_MAX_SPEED_CEILING (17 Dec 3.0; 6 Dec 2.5; was 1.5)
     if not (math.isfinite(v) and 0.0 < v <= ceil + 1e-9):
         raise RuntimeError('safety_mode:=teleop: max_speed_mps %r refused: hard ceiling %.2f m/s' % (ms, ceil))
     lat, dec = float(ps4['deadman_latency_s']), float(ps4['floor_decel_mps2'])
@@ -173,13 +174,13 @@ def autonomy_flag(flag, safety_mode):
 
 
 AUTO_LOW_VISIBILITY_CAP = 0.30           # = mux AUTO_LOW_VISIBILITY_MAX_SPEED (default cap)
-AUTO_LOW_VISIBILITY_CAP_CEILING = 2.00   # = mux AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING (0.70 5 Dec; 1.50 6 Dec; 2.00 13 Dec)
-AUTONOMY_MAX_SPEED_CEILING = 2.0         # 13 Dec: = mux MAX_SPEED_CEILING (race 2.0 --profile only; session.sh enforces)
+AUTO_LOW_VISIBILITY_CAP_CEILING = 3.00   # = mux AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING (0.70 5 Dec; 1.50 6 Dec; 2.00 13 Dec; 3.00 17 Dec)
+AUTONOMY_MAX_SPEED_CEILING = 3.0         # = mux MAX_SPEED_CEILING (13 Dec 2.0; 17 Dec 3.0: race 2.0 / 2.5 / 3.0 --profile only; session.sh enforces)
 
 
 def auto_low_visibility_cap(cap_txt):
     """5 Dec: launch auto_low_visibility_max_speed_mps. Empty = not passed (mux default 0.30) -> (0.30, []);
-    a value in (0, 2.00] (13 Dec; was 1.50) -> (value, mux '-p' list, as a float: a ROS double parameter refuses
+    a value in (0, 3.00] (17 Dec; 2.00 13 Dec; was 1.50) -> (value, mux '-p' list, as a float: a ROS double parameter refuses
     an integer)."""
     t = str(cap_txt).strip()
     if not t:
@@ -333,7 +334,7 @@ def new_launch_id():
 
 def auto_low_visibility_flag(flag, safety_mode, max_speed_txt, cap_txt=''):
     """3 Dec: mux auto_low_visibility_test 'true' / 'false'. true only with safety_mode autonomy and a GIVEN
-    max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 2.00). The mux
+    max_speed_mps <= the cap (5 Dec: auto_low_visibility_max_speed_mps, empty = 0.30; never above 3.00, 17 Dec). The mux
     refuses the same; refused here first with a clear message; the autonomy default cap 0.35 is refused."""
     cap = auto_low_visibility_cap(cap_txt)[0]
     f = str(flag).strip().lower()
@@ -385,8 +386,11 @@ def self_test():
     assert '0.12 m' in tlog and 'floor-verified only at 0.5 m/s' in tlog, tlog
     assert '1.62 m' in mux_safety_params('teleop', p0, ps4, std, '1.5', 't1b', 'brake')[2]
     assert mux_safety_params('teleop', p0, ps4, std, '2.5', 't1b', 'brake')[1] == '2.5'   # 6 Dec teleop ceiling
+    assert mux_safety_params('teleop', p0, ps4, std, '3.0', 't1b', 'brake')[1] == '3.0'   # 17 Dec teleop ceiling 3.0
     assert mux_safety_params('autonomy', p0, ps4, low, '2.0', 't1b', 'brake')[1] == '2.0'  # 13 Dec autonomy ceiling
-    for bad_ms in ('2.01', '2.5', '0', 'x', 'nan'):
+    assert mux_safety_params('autonomy', p0, ps4, low, '2.5', 't1b', 'brake')[1] == '2.5'  # 17 Dec autonomy ceiling 3.0
+    assert mux_safety_params('autonomy', p0, ps4, low, '3.0', 't1b', 'brake')[1] == '3.0'
+    for bad_ms in ('3.01', '3.5', '0', 'x', 'nan'):
         try:
             mux_safety_params('autonomy', p0, ps4, low, bad_ms, 't1b', 'brake')
             raise AssertionError('autonomy max_speed_mps %r accepted' % bad_ms)
@@ -396,7 +400,7 @@ def self_test():
                        (('teleop', low, '', 't1b', 'brake'), 'replaces manual_min_front_valid'),
                        (('teleop', std, '', 'ackermann_to_vesc', 'speed0'), 'converter:=t1b'),
                        (('teleop', std, '', 't1b', 'current0'), 'stop_method:=brake'),
-                       (('teleop', std, '2.6', 't1b', 'brake'), 'hard ceiling'),
+                       (('teleop', std, '3.01', 't1b', 'brake'), 'hard ceiling'),
                        (('teleop', std, 'x', 't1b', 'brake'), 'number')):
         try:
             mux_safety_params(args_[0], p0, ps4, *args_[1:])
@@ -504,11 +508,14 @@ def self_test():
     assert auto_low_visibility_flag('true', 'autonomy', '1.5', '1.5') == 'true'
     assert auto_low_visibility_flag('true', 'autonomy', '2.0', '2.0') == 'true'          # 13 Dec ceiling 2.00
     assert auto_low_visibility_cap('2.0')[0] == 2.0
+    assert auto_low_visibility_flag('true', 'autonomy', '2.5', '2.5') == 'true'          # 17 Dec ceiling 3.00
+    assert auto_low_visibility_flag('true', 'autonomy', '3.0', '3.0') == 'true'
+    assert auto_low_visibility_cap('3.0')[0] == 3.0
     for args_ in (('true', 'autonomy', '0.5', ''), ('true', 'autonomy', '0.7', ''), ('true', 'autonomy', '0.71', '0.7'),
-                  ('true', 'autonomy', '0.7', '0.5'), ('true', 'autonomy', '0.3', '2.1'),
-                  ('true', 'autonomy', '0.3', '2.01'), ('true', 'autonomy', '0.3', '0'), ('true', 'autonomy', '0.3', 'x'),
+                  ('true', 'autonomy', '0.7', '0.5'), ('true', 'autonomy', '0.3', '3.1'),
+                  ('true', 'autonomy', '0.3', '3.01'), ('true', 'autonomy', '0.3', '0'), ('true', 'autonomy', '0.3', 'x'),
                   ('true', 'autonomy', '0.3', 'nan'), ('true', 'teleop', '0.5', '0.7'), ('true', 'autonomy', '1.01', '1.0'),
-                  ('false', 'autonomy', '0.3', '2.01'), ('true', 'autonomy', '2.0', '1.5')):
+                  ('false', 'autonomy', '0.3', '3.01'), ('true', 'autonomy', '2.0', '1.5')):
         try:
             auto_low_visibility_flag(*args_)
             raise AssertionError('auto_low_visibility_test / cap accepted: %r' % (args_,))
@@ -517,12 +524,12 @@ def self_test():
     print('PASS: auto_low_visibility_test default false; true only with safety_mode autonomy and max_speed_mps <= 0.3')
     print('      (0.35 default / 0.31 / empty / teleop / bad value refused).')
     print('PASS: auto_low_visibility_max_speed_mps empty = 0.30, not passed to the mux; 0.5 / 0.7 accepted only with')
-    print('      the cap given (passed as a float); above the cap / cap above 2.00 / 0 / x / nan refused (also with the mode')
-    print('      off); 1.0 / 1.5 / 2.0 accepted at their cap (13 Dec ceiling 2.00, = the mux); guard_speed_dependent false = not')
+    print('      the cap given (passed as a float); above the cap / cap above 3.00 / 0 / x / nan refused (also with the mode')
+    print('      off); 1.0 / 1.5 / 2.0 / 2.5 / 3.0 accepted at their cap (17 Dec ceiling 3.00, = the mux); guard_speed_dependent false = not')
     print('      passed, true = mux guard_speed_dependent:=true, other values refused; ekf_degeneracy_mode false = EKF inputs')
     print('      started as before, true = --degeneracy-mode, other values refused.')
-    print('PASS: 13 Dec: autonomy max_speed_mps ceiling 2.0 (2.01 / 2.5 / 0 / x / nan refused; teleop 2.5 unchanged);')
-    print('      low-visibility cap ceiling 2.00; guard_decel_mps2 empty = not passed, [1.0, 5.0] only with')
+    print('PASS: 17 Dec: autonomy max_speed_mps ceiling 3.0 (2.0 / 2.5 / 3.0 accepted, 3.01 / 3.5 / 0 / x / nan refused;')
+    print('      teleop ceiling 3.0, 3.01 refused); low-visibility cap ceiling 3.00; guard_decel_mps2 empty = not passed, [1.0, 5.0] only with')
     print('      guard_speed_dependent true, else refused.')
     assert odom_source_plan('rf2o') == dict(rf2o_publish_tf='true', ekf=False)
     assert odom_source_plan(' EKF ') == dict(rf2o_publish_tf='false', ekf=True)
@@ -789,7 +796,7 @@ def generate_launch_description():
                                           'Default false.'),
         DeclareLaunchArgument('auto_low_visibility_max_speed_mps', default_value='',
                               description='5 Dec: speed cap of auto_low_visibility_test. Empty (default) = 0.30 as '
-                                          'before; a value in (0, 2.00] lets max_speed_mps go up to it (only after '
+                                          'before; a value in (0, 3.00] lets max_speed_mps go up to it (only after '
                                           'the floor brake test at that speed).'),
         DeclareLaunchArgument('guard_speed_dependent', default_value='false',
                               description='6 Dec: mux speed-dependent swept-path travel (false = the 0.80 m guard, '
@@ -833,7 +840,7 @@ def generate_launch_description():
                               description='2 Dec: odom -> base_link owner: rf2o (default) or ekf (C1 EKF, RF2O '
                                           'without TF). Exactly one owner in each mode.'),
         DeclareLaunchArgument('max_speed_mps', default_value='',
-                              description='Mux speed cap for this test (ceiling 2.0 autonomy, 13 Dec; teleop 2.5). Empty = %s (autonomy) / '
+                              description='Mux speed cap for this test (ceiling 3.0 autonomy and teleop, 17 Dec). Empty = %s (autonomy) / '
                                           'ps4_teleop.yaml speed_default_mps (safety_mode teleop).'
                                           % vp.get(p, 'caps.mux_default_max_speed_mps')),
         DeclareLaunchArgument('safety_mode', default_value='autonomy',

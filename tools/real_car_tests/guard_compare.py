@@ -17,7 +17,15 @@ S1 false stops on clean driving (stop episodes, stops per driving minute, list; 
    poses of the next 1 s), S2 a 0.30 x 0.30 m box ray-cast into the recorded scans 1.5 m ahead of the bumper (straight /
    bend; 0.5 / 1.0 / 2.0 recorded, 2.5 / 3.0 scaled), S3 the 0.50 m gap rule on synthetic corridors, S4 the table.
 
+17 Dec (V5): brake_table.yaml length_is_total true (Moatasem): S-b / S-c length = the table length_m directly (no
+   v x 0.10, no 0.15 m; >= 0.20, G3 floor), the old rule with length_is_total false (d_brake_rows). --s2 --s2-speeds
+   1.0 1.5 2.0 2.5 compares each candidate's detection gap with v x 0.10 + the 12 Dec stop distance of each sensor
+   (wheels / EKF / RF2O, SENSOR_STOP_RUNS; LATE = detection later than that). --lengths prints the length table
+   0.5-3.0 m/s at 5 / 15 A vs the fixed mode (session.sh per-speed guard).
+
   guard_compare.py --runs <run dir>... --evidence ~/Data/real_car_evidence --cache DIR --out DIR
+  guard_compare.py --s2 [--s2-speeds 1.0 1.5 2.0 2.5] --runs <one run per recorded speed> --cache DIR --out DIR
+  guard_compare.py --lengths [--brake-table YAML]
   guard_compare.py --self-test
 """
 import argparse
@@ -57,19 +65,10 @@ GAIN = 8414.0
 # ---------------------------------------------------------------- brake table (the G1 rule, tools copy)
 
 def load_brake_table(path=BRAKE_TABLE_YAML):
-    """config/real_car/brake_table.yaml -> {current_A: [(speed, d_brake_m), ...] sorted}"""
-    import yaml
-    y = yaml.safe_load(open(path))
-    out = {}
-    for row in y['rows']:
-        out.setdefault(float(row['current_a']), []).append((float(row['speed_mps']), float(row['d_brake_m'])))
-    table = {}
-    for a, rows in out.items():
-        best = {}
-        for v, d in rows:                      # several measurements at one speed: the largest (conservative)
-            best[v] = max(best.get(v, 0.0), d)
-        table[a] = sorted(best.items())
-    return table
+    """config/real_car/brake_table.yaml -> physical_path_guard.BrakeTable {current_A: [(speed, value), ...] sorted, the
+    largest per speed}, .length_is_total (17 Dec: value = the total length; else d_brake, d_brake_rows if present).
+    The guard's own loader, so the tool and the mux read the file the same way."""
+    return pg.load_brake_table(str(path))
 
 
 def d_brake(table, current_a, v):
@@ -92,12 +91,56 @@ def d_brake(table, current_a, v):
 
 
 def brake_length(table, current_a, v_cmd, v_meas, start_floor=True):
-    """G1 + G3: checked length past the bumper (= rear-axle travel) -> (length, v used, extrapolated)"""
+    """G1 + G3: checked length past the bumper (= rear-axle travel) -> (length, v used, extrapolated). 17 Dec:
+    length_is_total -> the table value itself (>= 0.20)"""
     v = max(float(v_cmd or 0.0), float(v_meas or 0.0), 0.0)
     if start_floor:
         v = max(v, START_SPEED_MPS)
     d, ext = d_brake(table, current_a, v)
+    if getattr(table, 'length_is_total', False):
+        return max(LENGTH_MIN_M, d), v, ext
     return max(LENGTH_MIN_M, v * REACTION_S + d + LENGTH_MARGIN_M), v, ext
+
+
+def fixed_length(v):
+    """today's guard (fixed mode) as session.sh runs it at AUTO speed v: 0.80 m below 1.0 m/s (guard_speed_dependent
+    false), speed-dependent travel from 1.0 m/s with guard_decel_mps2 1.0, 2.2 from 2.0 m/s (race 2.0 / 2.5 / 3.0)"""
+    sd = v >= 1.0 - 1e-6
+    if not sd:
+        return pg.LOOKAHEAD_TRAVEL_M
+    return pg.speed_dependent_travel(v, decel_mps2=2.2 if v >= 2.0 - 1e-6 else 1.0)
+
+
+def length_table(table, speeds=(0.5, 0.7, 1.0, 1.5, 2.0, 2.5, 3.0), old_path=None):
+    """-> rows (v, {5: (L, ext), 15: (L, ext)}, old rule {5: .., 15: ..} or None, fixed) for --lengths"""
+    old = None
+    if old_path is not None:
+        import yaml
+        y = yaml.safe_load(open(old_path))
+        if y.get('d_brake_rows'):
+            with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as f:
+                yaml.safe_dump(dict(rows=y['d_brake_rows']), f)
+            old = load_brake_table(f.name)
+            os.unlink(f.name)
+    out = []
+    for v in speeds:
+        cur = {a: brake_length(table, a, v, v)[::2] for a in (5.0, 15.0) if a in table}
+        oc = {a: brake_length(old, a, v, v)[::2] for a in (5.0, 15.0) if a in old} if old else None
+        out.append((v, cur, oc, fixed_length(v)))
+    return out
+
+
+def print_lengths(rows, total):
+    print('G1 length (m past the bumper) per AUTO speed; * = extrapolated (v^2 above the highest row). brake_table %s'
+          % ('length_is_total (17 Dec)' if total else 'v x 0.10 + d_brake + 0.15'))
+    print('  v m/s |  5 A    | 15 A    | old rule 5 A / 15 A | fixed mode (today, session.sh) | 15 A - fixed')
+    for v, cur, oc, fx in rows:
+        f = lambda t, a: ('%.3f%s' % (t[a][0], '*' if t[a][1] else ' ')) if t and a in t else '   -  '
+        print('  %4.1f  | %s | %s | %s / %s     | %.3f %s| %+.3f' % (
+            v, f(cur, 5.0), f(cur, 15.0), f(oc, 5.0), f(oc, 15.0), fx,
+            '(0.80 floor)        ' if v < 1.0 else '(decel %.1f, v 0.1+v^2/2a+0.15)' % (2.2 if v >= 2.0 else 1.0),
+            cur[15.0][0] - fx if 15.0 in cur else float('nan')))
+
 
 
 # ---------------------------------------------------------------- sweep along arbitrary poses (S-c)
@@ -573,7 +616,8 @@ def box_ranges(scan_obj, pose_lidar, box_xy, half=0.15):
 def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30, use_plan=True):
     """the box placed on the recorded future path, its near face gap_m ahead of the bumper at t_start; the car runs the
     recorded trajectory at `speed` (recorded or scaled: one scan per v x 25 ms of arc, nearest recorded scan pose).
-    -> per candidate the bumper-to-box distance at the first stop decision vs the required v x 0.1 + d_brake(v)."""
+    -> per candidate the bumper-to-box distance at the first stop decision vs the required v x 0.1 + d_brake(v)
+    (17 Dec: required None with length_is_total; s2() compares with the 12 Dec sensor stop distances instead)."""
     path = run.path() if (use_plan and run.meta.get('driver') == 'pure_pursuit') else None
     import pure_pursuit_driver as ppd
     tracker = ppd.Tracker(path, {}, wheelbase=pg.WHEELBASE_M) if path is not None else None
@@ -596,7 +640,7 @@ def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30,
     dt_scan = 0.025
     scan_ts = run.scan_t[:, 1]
     res = {}
-    req = speed * REACTION_S + d_brake(table, brake_a, speed)[0]
+    req = None if getattr(table, 'length_is_total', False) else speed * REACTION_S + d_brake(table, brake_a, speed)[0]
     ds = speed * dt_scan
     s_car = 0.0
     first = {}
@@ -634,8 +678,8 @@ def s2_case(run, table, t_start_rel, speed, brake_a, label, gap_m=1.5, box=0.30,
         if cname == 'S-c' and path is None:
             continue
         f = first.get(cname)
-        res[cname] = dict(first_stop=f, required_m=round(req, 3),
-                          verdict='PASS' if f and f['gap_m'] >= req - 1e-9 else 'FAIL')
+        res[cname] = dict(first_stop=f, required_m=None if req is None else round(req, 3),
+                          verdict=None if req is None else ('PASS' if f and f['gap_m'] >= req - 1e-9 else 'FAIL'))
     return dict(run=run.name, label=label, speed=speed, brake_a=brake_a, t_start=t_start_rel, gap_m=gap_m,
                 box_centre=[round(bx, 3), round(by, 3)], results=res)
 
@@ -667,19 +711,81 @@ def s2_times(run, lead_m=2.3, min_frac=0.85):
     return out
 
 
-def s2(runs_by_speed, table):
-    """runs_by_speed {speed: (Run, brake A)}; 2.5 / 3.0 use the 2.0 run's geometry"""
+# 17 Dec (V5): the stop distances (brake command -> rest, teleop_onset.json) per speed the S2 detection gap is compared
+# with. 1.0 m/s: no 12 Dec stops at 1.0, the 5 Dec 5 A run (LiDAR / RF2O only). Path under the evidence root, current.
+SENSOR_STOP_RUNS = {
+    1.0: ('real_car_tests/20261205_132103_teleop_ps4_v1.00_brake5A_erpmmax12620_armed', 5.0),
+    1.5: ('brake_table_20261212/20261212_113039_teleop_ps4_v1.50_brake5A_erpmmax13880_armed_5A', 5.0),
+    2.0: ('brake_table_20261212/20261212_120345_teleop_ps4_v2.00_brake5A_erpmmax18510_armed_15A', 15.0),
+    2.5: ('brake_table_20261212/20261212_121109_teleop_ps4_v2.50_brake5A_erpmmax23140_armed_15A', 15.0),
+}
+SENSOR_KEYS = (('wheels', 'vesc_brake_m'), ('ekf', 'ekf_rest_m'), ('rf2o', 'rf2o_rest_m'), ('lidar', 'lidar_rest_m'),
+               ('ttr', 'time_to_rest_m'))
+SENSOR_JUDGED = ('wheels', 'ekf', 'rf2o')     # LiDAR / time-to-rest printed only (12 Dec outliers 4.23 / 2.06 / 1.78 m)
+
+
+def sensor_stops(evidence, speed):
+    """-> dict(run, brake_a, measures {name: [min, max]}) of the SENSOR_STOP_RUNS entry for speed, or None"""
+    ent = SENSOR_STOP_RUNS.get(round(float(speed), 2))
+    if ent is None:
+        return None
+    f = Path(evidence) / ent[0] / 'teleop_onset.json'
+    if not f.is_file():
+        return None
+    rows = [r for r in json.loads(f.read_text()) if isinstance(r, dict) and r.get('event') == 'BRAKE_BUTTON']
+    meas = {}
+    for name, key in SENSOR_KEYS:
+        vals = [float(r[key]) for r in rows if isinstance(r.get(key), (int, float))]
+        if vals:
+            meas[name] = [round(min(vals), 3), round(max(vals), 3)]
+    return dict(run=Path(ent[0]).name[:15], brake_a=ent[1], n_stops=len(rows), measures=meas)
+
+
+def sensor_verdict(gap, speed, ss):
+    """-> {sensor: dict(need=[v 0.1 + min, v 0.1 + max], verdict OK | LATE_VS_MAX | LATE)} for the judged sensors"""
+    out = {}
+    if ss is None:
+        return out
+    for name in SENSOR_JUDGED:
+        if name not in ss['measures']:
+            continue
+        lo, hi = (speed * REACTION_S + x for x in ss['measures'][name])
+        if gap is None:
+            v = 'NO_STOP'
+        elif gap >= hi - 1e-9:
+            v = 'OK'
+        elif gap >= lo - 1e-9:
+            v = 'LATE_VS_MAX'
+        else:
+            v = 'LATE'
+        out[name] = dict(need=[round(lo, 3), round(hi, 3)], verdict=v,
+                         short_by_m=None if gap is None else round(max(0.0, hi - gap), 3))
+    return out
+
+
+def s2(runs_by_speed, table, speeds=(0.5, 1.0, 2.0, 2.5, 3.0), evidence=None, gap_m=1.5):
+    """runs_by_speed {recorded speed: (Run, brake A)}; a speed without its own run uses the fastest recorded run below it
+    (scaled: 2.5 / 3.0 on the 2.0 run's geometry). 17 Dec: with evidence, each candidate's first-stop gap vs
+    v x 0.10 + the SENSOR_STOP_RUNS stop distances (sensor_verdict)."""
     rows = []
-    for speed in (0.5, 1.0, 2.0, 2.5, 3.0):
-        src = runs_by_speed[min(speed, 2.0)]
+    for speed in speeds:
+        rec = max([k for k in runs_by_speed if k <= speed + 1e-9] or [min(runs_by_speed)])
+        src = runs_by_speed[rec]
         run, a = src
         for kind, t in sorted(s2_times(run).items()):
             r = s2_case(run, table, t, speed, a, '%s (%s %s at %.2f s)' % (kind, run.name[:15],
-                                                                           'recorded' if speed <= 2.0 else 'scaled', t))
+                                                                           'recorded' if abs(speed - rec) < 1e-9 else 'scaled', t),
+                        gap_m=gap_m)
             if r:
+                ss = sensor_stops(evidence, speed) if evidence else None
+                r['sensor_stops'] = ss
+                for k, v in r['results'].items():
+                    v['vs_sensors'] = sensor_verdict((v['first_stop'] or {}).get('gap_m'), speed, ss)
                 rows.append(r)
                 print(json.dumps(dict(speed=speed, kind=kind, res={k: (v['verdict'], (v['first_stop'] or {}).get('gap_m'),
-                                                                     v['required_m']) for k, v in r['results'].items()})),
+                                                                     (v['first_stop'] or {}).get('travel'), v['required_m'],
+                                                                     {s: x['verdict'] for s, x in v['vs_sensors'].items()})
+                                                                 for k, v in r['results'].items() if not k.startswith('S-d')})),
                       flush=True)
     return rows
 
@@ -809,11 +915,37 @@ def self_test():
     assert abs(ittc_min(SimpleNamespace(angle_min=-math.pi, angle_increment=2 * math.pi / 1440, range_min=0.05,
                                         range_max=25.0, ranges=np.where(np.arange(1440) == 720, 1.0, np.inf)), 2.0)[0]
                - 0.5) < 1e-9
+    # 17 Dec length_is_total: the table value is the length (>= 0.20), v^2 outside, same as the guard module
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / 'bt.yaml'
+        f.write_text(yaml.safe_dump(dict(length_is_total=True, rows=[
+            dict(current_a=15, speed_mps=1.0, length_m=0.5), dict(current_a=15, speed_mps=1.5, length_m=0.5),
+            dict(current_a=15, speed_mps=2.0, length_m=0.7), dict(current_a=15, speed_mps=2.5, length_m=0.8)],
+            d_brake_rows=[dict(current_a=15, speed_mps=2.0, d_brake_m=0.55)])))
+        tt = load_brake_table(f)
+        assert tt.length_is_total and not t.length_is_total
+        for v, want, ext in ((0.0, 0.2, False), (0.5, 0.2, False), (0.75, 0.28125, False), (1.25, 0.5, False),
+                             (2.25, 0.75, False), (2.5, 0.8, False), (3.0, 1.152, True)):
+            L, _, e = brake_length(tt, 15, v, v)
+            assert abs(L - want) < 1e-9 and e == ext, (v, L, e)
+            g = pg.brake_table_length(tt, 15, v, v)
+            assert abs(g['length_m'] - L) < 1e-12 and g['extrapolated'] == e          # tool == guard module
+        lt = length_table(tt, old_path=f)
+        assert lt[-1][0] == 3.0 and abs(lt[-1][1][15.0][0] - 1.152) < 1e-9 and lt[-1][1][15.0][1]
+        assert abs(lt[4][2][15.0][0] - (0.2 + 0.55 + 0.15)) < 1e-9                    # old rule from d_brake_rows
+        assert fixed_length(0.7) == 0.80 and abs(fixed_length(2.0) - (0.2 + 4.0 / 4.4 + 0.15)) < 1e-12
+    sv = sensor_verdict(0.70, 2.0, dict(measures=dict(wheels=[0.42, 0.44], ekf=[0.85, 0.92], rf2o=[0.79, 0.96],
+                                                       lidar=[0.7, 0.78])))
+    assert sv['wheels']['verdict'] == 'OK' and sv['ekf']['verdict'] == 'LATE' and sv['rf2o']['verdict'] == 'LATE'
+    assert sensor_verdict(1.10, 2.0, dict(measures=dict(rf2o=[0.79, 0.96])))['rf2o']['verdict'] == 'LATE_VS_MAX'
+    assert 'lidar' not in sv and sensor_verdict(None, 2.0, dict(measures=dict(ekf=[0.8, 0.9])))['ekf']['verdict'] == 'NO_STOP'
     rows = s3(t)
     assert all(r['ok']['S-a'] and r['ok']['S-b'] and r['ok']['S-c'] for r in rows), \
         [r for r in rows if not (r['ok']['S-a'] and r['ok']['S-b'] and r['ok']['S-c'])]
     print('PASS: guard_compare: brake table (largest row per speed, v^2 below / above with extrapolated, linear '
-          'between, 0.5 m/s start floor, max(commanded, measured)); sweep along poses == swept_path_guard on 40 '
+          'between, 0.5 m/s start floor, max(commanded, measured); 17 Dec length_is_total = the table value, >= 0.20, '
+          'identical to physical_path_guard.brake_table_length, old rule from d_brake_rows; fixed-mode lengths; S2 '
+          'sensor verdicts OK / LATE_VS_MAX / LATE / NO_STOP); sweep along poses == swept_path_guard on 40 '
           'random arc scenes; plan poses (car pose first, short plan -> arc fallback); box ray-cast; iTTC; S3: S-a / '
           'S-b / S-c pass the 0.50 m corridors / gap and stop in 0.30 m at 0.5 / 1.0 / 2.0 m/s. No ROS.')
 
@@ -825,14 +957,23 @@ def main():
         self_test()
         return 0
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--runs', nargs='+', required=True)
+    ap.add_argument('--runs', nargs='+')
     ap.add_argument('--evidence', default=str(Path.home() / 'Data' / 'real_car_evidence'))
-    ap.add_argument('--cache', required=True)
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--cache')
+    ap.add_argument('--out')
     ap.add_argument('--brake-table', default=str(BRAKE_TABLE_YAML))
-    ap.add_argument('--s2', action='store_true', help='S2 injection only: --runs = one run per speed (0.5 / 1.0 / 2.0)')
+    ap.add_argument('--s2', action='store_true', help='S2 injection only: --runs = one run per recorded speed')
+    ap.add_argument('--s2-speeds', nargs='+', type=float, default=[0.5, 1.0, 2.0, 2.5, 3.0])
+    ap.add_argument('--s2-gap', type=float, default=1.5, help='S2 box near face this far ahead of the bumper at the start '
+                    '(m; no candidate can detect earlier than this)')
+    ap.add_argument('--lengths', action='store_true', help='print the G1 length table (5 / 15 A) vs the fixed mode')
     a = ap.parse_args()
     table = load_brake_table(a.brake_table)
+    if a.lengths:
+        print_lengths(length_table(table, old_path=a.brake_table), table.length_is_total)
+        return 0
+    if not (a.runs and a.cache and a.out):
+        ap.error('--runs, --cache and --out are required (except with --lengths / --self-test)')
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.s2:
@@ -841,7 +982,7 @@ def main():
             c, m = extract(r, a.cache)
             run = Run(c, m, a.evidence)
             by[float(run.meta['speed'])] = (run, 15.0 if float(run.meta['speed']) >= 2.0 else 5.0)
-        rows = s2(by, table)
+        rows = s2(by, table, speeds=a.s2_speeds, evidence=a.evidence, gap_m=a.s2_gap)
         (out / 's2.json').write_text(json.dumps(rows, indent=1, default=float))
         print('-> %s/s2.json' % out)
         return 0

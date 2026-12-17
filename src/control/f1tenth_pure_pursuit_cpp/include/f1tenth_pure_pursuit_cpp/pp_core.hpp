@@ -13,7 +13,7 @@
 
 namespace pp {
 
-constexpr double SPEED_CEILING = 2.0;    // = mux MAX_SPEED_CEILING
+constexpr double SPEED_CEILING = 3.0;    // = mux MAX_SPEED_CEILING (17 Dec 3.0; 13 Dec 2.0)
 constexpr double STEER_CEILING = 0.40;   // = mux MAX_STEER_CEILING
 constexpr double MOVING_MPS = 0.1;
 constexpr double STAND_RESET_S = 0.5;

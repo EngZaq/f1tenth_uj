@@ -119,8 +119,12 @@ TEST(PpCore, VectorsBitIdentical) {
 TEST(PpCore, ValidateTextsAsPython) {
   pp::Params p;
   EXPECT_EQ(pp::validate(p), "");
+  p.speed_mps = 3.1;
+  EXPECT_EQ(pp::validate(p), "speed_mps 3.1 outside (0, 3]");
+  p.speed_mps = 3.0;
+  EXPECT_EQ(pp::validate(p), "");
   p.speed_mps = 2.1;
-  EXPECT_EQ(pp::validate(p), "speed_mps 2.1 outside (0, 2]");
+  EXPECT_EQ(pp::validate(p), "");
   p = pp::Params();
   p.publish_hz = 60.0;
   EXPECT_EQ(pp::validate(p), "publish_hz 60.0 outside (10, 50]");

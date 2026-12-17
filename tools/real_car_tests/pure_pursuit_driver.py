@@ -66,7 +66,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import params as vp  # noqa: E402
 
-SPEED_CEILING = 2.0      # = mux MAX_SPEED_CEILING (13 Dec: 2.0 for race 2.0 --profile; was 1.5); the mux cap is the limit
+SPEED_CEILING = 3.0      # = mux MAX_SPEED_CEILING (17 Dec: 3.0 for race 2.5 / 3.0 --profile; 13 Dec 2.0; was 1.5); the mux cap is the limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 DEFAULTS = dict(
     path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
@@ -778,16 +778,17 @@ def self_test():
     self_test_14dec(wheelbase)
     # parameters
     try:
-        validate(dict(speed_mps=2.01))
+        validate(dict(speed_mps=3.01))
         raise AssertionError('speed above the ceiling accepted')
     except ValueError:
         pass
     try:
-        validate(dict(speed_profile=True, v_max_mps=2.01))
+        validate(dict(speed_profile=True, v_max_mps=3.01))
         raise AssertionError('v_max_mps above the ceiling accepted')
     except ValueError:
         pass
-    assert validate(dict(speed_profile=True, v_max_mps=2.0)).v_max_mps == 2.0 and SPEED_CEILING == 2.0   # 13 Dec
+    assert validate(dict(speed_profile=True, v_max_mps=2.0)).v_max_mps == 2.0 and SPEED_CEILING == 3.0   # 17 Dec
+    assert validate(dict(speed_profile=True, v_max_mps=3.0)).v_max_mps == 3.0 and validate(dict(speed_mps=2.5)).speed_mps == 2.5
     try:
         validate(dict(lookahead_min_m=2.0, lookahead_max_m=1.0))
         raise AssertionError('min > max lookahead accepted')
