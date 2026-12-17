@@ -1,36 +1,25 @@
 # brake_table.yaml: the mux guard_length_mode brake_table (physical_path_guard.load_brake_table / brake_table_length)
 # and tools/real_car_tests/guard_compare.py. Default guard stays guard_length_mode fixed (nothing here is used then).
 #
-# 17 Dec (Moatasem's decision, from his videos 885-887): length_is_total: true. The rows give length_m = the TOTAL
-# checked length past the bumper directly: no added reaction distance (v x 0.10) and no added 0.15 m margin.
-#   1.0: 0.50, 1.5: 0.50, 2.0: 0.70, 2.5: 0.80 m (the same totals at 5 A and 15 A where both currents are used;
-#   5 A has rows only up to 1.5, the highest AUTO speed at 5 A).
-#   Below the lowest row: v^2 scaling from it, minimum 0.20 m (0.5 m/s -> 0.20; the mux never takes the length below
-#   the 0.5 m/s one, G3). Between rows: linear. Above the highest row: v^2 scaling, reported length_extrapolated true
-#   (15 A 3.0 m/s -> 0.80 x (3.0 / 2.5)^2 = 1.15 m) until today's 3.0 m/s brake test gives a row.
-# NOTE: the 12 Dec stop distances measured by the other sensors were LARGER than these totals allow for, e.g. 2.0 m/s
-#   15 A (20261212_120345): wheels 0.42-0.44 m, RF2O 0.79-0.96 m, EKF 0.85-0.92 m; 2.5 m/s 15 A (20261212_121109):
-#   wheels 0.57-0.62 m, RF2O 1.28-1.47 m, EKF 1.21-1.41 m; 1.5 m/s 5 A (20261212_113039): wheels 0.56-0.58 m, RF2O
-#   0.72-0.82 m, EKF 0.68-0.77 m (teleop_onset.json, brake command -> rest). guard_compare.py --s2 prints, per speed,
-#   where the guard's detection comes later than v x 0.10 + each of these.
-#
-# length_is_total: false = the 17 Dec G1 rule: checked length = v x 0.10 + d_brake(v) + 0.15 m (minimum 0.20 m) with
-#   d_brake from d_brake_rows below (16 Dec analysis: 12 Dec wheel distance + videos 885-887; several rows at one
-#   current / speed: the LARGEST is used). Flip the key to use it; nothing else changes.
-# New brake tests: add rows (current_a, speed_mps, length_m, source) under rows, and the measured stop distances
-#   (d_brake_m) under d_brake_rows.
+# 17 Dec 13:10 (Moatasem's decision): length_is_total: true, the rows give the TOTAL checked length past the bumper:
+#   1.0: 0.50, 1.5: 0.50, 2.0: 0.70, 2.5: 0.80, 3.0: 1.00 m (same at 5 A and 15 A where both are used).
+#   Below 1.0: v^2 scaling from the 1.0 row, minimum 0.20 m. Between rows: linear. Above 3.0: v^2, extrapolated.
+# NOTE (measured, brake command -> rest): 2.0 m/s 15 A 17 Dec 124535: 0.95-1.01 m; 3.0 m/s 15 A 17 Dec 130215:
+#   LiDAR to the wall 1.83-1.91 m, RF2O 1.94-2.01, EKF 1.83-1.84, wheels 0.76-0.77, tape ~0.9 m; 2.5 m/s 12 Dec
+#   121109 RF2O 1.28-1.47. These rows are shorter than those distances above 1.0 m/s.
+# Fixed mode (default): 0.80 / 0.80 / 1.425 / 1.259 / 1.820 / 2.495 m at 0.5 / 1.0 / 1.5 / 2.0 / 2.5 / 3.0 m/s.
 length_is_total: true
 rows:
-  - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec, videos 885-887 (total)"}
-  - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec, videos 885-887 (total)"}
-  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec, videos 885-887 (total)"}
-  - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec, videos 885-887 (total)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 0.70, source: "Moatasem 17 Dec, videos 885-887 (total)"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 0.80, source: "Moatasem 17 Dec, videos 885-887 (total)"}
+  - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 0.70, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 0.80, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 1.00, source: "Moatasem 17 Dec (total)"}
 d_brake_rows:
-  - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.45, source: "12 Dec wheels + video 885-887 (min)"}
-  - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.58, source: "12 Dec wheels + video 885-887 (max)"}
-  - {current_a: 15, speed_mps: 2.0, d_brake_m: 0.42, source: "12 Dec wheels + video 885-887 (min)"}
-  - {current_a: 15, speed_mps: 2.0, d_brake_m: 0.55, source: "12 Dec wheels + video 885-887 (max)"}
-  - {current_a: 15, speed_mps: 2.5, d_brake_m: 0.57, source: "12 Dec wheels + video 885-887 (min)"}
-  - {current_a: 15, speed_mps: 2.5, d_brake_m: 0.70, source: "12 Dec wheels + video 885-887 (max)"}
+  - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
+  - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}
+  - {current_a: 15, speed_mps: 2.0, d_brake_m: 1.01, source: "17 Dec 124535 brake->rest max"}
+  - {current_a: 15, speed_mps: 2.5, d_brake_m: 1.47, source: "12 Dec 121109 RF2O max"}
+  - {current_a: 15, speed_mps: 3.0, d_brake_m: 2.01, source: "17 Dec 130215 RF2O max (LiDAR 1.91)"}
