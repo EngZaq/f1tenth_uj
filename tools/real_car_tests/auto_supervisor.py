@@ -260,7 +260,9 @@ def stop_measure(r):
     return None, None, None
 
 
-AUTO_BRAKE_GATE_CURRENTS = (5.0, 15.0)   # 13 Dec: 5 A (every AUTO speed up to 1.5), 15 A (race 2.0 --profile only)
+AUTO_BRAKE_GATE_CURRENTS = (5.0, 15.0)   # 13 Dec: 5 A (every AUTO speed up to 1.5), 15 A (race 2.0 --profile only;
+                                         # 17 Dec: race 2.5 / 3.0 --profile too, same rule: >= 3 L1 stops at 15 A
+                                         # from >= v - 0.05 m/s, each within brake_gate_limit_m of its own speed)
 
 
 def auto_brake_current(conv):
@@ -593,6 +595,29 @@ def self_test():
         bad = auto_brake_gate(td, 2.0, 10.0)
         assert not bad[0] and 'no floor brake gate for an AUTO brake current of 10 A' in bad[1], bad
         assert auto_brake_gate(td, 0.3, 15.0)[0]                    # <= 0.30: no gate, as before
+        # 17 Dec V4: race 2.5 / 3.0 at 15 A, the same rule (limit = speed-dependent travel - 0.15: 3.375 / 4.80 m)
+        assert abs(brake_gate_limit_m(2.5) - 3.375) < 1e-9 and abs(brake_gate_limit_m(3.0) - 4.80) < 1e-9
+        gok, why = auto_brake_gate(td, 2.5, 15.0)
+        assert not gok and '0 of 3' in why and 'from >= 2.45 m/s' in why, why  # the 2.03 m/s stops do not cover 2.5
+        r25 = bt / '20261212_121109_teleop_ps4_v2.50_brake5A_erpmmax23140_armed_15A'
+        r25.mkdir()
+        s25 = dict(s15, speed_mps=2.54, gate_stop_m=1.37)
+        (r25 / 'teleop_onset.json').write_text(json.dumps([s25, dict(s25, speed_mps=2.57), dict(s25, gate_stop_m=2.06)]))
+        gok, why = auto_brake_gate(td, 2.5, 15.0)
+        assert gok and why.startswith('15 A: 3 L1 stops from >= 2.45') and 'worst 2.06' in why, why
+        assert not auto_brake_gate(td, 2.5, 5.0)[0]                 # 15 A stops never count for 5 A
+        gok, why = auto_brake_gate(td, 3.0, 15.0)
+        assert not gok and 'missing for 3.00 m/s: 0 of 3' in why and 'session.sh brake <v> 15' in why, why
+        r30 = bt / '20261217_100000_teleop_ps4_v3.00_brake5A_erpmmax27750_armed_15A'
+        r30.mkdir()
+        s30 = dict(s15, speed_mps=3.02, gate_stop_m=1.9)
+        (r30 / 'teleop_onset.json').write_text(json.dumps([s30] * 3))
+        gok, why = auto_brake_gate(td, 3.0, 15.0)
+        assert gok and 'worst 1.90 m <= 4.86 m' in why, why          # limit of its own 3.02 m/s
+        (r30 / 'teleop_onset.json').write_text(json.dumps([s30, s30, dict(s30, gate_stop_m=4.9)]))
+        gok, why = auto_brake_gate(td, 3.0, 15.0)
+        assert not gok and 'FAILED for 3.00 m/s' in why, why          # one stop over its gate: refused
+        assert not auto_brake_gate(td, 2.5, 15.0)[0]                  # ... and it counts for 2.5 too
     # 13 Dec (F): the Jetson layout. root = <evid>/real_car_tests (params.evidence_root(), the 5 A run folders);
     # session.sh judge writes <evid>/brake_table_<date>/<run>_15A/ one level up -> found for 15 A; 5 A stays root only
     with tempfile.TemporaryDirectory() as td:
@@ -632,6 +657,9 @@ def self_test():
     print('      6 Dec: each stop against the gate of ITS OWN speed (0.50 m <= 0.70 m/s, else guard travel - 0.15):')
     print('      145249 (1.40/0.69, 1.24/0.56, 1.30/0.61) passes 1.0 m/s; a 1.0 m/s stop of 0.70 m fails.')
     print('PASS: above 0.70 m/s (6 Dec): limit = speed-dependent guard travel - 0.15 m (0.65 m at 1.0, 1.28 m at 1.5).')
+    print('PASS: 17 Dec V4: race 2.5 / 3.0 at 15 A under the same rule (limits 3.375 / 4.80 m): 2.0 m/s stops do not cover')
+    print('      2.5, three 2.5 m/s stops pass it, 3.0 missing without 3.0 m/s stops, one 3.0 stop over its gate refuses')
+    print('      3.0 and 2.5; 15 A never counts for 5 A. --gate <v> [A] prints the verdict on the evidence (no ROS).')
     print('PASS: 13 Dec: brake gate per AUTO brake current (converter brake_table [0, 15] -> 15 A, else brake_current_a;')
     print('      a multi-current table refused): 5 A = run folders, 15 A = brake_table_*/*_armed_15A; rows with another')
     print('      brake_a skipped, disarmed / 12 A folders not read; 15 A stops never count for 5 A and back; 10 A refused.')
@@ -1111,11 +1139,22 @@ def main():
     ap.add_argument('--ps4-link-source', choices=rt.PS4_LINK_SOURCES, default='python',
                     help='14 Dec: hidraw link heartbeat: python (default, LinkWatch reader thread) or cpp '
                          '(ps4_link_node, /ps4/hidraw_link; session.sh SESSION_PS4_LINK); same rules and events')
+    ap.add_argument('--gate', nargs='+', type=float, metavar=('SPEED', 'BRAKE_A'),
+                    help='17 Dec: print the floor brake gate verdict for SPEED at BRAKE_A (default 15 from 2.0 m/s, '
+                         'else 5) on --out-root (default params.evidence_root()); exit 0 pass / 1 refused; no ROS')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
         self_test()
         return 0
+    if a.gate:
+        v = a.gate[0]
+        amps = a.gate[1] if len(a.gate) > 1 else (15.0 if v >= 2.0 - 1e-9 else 5.0)
+        root = Path(a.out_root).expanduser() if a.out_root else vp.evidence_root()
+        ok, why = auto_brake_gate(root, v, amps)
+        print('%s: AUTO %.2f m/s at %g A (limit %.3f m at %.2f m/s; root %s): %s'
+              % ('PASS' if ok else 'REFUSED', v, amps, brake_gate_limit_m(v), v, root, why))
+        return 0 if ok else 1
     if a.check_bags:
         return check_bags(a.check_bags)
     main_run(a)
