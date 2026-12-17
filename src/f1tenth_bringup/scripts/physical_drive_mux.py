@@ -31,11 +31,14 @@ MAX_STEER = 0.10
 # without them behaves exactly as before. The steering clamp is [-right, +left] (+ = left).
 # 13 Dec (Moatasem, FOR ZAID'S REVIEW): 2.0 (was 1.5) for the AUTO race at 2.0 m/s with the PP speed profile and 15 A
 # brakes (tools/real_car_tests/session.sh race 2.0 --profile only; every other AUTO speed keeps its own cap).
-MAX_SPEED_CEILING = 2.0
+# 17 Dec (Moatasem, approved, FOR ZAID'S REVIEW): 3.0 for race 2.5 / 3.0 --profile at 15 A (session.sh), each behind
+# the auto_supervisor 15 A floor brake gate at that speed.
+MAX_SPEED_CEILING = 3.0
 # 6 Dec (Moatasem, PS4 floor brake tests at 2.0 / 2.5 m/s; FOR ZAID'S REVIEW): with safety_mode teleop ONLY (PS4
 # runner, R1 deadman; that mode refuses enable_autonomous_actuation) max_speed_mps may go up to
 # TELEOP_MAX_SPEED_CEILING. safety_mode autonomy (every AUTO / MANUAL keyboard run) keeps MAX_SPEED_CEILING (2.0).
-TELEOP_MAX_SPEED_CEILING = 2.5
+# 17 Dec (Moatasem, approved, FOR ZAID'S REVIEW): 3.0 (was 2.5) for the PS4 floor brake test at 3.0 m/s, 15 A.
+TELEOP_MAX_SPEED_CEILING = 3.0
 MAX_STEER_CEILING = 0.40
 COMMAND_TTL = 0.22
 JOY_TTL = 0.20
@@ -69,9 +72,9 @@ TELEOP_JOY_TTL = 0.25
 #   = unchanged; any value outside (0, 2.00] is refused at start-up, with or without the mode (hard ceiling 0.70 on
 #   5 Dec, Moatasem; raised to 1.50 = MAX_SPEED_CEILING on 6 Dec for the 1.0 / 1.5 m/s steps, and to 2.00 on 13 Dec for
 #   race 2.0, FOR ZAID'S REVIEW; each speed only behind a measured floor brake test at that speed and brake current
-#   (auto_supervisor.py gate)). Default unchanged.
+#   (auto_supervisor.py gate)). Default unchanged. 17 Dec (Moatasem, approved, FOR ZAID'S REVIEW): 3.00 for race 2.5 / 3.0.
 AUTO_LOW_VISIBILITY_MAX_SPEED = 0.30
-AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 2.00
+AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING = 3.00
 AUTO_LOW_VISIBILITY_WAIVABLE = ('SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE', 'SWEEP_INSUFFICIENT_MEASURED_COVERAGE')
 # guard_speed_dependent (6 Dec, Moatasem overnight, FOR ZAID'S REVIEW; start-up parameter, default false = unchanged):
 #   the AUTO swept-path guard checks travel = physical_path_guard.speed_dependent_travel(requested speed)
@@ -488,7 +491,9 @@ def self_test_auto_low_visibility():
     assert validate_auto_low_visibility(True, 'autonomy', 1.0, 1.0) is True           # 6 Dec: up to the 1.50 ceiling
     assert validate_auto_low_visibility(True, 'autonomy', 1.5, 1.5) is True
     assert validate_auto_low_visibility(True, 'autonomy', 2.0, 2.0) is True           # 13 Dec: up to the 2.00 ceiling
-    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (1.01, 1.0), (1.5, 1.0), (.3, 2.01), (2.1, 2.1), (2.0, 1.5),
+    assert validate_auto_low_visibility(True, 'autonomy', 2.5, 2.5) is True           # 17 Dec: up to the 3.00 ceiling
+    assert validate_auto_low_visibility(True, 'autonomy', 3.0, 3.0) is True
+    for speed, cap in ((.71, .7), (.7, .5), (.51, .5), (1.01, 1.0), (1.5, 1.0), (.3, 3.01), (3.1, 3.1), (2.0, 1.5),
                        (.3, 0.),
                        (.3, -.3), (.3, float('nan')), (.3, float('inf'))):
         try:
@@ -496,7 +501,7 @@ def self_test_auto_low_visibility():
         except ValueError:
             continue
         raise AssertionError('accepted max_speed %r with cap %r' % (speed, cap))
-    for cap in (2.01, 0., float('nan')):                 # a bad cap is refused even with the mode off
+    for cap in (3.01, 0., float('nan')):                 # a bad cap is refused even with the mode off
         try:
             validate_auto_low_visibility(False, 'autonomy', .3, cap)
         except ValueError:
@@ -600,8 +605,8 @@ def self_test_auto_low_visibility():
     print('      measured obstacle, nothing measured, bad scan, deadline, no fresh scan, hold released / stale, stale')
     print('      command / odom / map, AUTO locked, STOP still stop; refused with teleop or max_speed_mps > 0.30.')
     print('PASS: auto_low_visibility_max_speed_mps default 0.30 (0.5 / 0.7 refused); 0.5 / 0.7 accepted only with')
-    print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 / 2.0 at their cap); above the cap refused; cap outside (0, 2.00]')
-    print('      refused, also with the mode off (13 Dec ceiling 2.00; 1.50 on 6 Dec, 0.70 on 5 Dec).')
+    print('      the cap given (0.7 at cap 0.7, 1.0 / 1.5 / 2.0 / 2.5 / 3.0 at their cap); above the cap refused; cap outside (0, 3.00]')
+    print('      refused, also with the mode off (17 Dec ceiling 3.00; 2.00 13 Dec; 1.50 on 6 Dec, 0.70 on 5 Dec).')
     print('PASS: guard_speed_dependent (6 Dec, default off = the 0.80 m guard): travel max(0.80, v 0.1 + v^2/2 + 0.15),')
     print('      identical result <= 1.0 m/s, a wall 1.5 m ahead stops it at 1.5 m/s and passes the default guard.')
     # 13 Dec guard_decel_mps2: default 1.0 = the same arguments as before; 2.2 -> 1.26 m at 2.0 m/s (2.35 at 1.0)
@@ -687,13 +692,20 @@ def self_test_guard_length():
     import os
     import tempfile
     from types import SimpleNamespace
-    table_yaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', 'config', 'real_car',
+    # 17 Dec: the v x 0.10 + d_brake + 0.15 rule on its own table (the 16 Dec rows, = brake_table.yaml d_brake_rows);
+    # length_is_total on the repo brake_table.yaml (installed copy: a self-contained table with the same rows)
+    table_yaml = os.path.join(tempfile.mkdtemp(), 'brake_table.yaml')
+    with open(table_yaml, 'w') as f:
+        f.write('rows:\n' + ''.join('  - {current_a: %g, speed_mps: %g, d_brake_m: %g}\n' % r for r in (
+            (5, 1.5, 0.45), (5, 1.5, 0.58), (15, 2.0, 0.42), (15, 2.0, 0.55), (15, 2.5, 0.57), (15, 2.5, 0.70))))
+    total_yaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', 'config', 'real_car',
                               'brake_table.yaml')
-    if not os.path.isfile(table_yaml):          # installed copy: a self-contained table with the same rows
-        table_yaml = os.path.join(tempfile.mkdtemp(), 'brake_table.yaml')
-        with open(table_yaml, 'w') as f:
-            f.write('rows:\n' + ''.join('  - {current_a: %g, speed_mps: %g, d_brake_m: %g}\n' % r for r in (
-                (5, 1.5, 0.45), (5, 1.5, 0.58), (15, 2.0, 0.42), (15, 2.0, 0.55), (15, 2.5, 0.57), (15, 2.5, 0.70))))
+    if not os.path.isfile(total_yaml):
+        total_yaml = os.path.join(os.path.dirname(table_yaml), 'brake_table_total.yaml')
+        with open(total_yaml, 'w') as f:
+            f.write('length_is_total: true\nrows:\n' + ''.join(
+                '  - {current_a: %g, speed_mps: %g, length_m: %g}\n' % r for r in (
+                    (5, 1.0, 0.5), (5, 1.5, 0.5), (15, 1.0, 0.5), (15, 1.5, 0.5), (15, 2.0, 0.7), (15, 2.5, 0.8))))
     assert validate_guard_length('fixed', 'arc', '', 5.0) == ('fixed', 'arc', None)
     for bad in (('fast', 'arc', '', 5), ('fixed', 'map', '', 5), ('fixed', 'plan', table_yaml, 5),
                 ('brake_table', 'arc', '', 5), ('brake_table', 'arc', '/nonexistent.yaml', 5),
@@ -725,6 +737,29 @@ def self_test_guard_length():
             assert abs(st['length_m'] - max(0.2, 0.1 * v + d + 0.15)) < 1e-4, (a, v, st)
             assert st['length_extrapolated'] == (v > rows[-1][0] + 1e-9)
             assert kw['unknown_end_m'] == max(UNKNOWN_END_M, kw['lookahead_travel_m'] + SPEED_TRAVEL_ZONE_EXTRA_M)
+    # 17 Dec length_is_total: the row value is the total length (no v x 0.10, no 0.15 m), >= 0.20 m, v^2 outside
+    _, _, tt = validate_guard_length('brake_table', 'plan', total_yaml, 15.0)
+    assert tt.length_is_total and not tab.length_is_total
+    total_want = {}
+    for a, v, L, ext in ((5.0, 0.5, 0.20, False), (5.0, 1.0, 0.50, False), (5.0, 1.5, 0.50, False),
+                         (5.0, 2.0, 0.50 * (2.0 / 1.5) ** 2, True), (15.0, 0.5, 0.20, False), (15.0, 0.7, 0.245, False),
+                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.50, False), (15.0, 1.75, 0.60, False),
+                         (15.0, 2.0, 0.70, False), (15.0, 2.5, 0.80, False), (15.0, 3.0, 0.80 * 1.44, True)):
+        kw, st = guard_call('brake_table', 'arc', tt, a, v, 0.0, None, None, True, 2.2)
+        assert abs(st['length_m'] - L) < 1e-4 and st['length_extrapolated'] == ext, (a, v, st)
+        assert abs(kw['lookahead_travel_m'] - L) < 1e-9, (a, v, kw)
+        total_want[(a, v)] = (st['length_m'], ext)
+    assert guard_call('brake_table', 'arc', tt, 15.0, 0.0, 0.0, None, None, False, 1.0)[1]['length_m'] == 0.2   # G3
+    bad_yaml = os.path.join(os.path.dirname(table_yaml), 'bad.yaml')
+    for txt in ('length_is_total: true\nrows:\n  - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.5}\n',
+                'length_is_total: yes please\nrows:\n  - {current_a: 5, speed_mps: 1.0, length_m: 0.5}\n'):
+        with open(bad_yaml, 'w') as f:
+            f.write(txt)
+        try:
+            validate_guard_length('brake_table', 'arc', bad_yaml, 5.0)
+            raise AssertionError('brake table accepted: %r' % txt)
+        except ValueError:
+            pass
     # G3 start / re-arm: standing (commanded 0, measured 0 / none) = the 0.5 m/s length; measured speed counts
     assert guard_call('brake_table', 'arc', tab, 5.0, 0.0, 0.0, None, None, False, 1.0)[1]['length_m'] == want[(5.0, 0.5)][0]
     assert guard_call('brake_table', 'arc', tab, 15.0, 1.0, 0.0, 2.0, None, False, 1.0)[1]['length_m'] == want[(15.0, 2.0)][0]
@@ -796,19 +831,22 @@ def self_test_guard_length():
         circ = ([1.0 * math.sin(0.02 * i) for i in range(150)], [1.0 - 1.0 * math.cos(0.02 * i) for i in range(150)],
                 0.0, 0.0, 'base_link')
         for sc, steer, pl in ((straight, 0.0, line), (curved, math.atan(WHEELBASE_M_MUX), circ), (gap, 0.0, line)):
-            for v, a in ((0.5, 5.0), (1.0, 5.0), (2.0, 15.0)):
+            for v, a in ((0.5, 5.0), (1.0, 5.0), (2.0, 15.0), (2.5, 15.0), (3.0, 15.0)):
                 for src in ('arc', 'plan'):
-                    kw, st = guard_call('brake_table', src, tab, a, v, steer, v, pl, False, 1.0)
-                    r = swept_path_guard(sc, v, steer, **kw)
-                    stop, _, _ = auto_path_gate(r, True)
-                    assert (not stop) == must_stop, (width, v, src, r['reason'], st)
+                    for tb in (tab, tt):                       # 17 Dec: both length rules
+                        kw, st = guard_call('brake_table', src, tb, a, v, steer, v, pl, False, 1.0)
+                        r = swept_path_guard(sc, v, steer, **kw)
+                        stop, _, _ = auto_path_gate(r, True)
+                        assert (not stop) == must_stop, (width, v, src, r['reason'], st)
     print('PASS: 17 Dec guard_length_mode / guard_path_source (defaults fixed / arc): fixed = guard_travel_args exactly '
           '(3 configs x 5 speeds, no extra status); bad mode / source, plan without brake_table, missing table, a '
           'current without rows refused; brake_table lengths m (extrapolated *): %s; standing = the 0.5 m/s length (G3), '
           'v = max(commanded, measured); plan fallback NO_PLAN / STALE (stamp or arrival > 0.15 s) / FRAME / EMPTY / '
           'SHORTER -> arc, a fresh plan moved by v x age; plan vs arc on two scenes; 0.50 m straight / R 1.0 m / '
-          'box-wall gap pass and 0.30 m stop at 0.5 / 1.0 / 2.0 m/s, arc and plan.' % ', '.join(
-              '%gA %.1f: %.3f%s' % (a, v, L, '*' if e else '') for (a, v), (L, e) in sorted(want.items())))
+          'box-wall gap pass and 0.30 m stop at 0.5 / 1.0 / 2.0 / 2.5 / 3.0 m/s, arc and plan, both length rules. '
+          '17 Dec length_is_total (brake_table.yaml): total lengths m %s; a d_brake_m row or a non-bool key refused.'
+          % (', '.join('%gA %.1f: %.3f%s' % (a, v, L, '*' if e else '') for (a, v), (L, e) in sorted(want.items())),
+             ', '.join('%gA %.2f: %.3f%s' % (a, v, L, '*' if e else '') for (a, v), (L, e) in sorted(total_want.items()))))
 
 
 def self_test():
@@ -843,11 +881,14 @@ def self_test():
                             True, True, (1.0, 0), True, True, True, True,
                             max_speed=1.5, max_steer=.40)[0] == 0
     assert validate_caps(MAX_SPEED, MAX_STEER) == (MAX_SPEED, MAX_STEER)
-    # 6 Dec: teleop ceiling 2.5; 13 Dec: autonomy (and the default) 2.0 (was 1.5)
+    # 6 Dec: teleop ceiling 2.5; 13 Dec: autonomy (and the default) 2.0 (was 1.5); 17 Dec: both 3.0
     assert validate_caps(2.5, .28, 'teleop') == (2.5, .28) and validate_caps(2.0, .28, 'teleop') == (2.0, .28)
+    assert validate_caps(3.0, .28, 'teleop') == (3.0, .28)
     assert validate_caps(1.5, .28, 'autonomy') == (1.5, .28) and validate_caps(2.0, .28, 'autonomy') == (2.0, .28)
-    assert validate_caps(2.0, .28) == (2.0, .28) and MAX_SPEED_CEILING == 2.0 and TELEOP_MAX_SPEED_CEILING == 2.5
-    for bad in ((2.01, .28, 'autonomy'), (2.5, .28, 'autonomy'), (2.01, .28), (2.51, .28, 'teleop'),
+    assert validate_caps(2.5, .28, 'autonomy') == (2.5, .28) and validate_caps(3.0, .28, 'autonomy') == (3.0, .28)
+    assert validate_caps(3.0, .28) == (3.0, .28) and MAX_SPEED_CEILING == 3.0 and TELEOP_MAX_SPEED_CEILING == 3.0
+    assert AUTO_LOW_VISIBILITY_MAX_SPEED_CEILING == 3.00
+    for bad in ((3.01, .28, 'autonomy'), (3.5, .28, 'autonomy'), (3.01, .28), (3.01, .28, 'teleop'),
                 (float('inf'), .28, 'teleop'), (2.0, .41, 'teleop')):
         try:
             validate_caps(*bad)
@@ -870,7 +911,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('side cap accepted: %r' % (bad,))
-    for bad in ((2.1, .1), (.35, .41), (0., .1), (.35, 0.), (float('nan'), .1)):   # 13 Dec: 2.1 (ceiling 2.0)
+    for bad in ((3.1, .1), (.35, .41), (0., .1), (.35, 0.), (float('nan'), .1)):   # 17 Dec: 3.1 (ceiling 3.0)
         try:
             validate_caps(*bad)
         except ValueError:
@@ -962,9 +1003,11 @@ def run_ros():
             self.guard_v_meas, self.guard_v_at, self.plan = None, None, None
             if self.guard_length_mode == 'brake_table':
                 self.get_logger().warn(
-                    'GUARD LENGTH BRAKE_TABLE (17 Dec test option): travel = v x 0.10 + d_brake(v) + 0.15 m (>= 0.20, '
+                    'GUARD LENGTH BRAKE_TABLE (17 Dec test option): travel = %s (>= 0.20, '
                     'never below the 0.5 m/s length), v = max(commanded, %s), table %s at %.1f A: %s; path source %s.%s'
-                    % (self.get_parameter('guard_speed_topic').value, self.get_parameter('guard_brake_table').value,
+                    % ('the table length_m (length_is_total)' if self.brake_table.length_is_total
+                       else 'v x 0.10 + d_brake(v) + 0.15 m',
+                       self.get_parameter('guard_speed_topic').value, self.get_parameter('guard_brake_table').value,
                        self.guard_brake_current,
                        ', '.join('%.1f m/s -> %.2f m%s' % (v, brake_table_length(self.brake_table, self.guard_brake_current,
                                                                                  v, None)['length_m'],

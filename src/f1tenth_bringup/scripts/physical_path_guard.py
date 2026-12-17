@@ -93,6 +93,9 @@ def _sweep_cpp(ox,oy,co,si,angles,ranges,x0,x1,y0,y1,unknown_end_m):
 # rows, above the highest v^2 scaling from it and extrapolated = True); v = max(commanded, measured). G3: the length
 # is never taken below the one at 0.5 m/s (start / re-arm at standstill). G2: the same body + margin swept along the
 # Pure Pursuit plan (/pure_pursuit/plan, base_link at the pose stamp) instead of the commanded arc.
+# 17 Dec (Moatasem, FOR ZAID'S REVIEW): yaml key length_is_total (default false = the rule above). true: the rows give
+# length_m = the TOTAL checked length past the bumper directly (no v x 0.10, no + 0.15 m); same interpolation (largest
+# row per speed, v^2 below the lowest / above the highest speed with extrapolated = True), minimum 0.20 m, G3 floor.
 BRAKE_REACTION_S=.10
 BRAKE_LENGTH_MARGIN_M=.15
 BRAKE_LENGTH_MIN_M=.20
@@ -102,23 +105,38 @@ GUARD_LENGTH_MODES=('fixed','brake_table')
 GUARD_PATH_SOURCES=('arc','plan')
 
 
+class BrakeTable(dict):
+    """{current A: [(speed, value), ...]}; length_is_total: value = the total checked length (True) or d_brake (False)"""
+    length_is_total=False
+
+
 def load_brake_table(path):
-    """brake_table.yaml (rows of current_a, speed_mps, d_brake_m) -> {current A: [(speed, d), ...] by speed, the
-    largest d per speed}. ValueError on an empty / malformed table."""
+    """brake_table.yaml (rows of current_a, speed_mps, d_brake_m; 17 Dec: or length_is_total: true and rows of
+    current_a, speed_mps, length_m) -> BrakeTable {current A: [(speed, value), ...] by speed, the largest value per
+    speed}, .length_is_total. With length_is_total false the rows are d_brake_rows when the file has them, else rows.
+    ValueError on an empty / malformed table."""
     import yaml
     with open(path) as f:
-        y=yaml.safe_load(f)
-    rows=(y or {}).get('rows') or []
+        y=yaml.safe_load(f) or {}
+    total=y.get('length_is_total',False)
+    if not isinstance(total,bool):
+        raise ValueError('brake table %s: length_is_total must be true or false, got %r' % (path,total))
+    key='length_m' if total else 'd_brake_m'
+    rows=(y.get('rows') if total else (y.get('d_brake_rows') or y.get('rows'))) or []
     tab={}
     for r in rows:
-        a,v,d=float(r['current_a']),float(r['speed_mps']),float(r['d_brake_m'])
+        if key not in r:
+            raise ValueError('brake table %s row %r: needs %s (length_is_total %s)' % (path,r,key,str(total).lower()))
+        a,v,d=float(r['current_a']),float(r['speed_mps']),float(r[key])
         if not (math.isfinite(a) and math.isfinite(v) and math.isfinite(d) and a>0 and v>0 and d>0):
             raise ValueError('brake table row %r: current, speed and distance must be finite and > 0' % (r,))
         best=tab.setdefault(a,{})
         best[v]=max(best.get(v,0.),d)
     if not tab:
         raise ValueError('brake table %s has no rows' % path)
-    return {a:sorted(b.items()) for a,b in tab.items()}
+    out=BrakeTable((a,sorted(b.items())) for a,b in tab.items())
+    out.length_is_total=total
+    return out
 
 
 def brake_distance(table,current_a,speed_mps):
@@ -138,11 +156,13 @@ def brake_distance(table,current_a,speed_mps):
 
 
 def brake_table_length(table,current_a,v_cmd,v_meas):
-    """G1 + G3 -> dict(length_m, speed_used_mps, d_brake_m, extrapolated)"""
+    """G1 + G3 -> dict(length_m, speed_used_mps, d_brake_m (None when length_is_total), extrapolated)"""
     vs=[x for x in (v_cmd,v_meas) if x is not None and math.isfinite(float(x))]
     v=max([0.]+[float(x) for x in vs])
     v=max(v,BRAKE_START_SPEED_MPS)
     d,ext=brake_distance(table,current_a,v)
+    if getattr(table,'length_is_total',False):
+        return {'length_m':max(BRAKE_LENGTH_MIN_M,d),'speed_used_mps':v,'d_brake_m':None,'extrapolated':bool(ext)}
     return {'length_m':max(BRAKE_LENGTH_MIN_M,v*BRAKE_REACTION_S+d+BRAKE_LENGTH_MARGIN_M),'speed_used_mps':v,
             'd_brake_m':d,'extrapolated':bool(ext)}
 
