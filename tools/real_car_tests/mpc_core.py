@@ -87,7 +87,7 @@ class MPC:
 
     def __init__(self, line, delay=0.25, dt=0.05, N=24, p=None, tau=0.04, q_e=5.0, q_h=5.0, q_r=0.0,
                  r_du=10.0, r_u=0.5, q_eN=100.0, steer_left=0.349, steer_right=0.315,
-                 xte_stop=0.6, herr_stop=60.0, rate_max=3.2, ay_max=10.0, bias_tau=2.0, bias_max=0.08,
+                 xte_stop=0.6, herr_stop=60.0, rate_max=3.2, ay_max=10.0, bias_tau=2.0, bias_max=0.08, bias_v_min=0.3,
                  max_age=0.6):
         p = p or GYM
         self.ln = line
@@ -112,6 +112,8 @@ class MPC:
         #  - steering offset (car drifts 17-21 cm on straights): estimated online from the yaw rate (offset-free MPC)
         #  - pose that arrives late or in bursts (EKF input dropping to 4 Hz): predicted forward with the model
         self.bias, self.bias_tau, self.bias_max = 0.0, bias_tau, bias_max
+        self.bias_v_min = bias_v_min      # 17 Dec: was a fixed 0.5 m/s, so at the 0.5 m/s mapping / first-test speed
+                                          # (hairpin_study.py, 0.5 m/s, offset 0.03: MPC XTE 0.13-0.15 m vs PP 0.05)
         self.max_m = int(round(max_age / dt))
         self.hist = [0.0] * (self.D + self.max_m)          # every command sent, oldest first
         self.d_hist = [0.0] * (self.max_m + 1)             # servo-angle estimate at each call
@@ -161,7 +163,7 @@ class MPC:
         d_meas = self.d_hist[-1 - m]                    # servo angle when the measurement was taken
         if r is None:                           # no yaw-rate measurement: steady-state guess from the steering
             r = v * math.tan(d_meas + self.bias) / self.Lwb
-        elif m == 0 and v > 0.5 and abs(r) < 6.0:
+        elif m == 0 and v > self.bias_v_min and abs(r) < 6.0:
             # steering offset: the wheel angle the measured yaw rate needs, minus the angle we believe we set
             need = math.atan(self.Lwb * r / v) + self.Kv * v * r
             a = 1 - math.exp(-dt / self.bias_tau)

@@ -67,7 +67,7 @@ sys.path.insert(0, str(HERE))
 import params as vp  # noqa: E402
 import mpc_core  # noqa: E402  (controller mpc; vendored from f1tenth_uj_sim, see MPC_CORE_SOURCE)
 
-MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 63ed07f3e4e6'
+MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 373bba28956a'
 
 SPEED_CEILING = 3.0      # = mux MAX_SPEED_CEILING (17 Dec: 3.0 for race 2.5 / 3.0 --profile; 13 Dec 2.0; was 1.5); the mux cap is the limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
