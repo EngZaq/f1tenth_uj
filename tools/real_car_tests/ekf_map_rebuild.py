@@ -15,6 +15,7 @@ Reads bags only; publishes only in its own isolated ROS domain; refuses while a 
   ekf_map_rebuild.py <run folder> --rf2o <hall_loop_map out dir> [--out DIR] [--domain 89] [--variants off on]
                      [--degeneracy-mode]   (6 Dec) inputs as ekf_shadow_inputs degeneracy_mode: RF2O vx de-weighted
                                            while /scan is forward-degenerate (default off = unchanged)
+                     [--slam-yaml PATH]    (18 Dec) slam_toolbox params file for hall_loop_map (default: repo yaml)
   ekf_map_rebuild.py --self-test
 """
 import argparse
@@ -141,7 +142,7 @@ def map_panels(d, label, summary):
     return out
 
 
-def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False):
+def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, slam_yaml=hlm.SLAM_YAML):
     import analyze as A
     import map_render as mr
     busy = hlm.stack_running()
@@ -173,7 +174,7 @@ def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False):
         print('bag_ekf: %d recorded TFs dropped (RF2O odom -> base_link, SLAM map -> odom), %d EKF TFs added'
               % (dropped, added))
     del data
-    rc = hlm.build(bag_ekf, ekf_dir, variants, rate, domain)
+    rc = hlm.build(bag_ekf, ekf_dir, variants, rate, domain, slam_yaml)
     if rc:
         return rc
     ekf_sum = json.loads((ekf_dir / 'hall_loop_map.json').read_text())
@@ -246,6 +247,8 @@ def main():
     ap.add_argument('--rate', type=float, default=1.0)
     ap.add_argument('--degeneracy-mode', action='store_true',
                     help='RF2O vx de-weighted while /scan is forward-degenerate (ekf_shadow_inputs degeneracy_mode)')
+    ap.add_argument('--slam-yaml', default=str(hlm.SLAM_YAML),
+                    help='slam_toolbox params file (default: the repo f1tenth_bringup config/slam_toolbox.yaml)')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -255,7 +258,7 @@ def main():
         ap.error('folder or --self-test')
     f = Path(a.folder).expanduser().resolve()
     out = Path(a.out).expanduser() if a.out else f.parent / ('map_rebuild_' + f.name[:15])
-    return run(f, a.rf2o, out, a.domain, a.variants, a.rate, a.degeneracy_mode)
+    return run(f, a.rf2o, out, a.domain, a.variants, a.rate, a.degeneracy_mode, a.slam_yaml)
 
 
 if __name__ == '__main__':

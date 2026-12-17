@@ -4,6 +4,10 @@
 # the footprint, so AMCL's seed (0, 0, 0) is right by construction (map_checks.py checks it).
 #
 #   build_map.sh <run folder name on the Jetson | local run dir> [--tag TAG] [--ref MAP.yaml] [--no-jetson] [--force]
+#                [--slam-yaml PATH] [--ekf-bag DIR]
+#   18 Dec: --slam-yaml = slam_toolbox params for step 2 (default: the repo f1tenth_bringup config/slam_toolbox.yaml,
+#   unchanged behaviour). --ekf-bag = an existing <maps_X>/rebuild/ekf/bag_ekf of the same run: step 2 runs only the
+#   SLAM replay on it (no new EKF replay; same EKF input for every slam_toolbox variant, slam_sweep.py).
 #     1. rsync the run from the Jetson (always --exclude the damaged 5 Dec 134341 original)
 #     2. offline C1 EKF replay + slam_toolbox with loop closing ON (ekf_map_rebuild.py --variants on; isolated ROS
 #        domain 89, localhost only; real-time bag play, so this takes about the run's length)
@@ -185,7 +189,7 @@ PY
     return $fail
 }
 
-run_arg="" tag="" ref="" to_jetson=1 force=0
+run_arg="" tag="" ref="" to_jetson=1 force=0 slam_yaml="$REPO/src/f1tenth_bringup/config/slam_toolbox.yaml" ekf_bag=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --self-test) SELF_TEST=1; shift ;;
@@ -193,6 +197,8 @@ while [ $# -gt 0 ]; do
         --ref) ref="$2"; shift 2 ;;
         --no-jetson) to_jetson=0; shift ;;
         --force) force=1; shift ;;
+        --slam-yaml) slam_yaml="$2"; shift 2 ;;
+        --ekf-bag) ekf_bag="$2"; shift 2 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) run_arg="$1"; shift ;;
     esac
@@ -202,6 +208,12 @@ if [ "${SELF_TEST:-0}" = 1 ]; then
     self_test; exit $?
 fi
 [ -n "$run_arg" ] || { sed -n '2,20p' "$0"; exit 2; }
+[ -f "$slam_yaml" ] || { echo "--slam-yaml $slam_yaml: no such file"; exit 2; }
+slam_yaml="$(cd "$(dirname "$slam_yaml")" && pwd)/$(basename "$slam_yaml")"
+if [ -n "$ekf_bag" ]; then
+    [ -f "$ekf_bag/metadata.yaml" ] || { echo "--ekf-bag $ekf_bag: no bag (metadata.yaml) there"; exit 2; }
+    ekf_bag="$(cd "$ekf_bag" && pwd)"
+fi
 
 # isolated offline ROS (laptop): nothing reaches the car network
 set +u
@@ -244,9 +256,16 @@ done_step "1 run (rsync)"
 
 # 2. C1 EKF + SLAM, loop closing on
 step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
-echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on"
-python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on > "$OUT/rebuild.log" 2>&1
-rc=$?
+echo "slam_toolbox params: $slam_yaml"
+if [ -n "$ekf_bag" ]; then
+    echo "python3 $HERE/hall_loop_map.py $ekf_bag --out $OUT/rebuild/ekf --variants on --slam-yaml $slam_yaml   (--ekf-bag: no EKF replay)"
+    python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" > "$OUT/rebuild.log" 2>&1
+    rc=$?
+else
+    echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml"
+    python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" > "$OUT/rebuild.log" 2>&1
+    rc=$?
+fi
 grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8
 [ $rc = 0 ] && [ -f "$OUT/rebuild/ekf/map_lc_on.yaml" ] || { echo "rebuild FAILED (rc $rc): $OUT/rebuild.log"; exit 1; }
 cp "$OUT/rebuild/ekf/map_lc_on.pgm" "$FINAL/clean/map_clean.pgm"
