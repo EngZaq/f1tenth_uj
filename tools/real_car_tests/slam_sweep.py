@@ -31,7 +31,8 @@ more than 0.05 m (lap gate closure).
   slam_sweep.py yaml  --configs B4_A005            (only writes /tmp/slam_sweep/<config>.yaml and prints the diff)
   slam_sweep.py --self-test
 A build that runs longer than its timeout (2 x bag length per replay + 150 s for the checks / line) is killed (the
-whole process tree, the slam / ekf / bag play nodes too) and scored FAIL(timeout).
+whole process tree, the slam / ekf / bag play nodes too) and scored FAIL(timeout) if the replay had not finished; killed
+later (race_path.py --method centerline can run for minutes on a distorted map) its map is scored, with a note.
 """
 import argparse
 import csv
@@ -251,7 +252,10 @@ def score(run, config):
     if meta.exists():
         res.update(json.loads(meta.read_text()))
     if res.get('status') == 'timeout':
-        return res
+        if res.get('replay_s') is None:         # killed during the replay (step 2): no map to score
+            return res
+        res['note'] = 'killed after the replay (step 3-4: map checks / racing line), map scored'
+        res['status'] = None
     ekf = out / 'rebuild' / 'ekf'
     try:
         hl = json.loads((ekf / 'hall_loop_map.json').read_text())
