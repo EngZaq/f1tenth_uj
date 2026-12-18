@@ -16,6 +16,9 @@ Reads bags only; publishes only in its own isolated ROS domain; refuses while a 
                      [--degeneracy-mode]   (6 Dec) inputs as ekf_shadow_inputs degeneracy_mode: RF2O vx de-weighted
                                            while /scan is forward-degenerate (default off = unchanged)
                      [--slam-yaml PATH]    (18 Dec) slam_toolbox params file for hall_loop_map (default: repo yaml)
+                     [--gyro-scale K]      (18 Dec, offline test only) angular_velocity.z of every /ekf_shadow/in/imu
+                                           message of the replay x K (default 1.0 = unchanged); vehicle_params.yaml
+                                           and the car EKF config are not touched
   ekf_map_rebuild.py --self-test
 """
 import argparse
@@ -46,7 +49,16 @@ def closure_text(c):
     return 'n/a' if not c else '%.2f m / %+.1f deg' % (c['distance_m'], c['heading_deg'])
 
 
-def ekf_track(data, work, env, degeneracy_mode=False):
+def scaled_imu_msg(imu_msg, k):
+    """ekf_shadow_inputs.imu_msg with angular_velocity.z x k (the yaw rate the EKF fuses)."""
+    def f(*a, **kw):
+        m = imu_msg(*a, **kw)
+        m.angular_velocity.z *= k
+        return m
+    return f
+
+
+def ekf_track(data, work, env, degeneracy_mode=False, gyro_scale=1.0):
     """C1 EKF on the whole bag -> [(t, x, y, yaw, vx, vy, wz)] (odom frame, sim time = bag time)."""
     import ekf_shadow_replay as R
     imu = data['/imu/data_raw']
@@ -63,7 +75,14 @@ def ekf_track(data, work, env, degeneracy_mode=False):
             import params as vp
             deg = R.degeneracy_flags(data, float(vp.get(vp.load(), 'lidar.yaw_rad')))
             print('degeneracy_mode: %d of %d scans forward-degenerate' % (sum(deg[1]), len(deg[1])))
-        R.build_inputs(data, t_first, t_last, cal, gain, in_bag, deg)
+        orig = R.inp.imu_msg
+        if gyro_scale != 1.0:
+            R.inp.imu_msg = scaled_imu_msg(orig, gyro_scale)
+            print('gyro scale: /ekf_shadow/in/imu angular_velocity.z x %.6f (offline replay only)' % gyro_scale)
+        try:
+            R.build_inputs(data, t_first, t_last, cal, gain, in_bag, deg)
+        finally:
+            R.inp.imu_msg = orig
     rec = R.Recorder()
     try:
         samples, cpu, wall = R.run_node(R.ekf_cmd(EKF_NODE), in_bag, env, work / 'ekf_node.log', rec)
@@ -72,7 +91,7 @@ def ekf_track(data, work, env, degeneracy_mode=False):
     print('EKF %s: %d outputs, gyro bias from the still block at %.1f s, gain %.0f, ekf_node cpu %.1f s / %.1f s'
           % (EKF_NODE, len(samples), t_cal - imu[0][0], gain, cpu, wall))
     return samples, dict(calib_at_s=t_cal - imu[0][0], gain=gain, outputs=len(samples), bias_gz=cal.get('bias_gz'),
-                         degeneracy_mode=degeneracy_mode)
+                         degeneracy_mode=degeneracy_mode, gyro_scale=gyro_scale)
 
 
 def write_ekf_bag(data, samples, out_bag):
@@ -142,7 +161,8 @@ def map_panels(d, label, summary):
     return out
 
 
-def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, slam_yaml=hlm.SLAM_YAML):
+def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, slam_yaml=hlm.SLAM_YAML,
+        gyro_scale=1.0):
     import analyze as A
     import map_render as mr
     busy = hlm.stack_running()
@@ -161,7 +181,7 @@ def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, sl
     for need in ('/scan', '/tf', '/odom_rf2o', '/sensors/core', '/imu/data_raw'):
         if not data.get(need):
             raise SystemExit('bag has no %s' % need)
-    samples, info = ekf_track(data, work, env, degeneracy_mode)
+    samples, info = ekf_track(data, work, env, degeneracy_mode, gyro_scale)
     rf = sorted(((m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, m.pose.pose.position.x,
                   m.pose.pose.position.y, hlm.yaw_of(m.pose.pose.orientation)) for _, m in data['/odom_rf2o']))
     bounds = hlm.still_bounds(rf)
@@ -217,6 +237,20 @@ def self_test():
     assert not keep_transform('odom', 'base_link') and not keep_transform('/map', 'odom')
     assert keep_transform('base_link', 'laser') and keep_transform('base_link', 'imu_link')
     assert closure_text(None) == 'n/a' and closure_text(dict(distance_m=0.123, heading_deg=-4.56)) == '0.12 m / -4.6 deg'
+    import ekf_shadow_inputs as inp
+    from builtin_interfaces.msg import Time
+    c = inp.StillCalib()
+    for i in range(inp.StillCalib.SAMPLES):
+        c.add((0.01, -0.02, 0.03 + 1e-4 * (i % 3)), (0.3, 0.1, 9.8))
+    cal = c.result()
+    try:
+        m0 = inp.imu_msg(Time(), (0.1, 0.2, 0.53), (0.0, 0.0, 9.8), cal)
+        m1 = scaled_imu_msg(inp.imu_msg, 1.0125)(Time(), (0.1, 0.2, 0.53), (0.0, 0.0, 9.8), cal)
+        assert abs(m1.angular_velocity.z - 1.0125 * m0.angular_velocity.z) < 1e-12 and m0.angular_velocity.z != 0
+        assert m1.angular_velocity.x == m0.angular_velocity.x and m1.linear_acceleration == m0.linear_acceleration
+        gyro_ok = 'gyro scale x1.0125 on angular_velocity.z only, '
+    except (KeyError, TypeError) as e:          # imu_msg cal layout differs: report, do not hide
+        raise AssertionError('imu_msg test call failed: %r' % e)
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         with open(d / 'map_lc_off_trajectory.csv', 'w', newline='') as fp:
@@ -233,7 +267,7 @@ def self_test():
         assert len(pans) == 1 and 'closure 0.05 m / +1.7 deg, jumps>5cm 1' in pans[0]['title'], pans
         mr.render_panels(d / 'p.png', pans * 5, 'self-test')
         assert (d / 'p.png').stat().st_size > 1000
-    print('PASS: TF filter (recorded odom -> base_link and map -> odom dropped, static / imu kept), trajectory CSV, '
+    print('PASS: ' + gyro_ok + 'TF filter (recorded odom -> base_link and map -> odom dropped, static / imu kept), trajectory CSV, '
           'panel titles with closure + jumps, 5-panel PNG renders. No ROS node started.')
 
 
@@ -249,6 +283,8 @@ def main():
                     help='RF2O vx de-weighted while /scan is forward-degenerate (ekf_shadow_inputs degeneracy_mode)')
     ap.add_argument('--slam-yaml', default=str(hlm.SLAM_YAML),
                     help='slam_toolbox params file (default: the repo f1tenth_bringup config/slam_toolbox.yaml)')
+    ap.add_argument('--gyro-scale', type=float, default=1.0,
+                    help='offline test: /ekf_shadow/in/imu angular_velocity.z x K in the replay (default 1.0)')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -258,7 +294,7 @@ def main():
         ap.error('folder or --self-test')
     f = Path(a.folder).expanduser().resolve()
     out = Path(a.out).expanduser() if a.out else f.parent / ('map_rebuild_' + f.name[:15])
-    return run(f, a.rf2o, out, a.domain, a.variants, a.rate, a.degeneracy_mode, a.slam_yaml)
+    return run(f, a.rf2o, out, a.domain, a.variants, a.rate, a.degeneracy_mode, a.slam_yaml, a.gyro_scale)
 
 
 if __name__ == '__main__':

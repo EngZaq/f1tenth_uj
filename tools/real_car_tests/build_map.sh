@@ -4,10 +4,13 @@
 # the footprint, so AMCL's seed (0, 0, 0) is right by construction (map_checks.py checks it).
 #
 #   build_map.sh <run folder name on the Jetson | local run dir> [--tag TAG] [--ref MAP.yaml] [--no-jetson] [--force]
-#                [--slam-yaml PATH] [--ekf-bag DIR]
+#                [--slam-yaml PATH] [--ekf-bag DIR] [--gyro-scale K] [--maps-only]
 #   18 Dec: --slam-yaml = slam_toolbox params for step 2 (default: the repo f1tenth_bringup config/slam_toolbox.yaml,
 #   unchanged behaviour). --ekf-bag = an existing <maps_X>/rebuild/ekf/bag_ekf of the same run: step 2 runs only the
 #   SLAM replay on it (no new EKF replay; same EKF input for every slam_toolbox variant, slam_sweep.py).
+#   18 Dec (offline tests): --gyro-scale K = ekf_map_rebuild.py --gyro-scale (the replay's /ekf_shadow/in/imu
+#   angular_velocity.z x K; default 1.0 = unchanged; refused with --ekf-bag). --maps-only = stop after step 3 (map
+#   checks + lap closure gate verdict, exit 0 / 4 as before): no racing line (race_path.py), nothing copied.
 #     1. rsync the run from the Jetson (always --exclude the damaged 5 Dec 134341 original)
 #     2. offline C1 EKF replay + slam_toolbox with loop closing ON (ekf_map_rebuild.py --variants on; isolated ROS
 #        domain 89, localhost only; real-time bag play, so this takes about the run's length)
@@ -189,7 +192,8 @@ PY
     return $fail
 }
 
-run_arg="" tag="" ref="" to_jetson=1 force=0 slam_yaml="$REPO/src/f1tenth_bringup/config/slam_toolbox.yaml" ekf_bag=""
+run_arg="" tag="" ref="" to_jetson=1 force=0 slam_yaml="$REPO/src/f1tenth_bringup/config/slam_toolbox.yaml" ekf_bag="" \
+    gyro_scale="" maps_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --self-test) SELF_TEST=1; shift ;;
@@ -199,6 +203,8 @@ while [ $# -gt 0 ]; do
         --force) force=1; shift ;;
         --slam-yaml) slam_yaml="$2"; shift 2 ;;
         --ekf-bag) ekf_bag="$2"; shift 2 ;;
+        --gyro-scale) gyro_scale="$2"; shift 2 ;;
+        --maps-only) maps_only=1; shift ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) run_arg="$1"; shift ;;
     esac
@@ -213,6 +219,7 @@ slam_yaml="$(cd "$(dirname "$slam_yaml")" && pwd)/$(basename "$slam_yaml")"
 if [ -n "$ekf_bag" ]; then
     [ -f "$ekf_bag/metadata.yaml" ] || { echo "--ekf-bag $ekf_bag: no bag (metadata.yaml) there"; exit 2; }
     ekf_bag="$(cd "$ekf_bag" && pwd)"
+    [ -z "$gyro_scale" ] || { echo "--gyro-scale with --ekf-bag: the EKF bag is not rebuilt, the scale would be ignored"; exit 2; }
 fi
 
 # isolated offline ROS (laptop): nothing reaches the car network
@@ -262,8 +269,9 @@ if [ -n "$ekf_bag" ]; then
     python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" > "$OUT/rebuild.log" 2>&1
     rc=$?
 else
-    echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml"
-    python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" > "$OUT/rebuild.log" 2>&1
+    echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml${gyro_scale:+ --gyro-scale $gyro_scale}"
+    python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" \
+        ${gyro_scale:+--gyro-scale "$gyro_scale"} > "$OUT/rebuild.log" 2>&1
     rc=$?
 fi
 grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8
@@ -315,6 +323,11 @@ if ! lap_closure_check "$OUT/rebuild/ekf/map_lc_on_trajectory.csv"; then
     fi
 fi
 done_step "3 map checks"
+if [ $maps_only = 1 ]; then
+    echo "--maps-only: no racing line, nothing copied. Map: $FINAL/clean/map_clean.yaml"
+    printf '%s\n' "${TIMES[@]}"
+    exit 0
+fi
 
 # 4. racing line
 step "4. racing line"

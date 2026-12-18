@@ -245,9 +245,10 @@ def out_of(run, config):
     return EVID / ('maps_' + tag_of(run, config))
 
 
-def score(run, config):
-    out = out_of(run, config)
-    res = dict(run=run, config=config, tag=tag_of(run, config), out=str(out))
+def score(run, config, out=None, bag_ekf=None):
+    """out / bag_ekf: default the sweep folders (maps_sweep_<run>_<config>, the EKF bag of its 'base' build)."""
+    out = Path(out) if out else out_of(run, config)
+    res = dict(run=run, config=config, tag=out.name[len('maps_'):], out=str(out))
     meta = out / 'sweep_build.json'
     if meta.exists():
         res.update(json.loads(meta.read_text()))
@@ -281,7 +282,7 @@ def score(run, config):
     g = lap_gate(traj)
     res['lap'] = None if g is None else dict(d_m=g[0], h_deg=g[1], t_s=g[2])
     res['lap_gate'] = g is not None and g[0] <= 0.30
-    bag_ekf = out_of(run, 'base') / 'rebuild' / 'ekf' / 'bag_ekf'
+    bag_ekf = Path(bag_ekf) if bag_ekf else out_of(run, 'base') / 'rebuild' / 'ekf' / 'bag_ekf'
     odom = ekf_odom(bag_ekf) if (bag_ekf / 'metadata.yaml').exists() else []
     js = jumps(traj, odom)
     t0 = traj[0][0]
