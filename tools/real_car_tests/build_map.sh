@@ -4,13 +4,15 @@
 # the footprint, so AMCL's seed (0, 0, 0) is right by construction (map_checks.py checks it).
 #
 #   build_map.sh <run folder name on the Jetson | local run dir> [--tag TAG] [--ref MAP.yaml] [--no-jetson] [--force]
-#                [--slam-yaml PATH] [--ekf-bag DIR] [--gyro-scale K] [--maps-only]
+#                [--slam-yaml PATH] [--ekf-bag DIR] [--gyro-scale K] [--maps-only] [--rate R] [--monitor]
 #   18 Dec: --slam-yaml = slam_toolbox params for step 2 (default: the repo f1tenth_bringup config/slam_toolbox.yaml,
 #   unchanged behaviour). --ekf-bag = an existing <maps_X>/rebuild/ekf/bag_ekf of the same run: step 2 runs only the
 #   SLAM replay on it (no new EKF replay; same EKF input for every slam_toolbox variant, slam_sweep.py).
 #   18 Dec (offline tests): --gyro-scale K = ekf_map_rebuild.py --gyro-scale (the replay's /ekf_shadow/in/imu
 #   angular_velocity.z x K; default 1.0 = unchanged; refused with --ekf-bag). --maps-only = stop after step 3 (map
 #   checks + lap closure gate verdict, exit 0 / 4 as before): no racing line (race_path.py), nothing copied.
+#   19 Dec (offline tests): --rate R = bag play rate of step 2 (default 1.0 = unchanged); --monitor (needs --ekf-bag) =
+#   hall_loop_map.py --monitor (slam_replay_monitor.py: scans delivered / received, nodes, relay delay, CPU).
 #     1. rsync the run from the Jetson (always --exclude the damaged 5 Dec 134341 original)
 #     2. offline C1 EKF replay + slam_toolbox with loop closing ON (ekf_map_rebuild.py --variants on; isolated ROS
 #        domain 89, localhost only; real-time bag play, so this takes about the run's length)
@@ -193,7 +195,7 @@ PY
 }
 
 run_arg="" tag="" ref="" to_jetson=1 force=0 slam_yaml="$REPO/src/f1tenth_bringup/config/slam_toolbox.yaml" ekf_bag="" \
-    gyro_scale="" maps_only=0
+    gyro_scale="" maps_only=0 rate=1.0 monitor=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --self-test) SELF_TEST=1; shift ;;
@@ -205,6 +207,8 @@ while [ $# -gt 0 ]; do
         --ekf-bag) ekf_bag="$2"; shift 2 ;;
         --gyro-scale) gyro_scale="$2"; shift 2 ;;
         --maps-only) maps_only=1; shift ;;
+        --rate) rate="$2"; shift 2 ;;
+        --monitor) monitor=1; shift ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) run_arg="$1"; shift ;;
     esac
@@ -221,6 +225,7 @@ if [ -n "$ekf_bag" ]; then
     ekf_bag="$(cd "$ekf_bag" && pwd)"
     [ -z "$gyro_scale" ] || { echo "--gyro-scale with --ekf-bag: the EKF bag is not rebuilt, the scale would be ignored"; exit 2; }
 fi
+[ $monitor = 0 ] || [ -n "$ekf_bag" ] || { echo "--monitor needs --ekf-bag (SLAM-only replay)"; exit 2; }
 
 # isolated offline ROS (laptop): nothing reaches the car network
 set +u
@@ -265,13 +270,15 @@ done_step "1 run (rsync)"
 step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
 echo "slam_toolbox params: $slam_yaml"
 if [ -n "$ekf_bag" ]; then
-    echo "python3 $HERE/hall_loop_map.py $ekf_bag --out $OUT/rebuild/ekf --variants on --slam-yaml $slam_yaml   (--ekf-bag: no EKF replay)"
-    python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" > "$OUT/rebuild.log" 2>&1
+    mon_arg=""; [ $monitor = 1 ] && mon_arg="--monitor"
+    echo "python3 $HERE/hall_loop_map.py $ekf_bag --out $OUT/rebuild/ekf --variants on --slam-yaml $slam_yaml --rate $rate $mon_arg  (--ekf-bag: no EKF replay)"
+    python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" \
+        --rate "$rate" $mon_arg > "$OUT/rebuild.log" 2>&1
     rc=$?
 else
     echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml${gyro_scale:+ --gyro-scale $gyro_scale}"
     python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" \
-        ${gyro_scale:+--gyro-scale "$gyro_scale"} > "$OUT/rebuild.log" 2>&1
+        ${gyro_scale:+--gyro-scale "$gyro_scale"} --rate "$rate" > "$OUT/rebuild.log" 2>&1
     rc=$?
 fi
 grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8

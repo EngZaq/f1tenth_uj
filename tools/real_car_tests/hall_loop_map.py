@@ -20,6 +20,8 @@ Error = distance and heading between them (includes how precisely the car was pu
 18 Dec: --slam-yaml = the slam_toolbox params file (default: the repo f1tenth_bringup config/slam_toolbox.yaml, as
 before; slam_sweep.py passes its variants). Also writes map_lc_<v>_correction.csv (map -> odom samples: sim time,
 wall time, x, y, yaw) next to the trajectory, so a loop closure in the slam log can be matched to its pose jump.
+19 Dec: --monitor = slam_replay_monitor.py in its own process during each replay -> work/<variant>_monitor.csv
+(scans delivered / received by slam_toolbox, graph nodes, /tf_bag -> /tf relay delay, /clock, slam_toolbox CPU).
   hall_loop_map.py --sensor-check [optional topics...]     (used by hall_loop_record.sh; prints rates)
   hall_loop_map.py --self-test
 """
@@ -347,7 +349,17 @@ def save_map(msg, out, stem):
                 occupied_cells=sum(1 for v in msg.data if v >= 65), area_known_m2=known * info.resolution ** 2)
 
 
-def build_variant(bag, static_msgs, lc, out, work, env, rate, log_name, slam_yaml=SLAM_YAML):
+def yaml_value(path, key, default=None):
+    """`key: value` from a ros-params yaml (first match, comments stripped) -> float, or default."""
+    import re
+    m = re.search(r'(?m)^\s*%s:\s*([^#\s]+)' % re.escape(key), Path(path).read_text())
+    try:
+        return float(m.group(1)) if m else default
+    except ValueError:
+        return default
+
+
+def build_variant(bag, static_msgs, lc, out, work, env, rate, log_name, slam_yaml=SLAM_YAML, monitor=False):
     stem = 'map_lc_%s' % ('on' if lc else 'off')
     relay = Relay(static_msgs)
     slam_log = open(work / ('%s_slam.log' % log_name), 'w')
@@ -359,6 +371,13 @@ def build_variant(bag, static_msgs, lc, out, work, env, rate, log_name, slam_yam
                              '-p', 'do_loop_closing:=%s' % ('true' if lc else 'false'), '-p', 'mode:=mapping',
                              '-p', 'map_update_interval:=1.0'],
                             env=env, stdout=slam_log, stderr=subprocess.STDOUT, start_new_session=True)
+    mon = None
+    if monitor:
+        mon = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / 'slam_replay_monitor.py'),
+                                '--out', str(work / ('%s_monitor.csv' % log_name)), '--pid', str(slam.pid),
+                                '--transform-timeout', str(yaml_value(slam_yaml, 'transform_timeout', 0.5))],
+                               env=env, stdout=subprocess.DEVNULL, stderr=open(work / ('%s_monitor.err' % log_name), 'w'),
+                               start_new_session=True)
     try:
         time.sleep(3.0)
         with open(work / ('%s_play.log' % log_name), 'w') as log:
@@ -375,6 +394,8 @@ def build_variant(bag, static_msgs, lc, out, work, env, rate, log_name, slam_yam
         with relay.lock:
             msg, pose, corr = relay.map_msg, list(relay.pose), list(relay.corr)
     finally:
+        if mon is not None:
+            stop_group(mon, timeout=30.0)
         stop_group(slam)
         slam_log.close()
         relay.close()
@@ -393,7 +414,7 @@ def build_variant(bag, static_msgs, lc, out, work, env, rate, log_name, slam_yam
     return res, pose
 
 
-def build(folder, out, variants, rate, domain, slam_yaml=SLAM_YAML):
+def build(folder, out, variants, rate, domain, slam_yaml=SLAM_YAML, monitor=False):
     import analyze as A
     bag = folder / 'bag' if (folder / 'bag' / 'metadata.yaml').exists() else folder
     busy = stack_running()
@@ -418,6 +439,7 @@ def build(folder, out, variants, rate, domain, slam_yaml=SLAM_YAML):
     bounds = still_bounds(rf)
     static_msgs = [m for _, m in data.get('/tf_static', [])]
     summary = dict(folder=str(folder), bag=str(bag), domain=domain, rate=rate, slam_yaml=str(slam_yaml),
+                   scans_bag=len(data['/scan']), monitor=monitor,
                    motion=None if bounds is None else dict(start=bounds[0], end=bounds[1],
                                                            duration_s=bounds[1] - bounds[0]),
                    rf2o=dict(closure=closure(rf, bounds), **(path_stats(rf, bounds) if bounds else {})))
@@ -429,7 +451,7 @@ def build(folder, out, variants, rate, domain, slam_yaml=SLAM_YAML):
     for v in variants:
         lc = v == 'on'
         print('slam_toolbox loop closing %s (domain %d, rate %.1f, params %s) ...' % (v.upper(), domain, rate, slam_yaml))
-        res, pose = build_variant(bag, static_msgs, lc, out, work, env, rate, 'lc_' + v, slam_yaml)
+        res, pose = build_variant(bag, static_msgs, lc, out, work, env, rate, 'lc_' + v, slam_yaml, monitor)
         res['closure'] = closure(pose, bounds)
         summary['lc_' + v] = res
     (out / 'hall_loop_map.json').write_text(json.dumps(summary, indent=1, default=str))
@@ -459,6 +481,7 @@ def main():
     ap.add_argument('--variants', nargs='+', default=['off', 'on'], choices=['off', 'on'])
     ap.add_argument('--slam-yaml', default=str(SLAM_YAML),
                     help='slam_toolbox params file (default: the repo f1tenth_bringup config/slam_toolbox.yaml)')
+    ap.add_argument('--monitor', action='store_true', help='slam_replay_monitor.py during each replay (19 Dec)')
     ap.add_argument('--sensor-check', nargs='*', metavar='OPTIONAL_TOPIC')
     ap.add_argument('--self-test', action='store_true')
     args = ap.parse_args()
@@ -471,7 +494,7 @@ def main():
         ap.error('folder, --sensor-check or --self-test')
     folder = Path(args.folder).expanduser()
     return build(folder, Path(args.out).expanduser() if args.out else folder / 'maps', args.variants, args.rate,
-                 args.domain, args.slam_yaml)
+                 args.domain, args.slam_yaml, args.monitor)
 
 
 if __name__ == '__main__':

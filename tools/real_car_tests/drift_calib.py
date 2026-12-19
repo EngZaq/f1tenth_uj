@@ -125,20 +125,23 @@ def build_slam(run, cfg, force):
     print('    rc %s, %.0f s: %s' % (rc, wall, line_of(r)), flush=True)
 
 
-def odom_run_folder(run):
-    """scratch run folder for odom_loop_map.py: run bag topics it reads, gyro x K, /ekf/odom = the corrected EKF."""
+def odom_run_folder(run, k=None, ekf_bag=None):
+    """scratch run folder for odom_loop_map.py: run bag topics it reads, gyro x k (default K), /ekf/odom = the EKF of
+    ekf_bag (default: the corrected L04 bag)."""
+    k = K if k is None else k
+    ekf_bag = Path(ekf_bag) if ekf_bag else corr_bag(run)
     import rosbag2_py
     from nav_msgs.msg import Odometry
     from rclpy.serialization import serialize_message
     import analyze as A
-    dst = SCRATCH / ('odomrun_%s' % run)
+    dst = SCRATCH / ('odomrun_%s%s' % (run, '' if k == K else '_k%g' % k))
     bag = dst / 'bag'
     if (bag / 'metadata.yaml').exists():
         return dst
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
-    odom = ss.ekf_odom(corr_bag(run))
+    odom = ss.ekf_odom(ekf_bag)
     data = A.read_bag(ss.run_copy(run) / 'bag')
     w = rosbag2_py.SequentialWriter()
     w.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='sqlite3'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
@@ -152,7 +155,7 @@ def odom_run_folder(run):
         msgs += [(t, name, m) for t, m in data.get(name) or []]
     for t, m in data['/imu/data_raw']:
         g = m.angular_velocity
-        g.x, g.y, g.z = g.x * K, g.y * K, g.z * K
+        g.x, g.y, g.z = g.x * k, g.y * k, g.z * k
         msgs.append((t, '/imu/data_raw', m))
     for t, x, y, yaw in odom:
         o = Odometry()
@@ -166,18 +169,22 @@ def odom_run_folder(run):
     for t, name, m in msgs:
         w.write(name, serialize_message(m), int(round(t * 1e9)))
     del w
-    (dst / 'odom_run.json').write_text(json.dumps(dict(source=str(ss.run_copy(run)), gyro_scale=K,
-                                                       ekf_bag=str(corr_bag(run)), ekf_samples=len(odom)), indent=1))
+    (dst / 'odom_run.json').write_text(json.dumps(dict(source=str(ss.run_copy(run)), gyro_scale=k,
+                                                       ekf_bag=str(ekf_bag), ekf_samples=len(odom)), indent=1))
     return dst
 
 
-def build_odom(run, force, odom_repo):
-    out = out_of(run, 'odom')
+def build_odom(run, force, odom_repo, out=None, k=None, ekf_bag=None):
+    """Ahmad's odom_loop_map on the EKF of ekf_bag (default: the corrected L04 bag, gyro x K) -> out (default
+    maps_drift_<run>_kg_odom)."""
+    k = K if k is None else k
+    out = Path(out) if out else out_of(run, 'odom')
     if (out / 'sweep_build.json').exists() and not force:
         print('  %s: built already (--force to redo)' % out.name)
         return
-    if not (corr_bag(run) / 'metadata.yaml').exists():
+    if ekf_bag is None and not (corr_bag(run) / 'metadata.yaml').exists():
         build_slam(run, 'L04', force)
+    ekf_bag = Path(ekf_bag) if ekf_bag else corr_bag(run)
     tools = Path(odom_repo) / 'tools' / 'real_car_tests'
     if not (tools / 'odom_loop_map.py').exists():
         raise SystemExit('no odom_loop_map.py in %s (git worktree add --detach <dir> '
@@ -187,7 +194,7 @@ def build_odom(run, force, odom_repo):
     (out / 'final' / 'clean').mkdir(parents=True)
     print('  %s ...' % out.name, flush=True)
     t0 = time.monotonic()
-    folder = odom_run_folder(run)
+    folder = odom_run_folder(run, k, ekf_bag)
     rc, wall = timed(['python3', tools / 'odom_loop_map.py', folder, '--out', out / 'rebuild' / 'odom'],
                      out / 'rebuild.log', 900, cwd=odom_repo)
     stem = out / 'rebuild' / 'odom' / 'map_odom'
@@ -203,19 +210,19 @@ def build_odom(run, force, odom_repo):
                                      '--out', str(out / 'checks')], stdout=fo, stderr=fe, env=iso_env(),
                                     cwd=str(odom_repo)).returncode
     meta = dict(status='ok' if rc is not None else 'timeout', rc=rc, checks_rc=checks,
-                wall_s=round(time.monotonic() - t0, 1), odom_loop_map_s=round(wall, 1), gyro_scale=K,
-                ekf_bag=str(corr_bag(run)), odom_repo=str(odom_repo),
+                wall_s=round(time.monotonic() - t0, 1), odom_loop_map_s=round(wall, 1), gyro_scale=k,
+                ekf_bag=str(ekf_bag), odom_repo=str(odom_repo),
                 odom_repo_head=subprocess.run(['git', '-C', str(odom_repo), 'rev-parse', '--short', 'HEAD'],
                                               capture_output=True, text=True).stdout.strip())
     (out / 'sweep_build.json').write_text(json.dumps(meta, indent=1))
-    r = score_map(run, 'odom')
+    r = score_odom(run, out, ekf_bag)
     print('    rc %s, %.0f s: %s' % (rc, meta['wall_s'], line_of(r)), flush=True)
 
 
 # ---------------------------------------------------------------- scores
 
-def score_odom(run):
-    out = out_of(run, 'odom')
+def score_odom(run, out=None, ekf_bag=None):
+    out = Path(out) if out else out_of(run, 'odom')
     res = dict(run=run, config='odom', out=str(out))
     meta = out / 'sweep_build.json'
     if meta.exists():
@@ -241,7 +248,7 @@ def score_odom(run):
     g = ss.lap_gate(traj)
     res['lap'] = None if g is None else dict(d_m=g[0], h_deg=g[1], t_s=g[2])
     res['lap_gate'] = g is not None and g[0] <= 0.30
-    js = ss.jumps(traj, ss.ekf_odom(corr_bag(run)))
+    js = ss.jumps(traj, ss.ekf_odom(Path(ekf_bag) if ekf_bag else corr_bag(run)))
     t0 = traj[0][0]
     if js:
         jm = max(js, key=lambda j: j[3])
@@ -380,15 +387,21 @@ def visual(out_dir):
     return json.loads(p.read_text()) if p.exists() else {}
 
 
-def traj_of(run, cfg):
-    o = out_of(run, cfg)
+def traj_of(run, cfg, out_fn=None):
+    o = (out_fn or out_of)(run, cfg)
     for p in (o / 'rebuild' / 'ekf' / 'map_lc_on_trajectory.csv', o / 'rebuild' / 'odom' / 'map_odom_trajectory.csv'):
         if p.exists():
             return ss.read_csv(p)
     return None
 
 
-def render(runs, table, out_dir, scale=3):
+def render(runs, table, out_dir, scale=3, cols=COLS, out_fn=None, titles=None, prefix='drift_calib',
+           run_note=None, overview_title=None):
+    """Per-run PNG (x scale, nearest) + overview. cols / out_fn(run, col) / titles: default the drift_calib maps;
+    run_note: text after the run id in each per-run title; overview_title: the overview's title."""
+    out_fn = out_fn or out_of
+    titles = titles or TITLE
+    COLS = cols
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -399,7 +412,7 @@ def render(runs, table, out_dir, scale=3):
     COL = {'clean': '#1a7f37', 'doubled': '#b35900', 'false jump': '#c62828', 'refused': '#6a1b9a'}
 
     def panels(run):
-        maps = {c: load_map(out_of(run, c)) for c in COLS}
+        maps = {c: load_map(out_fn(run, c)) for c in COLS}
         boxes = []
         for m in maps.values():
             if m is None:
@@ -422,7 +435,7 @@ def render(runs, table, out_dir, scale=3):
             h, w = img.shape
             ax.imshow(img, cmap='gray', vmin=0, vmax=255, interpolation='nearest',
                       extent=(ox, ox + w * res, oy, oy + h * res))
-            tr = traj_of(run, c)
+            tr = traj_of(run, c, out_fn)
             if tr:
                 a = np.array(tr)
                 ax.plot(a[:, 1], a[:, 2], '-', color='#1e88e5', lw=1.0, alpha=0.8)
@@ -456,7 +469,7 @@ def render(runs, table, out_dir, scale=3):
         head = (eye or ' + '.join(lab)).upper()
         if eye and eye != ' + '.join(lab):
             head += '  (auto: %s)' % ' + '.join(lab)
-        ax.set_title('%s\n%s' % (TITLE[c], head), fontsize=fs, color=COL.get((eye or lab[0]).split(' + ')[0], 'k'),
+        ax.set_title('%s\n%s' % (titles[c], head), fontsize=fs, color=COL.get((eye or lab[0]).split(' + ')[0], 'k'),
                      weight='bold', linespacing=1.2)
         ax.text(0.5, -0.01, '\n'.join([' | '.join(sub[:2]), ' | '.join(sub[2:])]), transform=ax.transAxes,
                 ha='center', va='top', fontsize=fs * 0.7)
@@ -475,10 +488,11 @@ def render(runs, table, out_dir, scale=3):
         for i, c in enumerate(COLS):
             ax = fig.add_axes([(12 + i * colw + (colw - 24 - wpx) / 2) / W, (bot + 10) / H, wpx / W, hpx / H])
             draw(ax, run, c, maps[c], win, fs)
-        fig.suptitle('%s   kg %.4f   (start o green, end square red, true end * orange, false closure X red;'
+        fig.suptitle('%s   %s   (start o green, end square red, true end * orange, false closure X red;'
                      ' verdict = my reading of this picture, auto label in brackets when different)'
-                     % (run, K), fontsize=fs * 0.75, y=1 - 8 / H, va='top')
-        p = out_dir / ('drift_calib_%s.png' % run)
+                     % (run, run_note if run_note is not None else 'kg %.4f' % K), fontsize=fs * 0.75, y=1 - 8 / H,
+                     va='top')
+        p = out_dir / ('%s_%s.png' % (prefix, run))
         fig.savefig(p, dpi=dpi)
         plt.close(fig)
         pngs[run] = p
@@ -494,10 +508,10 @@ def render(runs, table, out_dir, scale=3):
         for k, c in enumerate(COLS):
             draw(axes[i][k], run, c, maps[c], win, fs)
         axes[i][0].set_ylabel(run, fontsize=fs + 2, weight='bold')
-    fig.suptitle('Gyro scale kg %.4f, offline: old base | B3_A02 | corrected EKF + slam loop_search_max 0.4 | 0.5 | '
-                 'odom loop (Ahmad)' % K, fontsize=fs + 5, weight='bold')
+    fig.suptitle(overview_title or ('Gyro scale kg %.4f, offline: old base | B3_A02 | corrected EKF + slam '
+                                    'loop_search_max 0.4 | 0.5 | odom loop (Ahmad)' % K), fontsize=fs + 5, weight='bold')
     fig.tight_layout(rect=(0, 0, 1, 0.985))
-    p = out_dir / 'drift_calib_overview.png'
+    p = out_dir / ('%s_overview.png' % prefix)
     fig.savefig(p, dpi=100)
     plt.close(fig)
     print('-> %s' % p)
