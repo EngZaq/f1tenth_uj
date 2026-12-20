@@ -796,7 +796,7 @@ print('%s: %s (clean lap <= 0.15); whole run incl. the standing start: max %.3f 
         s=$(python3 -c "
 import csv,sys
 ev=[r for r in csv.DictReader(open(sys.argv[1]))]
-st=[r['detail'] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
+st=[r['detail'].split(' | ')[0] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
 print('%s: %d mux stops %s, %d KILL / link lost' % ('PASS' if not st and not k else 'CHECK', len(st), sorted(set(st)), len(k)))" "$run/supervisor_events.csv" 2>&1 | tail -1)
         verdicts+=("Supervisor events: $s")
         [[ "$run" == *_auto_reactive_* ]] && verdicts+=("Mapping lap? laptop: tools/real_car_tests/build_map.sh $(basename "$run")")

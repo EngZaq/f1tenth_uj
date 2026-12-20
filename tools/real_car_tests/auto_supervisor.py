@@ -50,6 +50,10 @@ heading +-0.6 m, across +-0.3 m, yaw +-8 deg, then refined) -> arming refused wh
 SESSION_ARM_SCAN_CHECK_DEG) from AMCL, or when the scan / AMCL pose / map is missing: event LOCALIZATION_MISMATCH
 (pass: LOCALIZATION_OK). AMCL pose, fit pose, offset (along / across / yaw) and scores are printed; on a refusal a wider
 search (+-2.5 m, +-21 deg) says where the scan puts the car.
+21 Dec (G): a mux STOP is printed and logged (supervisor_events.csv MUX_STOP detail) as the latch name + ' | ' + the
+mux's own last_stop_snapshot (read-only, /control/status): path_reason, nearest blocking return (distance, angle),
+blocking returns, front nearest + scan_reason, proposed speed / steer, swept known fraction; a snapshot of another
+latch is not used, one older than 2 s is marked.
   python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
                              [--arm-scan-check-m M] [--arm-scan-check-deg DEG]
   python3 auto_supervisor.py --check-bags RUN_DIR      (bag check of a finished run, no ROS)
@@ -147,6 +151,43 @@ class ClockWatch:
         if prev is not None and abs(off - prev) > self.STEP_S:
             return off - prev
         return None
+
+
+STOP_SNAPSHOT_STALE_S = 2.0     # 21 Dec (G): a snapshot recorded longer ago than this is marked old
+
+
+def stop_snapshot_text(mux, wall_now=None):
+    """21 Dec (G): /control/status dict -> the mux's last_stop_snapshot in one line ('' when there is none, or it
+    belongs to another latch than last_stop_reason). Read-only; field names as physical_drive_mux publishes them."""
+    mux = mux or {}
+    snap = mux.get('last_stop_snapshot') or {}
+    why = mux.get('last_stop_reason')
+    if not isinstance(snap, dict) or not snap or (why and snap.get('stop_reason') != why):
+        return ''
+    parts = []
+    if snap.get('path_reason'):
+        parts.append('path %s' % snap['path_reason'])
+    blk = [b for b in snap.get('closest_blocking_returns') or [] if isinstance(b, dict) and b.get('distance_m') is not None]
+    if blk:
+        b = min(blk, key=lambda q: float(q['distance_m']))
+        parts.append('nearest obstacle %.2f m at %+.1f deg' % (float(b['distance_m']), float(b.get('angle_deg') or 0.0)))
+    elif snap.get('nearest_path_obstacle_m') is not None:
+        parts.append('nearest obstacle %.2f m' % float(snap['nearest_path_obstacle_m']))
+    if snap.get('blocking_return_count') is not None:
+        parts.append('%d blocking returns' % int(snap['blocking_return_count']))
+    if snap.get('nearest_front_m') is not None:
+        parts.append('front %.2f m (%s)' % (float(snap['nearest_front_m']), snap.get('scan_reason')))
+    if snap.get('proposed_speed_mps') is not None or snap.get('proposed_steer_rad') is not None:
+        parts.append('proposed %.2f m/s / %+.3f rad' % (float(snap.get('proposed_speed_mps') or 0.0),
+                                                        float(snap.get('proposed_steer_rad') or 0.0)))
+    if snap.get('swept_known_fraction') is not None:
+        parts.append('swept known %.1f %%' % (100.0 * float(snap['swept_known_fraction'])))
+    if snap.get('mode_before_tick'):
+        parts.append('mode before %s' % snap['mode_before_tick'])
+    rec = snap.get('recorded_unix_s')
+    if wall_now is not None and rec is not None and wall_now - float(rec) > STOP_SNAPSHOT_STALE_S:
+        parts.append('snapshot %.1f s old' % (wall_now - float(rec)))
+    return ', '.join(parts)
 
 
 class AutoHold:
@@ -255,7 +296,9 @@ class AutoHold:
             return False, None
         if mode not in ('AUTO_READY', 'AUTO_ACTIVE'):          # mux left AUTO (latched STOP, status lost, ...)
             why = (mux or {}).get('last_stop_reason')
-            self._to(now, 'IDLE', 'MUX_STOP', str(why), 'MUX STOP: %s. Release R1, options = re-arm' % why)
+            snap = stop_snapshot_text(mux, time.time())          # 21 Dec (G): the mux's own snapshot, read-only
+            self._to(now, 'IDLE', 'MUX_STOP', str(why) + (' | ' + snap if snap else ''),
+                     'MUX STOP: %s%s. Release R1, options = re-arm' % (why, ' (%s)' % snap if snap else ''))
             return False, None
         if r1:
             self.was_held = True
@@ -852,6 +895,43 @@ def self_test_21dec_loc():
     print('      missing inputs, stale scan; the map is prepared once and again only when its cells change.')
 
 
+def self_test_21dec_stop():
+    """21 Dec (G): the mux snapshot next to the latch name (161827's real snapshot, trimmed)"""
+    snap = {"recorded_unix_s": 1797772744.471, "stop_reason": "LATCH_STOP_FRONT_SCAN_NOT_CLEAR",
+            "mode_before_tick": "AUTO_ACTIVE", "proposed_speed_mps": 2.3751, "proposed_steer_rad": -0.0262,
+            "scan_fresh": True, "scan_reason": "OBSTACLE_NEAR", "nearest_front_m": 0.74,
+            "path_reason": "MEASURED_OBSTACLE_IN_SWEPT_PATH", "nearest_path_obstacle_m": 1.365,
+            "blocking_return_count": 10, "closest_blocking_returns": [
+                {"distance_m": 1.39, "angle_deg": 2.25}, {"distance_m": 1.365, "angle_deg": 2.5}],
+            "swept_known_fraction": 0.9957}
+    mux = dict(mode='STOP', last_stop_reason='LATCH_STOP_FRONT_SCAN_NOT_CLEAR', last_stop_snapshot=snap)
+    t = stop_snapshot_text(mux, 1797772744.6)
+    want = ('path MEASURED_OBSTACLE_IN_SWEPT_PATH, nearest obstacle 1.36 m at +2.5 deg, 10 blocking returns, front '
+            '0.74 m (OBSTACLE_NEAR), proposed 2.38 m/s / -0.026 rad, swept known 99.6 %, mode before AUTO_ACTIVE')
+    assert t == want, t
+    assert stop_snapshot_text(mux, 1797772750.0).endswith('snapshot 5.5 s old')
+    assert stop_snapshot_text(dict(mux, last_stop_reason='AUTO_HOLD_RELEASED_OR_STALE'), 0) == ''   # other latch
+    assert stop_snapshot_text(dict(mode='STOP', last_stop_reason='X'), 0) == '' and stop_snapshot_text(None) == ''
+    m = AutoHold()
+    m.step(0.0, None, False, 'n', dict(mode='STOP'))
+    m.step(0.1, None, False, None, dict(mode='AUTO_READY'))
+    m.step(0.2, None, True, None, dict(mode='AUTO_ACTIVE'))
+    assert m.step(0.3, None, True, None, mux) == (False, None) and m.state == 'IDLE'
+    e = m.events[-1]
+    assert e['event'] == 'MUX_STOP' and e['detail'].startswith('LATCH_STOP_FRONT_SCAN_NOT_CLEAR | path MEASURED_'), e
+    assert e['detail'].split(' | ')[0] == 'LATCH_STOP_FRONT_SCAN_NOT_CLEAR'
+    assert m.message.startswith('MUX STOP: LATCH_STOP_FRONT_SCAN_NOT_CLEAR (path MEASURED_OBSTACLE_IN_SWEPT_PATH, '
+                                'nearest obstacle 1.36 m at +2.5 deg')
+    m2 = AutoHold()                                   # no snapshot: the 2 Dec text and detail, unchanged
+    m2.step(0.0, None, False, 'n', dict(mode='STOP'))
+    m2.step(0.1, None, False, None, dict(mode='AUTO_READY'))
+    m2.step(0.2, None, False, None, dict(mode='STOP', last_stop_reason='AUTO_HOLD_RELEASED_OR_STALE'))
+    assert m2.events[-1]['detail'] == 'AUTO_HOLD_RELEASED_OR_STALE' and \
+        m2.message == 'MUX STOP: AUTO_HOLD_RELEASED_OR_STALE. Release R1, options = re-arm'
+    print('PASS: 21 Dec G: MUX_STOP detail = latch | mux snapshot (161827: %s); another latch\'s snapshot not used, '
+          'older than 2 s marked; no snapshot = the old text.' % t)
+
+
 def self_test():
     m = AutoHold()
     mux = dict(mode='STOP')
@@ -1108,6 +1188,7 @@ def self_test():
     self_test_13dec()
     self_test_14dec_link()
     self_test_21dec_loc()
+    self_test_21dec_stop()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
