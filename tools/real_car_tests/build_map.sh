@@ -38,6 +38,11 @@
 #   17 Dec (R7): the racing line is race_path --method centerline (the centre of the free space; fit from the centre
 #   line only where it is infeasible); SESSION_LINE_METHOD=fit = the 11-16 Dec line (minimal move of the driven lap).
 #   The method used, a centre-line failure (then fit from the lap) and every narrow lane (< 0.45 m) are printed.
+#   17 Dec (S): SESSION_MAP_SOURCE=odom builds step 2 with odom_loop_map.py instead of slam_toolbox: the live C1 EKF
+#   (/ekf/odom) + one scan-verified loop closure (lap end registered onto the lap start) + 2 scan-to-grid refinement
+#   passes; steps 3-5 unchanged (map checks, lap closure gate on its trajectory, racing line, copy). Default (unset or
+#   slam) = the slam_toolbox rebuild as before. 17 Dec v2/v3: the EKF closed every lap within 0.06-0.43 m of the
+#   scan-to-scan truth while slam_toolbox ended 1.0-2.8 m off it.
 #   Prints the time of every step and the total.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +58,12 @@ line_method() {   # 17 Dec (R7): SESSION_LINE_METHOD -> race_path --method (defa
     esac
 }
 SPECK_CELLS=8
+map_source() {   # 17 Dec (S): SESSION_MAP_SOURCE -> step 2 (default slam = slam_toolbox rebuild; odom = odom_loop_map.py)
+    case "${SESSION_MAP_SOURCE:-slam}" in
+        slam|odom) echo "${SESSION_MAP_SOURCE:-slam}" ;;
+        *) echo "SESSION_MAP_SOURCE must be slam or odom, got '${SESSION_MAP_SOURCE}'" >&2; return 1 ;;
+    esac
+}
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8"
 
 infeasible_report() {   # path json -> 0 feasible; else print INFEASIBLE (worst side, s, % of the lock) and return 1
@@ -187,7 +198,11 @@ PY
     [ "$(SESSION_LINE_METHOD= line_method)" = centerline ] && [ "$(SESSION_LINE_METHOD=fit line_method)" = fit ] \
         && ! SESSION_LINE_METHOD=push line_method 2>/dev/null >/dev/null || { echo "FAIL line_method"; fail=1; }
     [ "$(unset SESSION_LINE_METHOD; line_method)" = centerline ] || { echo "FAIL line_method unset"; fail=1; }
+    # 17 Dec (S): map source default slam, odom by switch, anything else refused
+    [ "$(unset SESSION_MAP_SOURCE; map_source)" = slam ] && [ "$(SESSION_MAP_SOURCE=odom map_source)" = odom ] \
+        && ! SESSION_MAP_SOURCE=cartographer map_source 2>/dev/null >/dev/null || { echo "FAIL map_source"; fail=1; }
     rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (S): map source slam_toolbox by default, SESSION_MAP_SOURCE=odom = odom_loop_map.py, other values refused."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (R7): racing line --method centerline by default, SESSION_LINE_METHOD=fit = the 11 Dec line, other values refused."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec: lap closure from the SLAM trajectory (find_lap from the start mark): 0.10 m off passes, 0.45 m off and no return refused (limit $MAP_CLOSE_MAX_M m, SESSION_MAP_FORCE=1 overrides)."
     [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
@@ -266,32 +281,47 @@ mkdir -p "$OUT" "$FINAL/clean" "$FINAL/path"
 echo "output: $OUT  (tag $tag)"
 done_step "1 run (rsync)"
 
-# 2. C1 EKF + SLAM, loop closing on
-step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
-echo "slam_toolbox params: $slam_yaml"
-if [ -n "$ekf_bag" ]; then
-    mon_arg=""; [ $monitor = 1 ] && mon_arg="--monitor"
-    echo "python3 $HERE/hall_loop_map.py $ekf_bag --out $OUT/rebuild/ekf --variants on --slam-yaml $slam_yaml --rate $rate $mon_arg  (--ekf-bag: no EKF replay)"
-    python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" \
-        --rate "$rate" $mon_arg > "$OUT/rebuild.log" 2>&1
+# 2. C1 EKF + SLAM, loop closing on (or 17 Dec (S): SESSION_MAP_SOURCE=odom, EKF + one scan-verified loop closure)
+src=$(map_source) || exit 2
+if [ "$src" = odom ]; then
+    step "2. map from the live C1 EKF + scan-verified loop closure (SESSION_MAP_SOURCE=odom)"
+    [ -z "$ekf_bag" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --ekf-bag does not apply"; exit 2; }
+    [ -z "$gyro_scale" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --gyro-scale does not apply"; exit 2; }
+    echo "python3 $HERE/odom_loop_map.py $RUN_DIR --out $OUT/rebuild/odom"
+    python3 "$HERE/odom_loop_map.py" "$RUN_DIR" --out "$OUT/rebuild/odom" > "$OUT/rebuild.log" 2>&1
     rc=$?
+    grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | grep -E 'correction|rms_m|odom_lap_error_m|true_end|mean_thickness|REFUSED' | head -12
+    MAP_STEM="$OUT/rebuild/odom/map_odom"
+    TRAJ="$OUT/rebuild/odom/map_odom_trajectory.csv"
 else
-    echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml${gyro_scale:+ --gyro-scale $gyro_scale}"
-    python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" \
-        ${gyro_scale:+--gyro-scale "$gyro_scale"} --rate "$rate" > "$OUT/rebuild.log" 2>&1
-    rc=$?
+    step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
+    echo "slam_toolbox params: $slam_yaml"
+    if [ -n "$ekf_bag" ]; then
+        mon_arg=""; [ $monitor = 1 ] && mon_arg="--monitor"
+        echo "python3 $HERE/hall_loop_map.py $ekf_bag --out $OUT/rebuild/ekf --variants on --slam-yaml $slam_yaml --rate $rate $mon_arg  (--ekf-bag: no EKF replay)"
+        python3 "$HERE/hall_loop_map.py" "$ekf_bag" --out "$OUT/rebuild/ekf" --variants on --slam-yaml "$slam_yaml" \
+            --rate "$rate" $mon_arg > "$OUT/rebuild.log" 2>&1
+        rc=$?
+    else
+        echo "python3 $HERE/ekf_map_rebuild.py $RUN_DIR --out $OUT/rebuild --variants on --slam-yaml $slam_yaml${gyro_scale:+ --gyro-scale $gyro_scale}"
+        python3 "$HERE/ekf_map_rebuild.py" "$RUN_DIR" --out "$OUT/rebuild" --variants on --slam-yaml "$slam_yaml" \
+            ${gyro_scale:+--gyro-scale "$gyro_scale"} --rate "$rate" > "$OUT/rebuild.log" 2>&1
+        rc=$?
+    fi
+    grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8
+    MAP_STEM="$OUT/rebuild/ekf/map_lc_on"
+    TRAJ="$OUT/rebuild/ekf/map_lc_on_trajectory.csv"
 fi
-grep -v 'INFO\]\|multicast' "$OUT/rebuild.log" | tail -8
-[ $rc = 0 ] && [ -f "$OUT/rebuild/ekf/map_lc_on.yaml" ] || { echo "rebuild FAILED (rc $rc): $OUT/rebuild.log"; exit 1; }
-cp "$OUT/rebuild/ekf/map_lc_on.pgm" "$FINAL/clean/map_clean.pgm"
-sed 's/^image: .*/image: map_clean.pgm/' "$OUT/rebuild/ekf/map_lc_on.yaml" > "$FINAL/clean/map_clean.yaml"
+[ $rc = 0 ] && [ -f "$MAP_STEM.yaml" ] || { echo "rebuild FAILED (rc $rc): $OUT/rebuild.log"; exit 1; }
+cp "$MAP_STEM.pgm" "$FINAL/clean/map_clean.pgm"
+sed 's/^image: .*/image: map_clean.pgm/' "$MAP_STEM.yaml" > "$FINAL/clean/map_clean.yaml"
 done_step "2 EKF + SLAM"
 
 # 3. map checks
 step "3. map checks"
-echo "python3 $HERE/map_checks.py $FINAL/clean/map_clean.yaml --despeck $SPECK_CELLS --stamp --traj $OUT/rebuild/ekf/map_lc_on_trajectory.csv ${ref:+--ref $ref }--out $OUT/checks"
+echo "python3 $HERE/map_checks.py $FINAL/clean/map_clean.yaml --despeck $SPECK_CELLS --stamp --traj $TRAJ ${ref:+--ref $ref }--out $OUT/checks"
 python3 "$HERE/map_checks.py" "$FINAL/clean/map_clean.yaml" --despeck "$SPECK_CELLS" --stamp \
-    --traj "$OUT/rebuild/ekf/map_lc_on_trajectory.csv" \
+    --traj "$TRAJ" \
     ${ref:+--ref "$ref"} --out "$OUT/checks" > "$OUT/checks.json" 2>"$OUT/checks.err" || { cat "$OUT/checks.err"; exit 1; }
 [ -f "$FINAL/clean/map_clean.sha256" ] || { echo "no map_clean.sha256 written"; exit 1; }
 python3 - "$OUT/checks.json" <<'PY'
@@ -319,13 +349,16 @@ if r:
         t['x'], t['y'], t['yaw_deg'], r['median_m'], r['p95_m'], 100 * r['within_5cm'], 100 * r['within_10cm'], 100 * r['overlap_share']))
 print('map checks: %s' % j['verdict'])
 PY
-echo "RF2O / EKF / SLAM closure at the start mark (rebuild.log, as before):"
-grep -A5 '^| map | lap closure at the start mark' "$OUT/rebuild.log" | sed 's/^/  /'
-if ! lap_closure_check "$OUT/rebuild/ekf/map_lc_on_trajectory.csv"; then
+if [ "$src" = slam ]; then
+    echo "RF2O / EKF / SLAM closure at the start mark (rebuild.log, as before):"
+    grep -A5 '^| map | lap closure at the start mark' "$OUT/rebuild.log" | sed 's/^/  /'
+fi
+if ! lap_closure_check "$TRAJ"; then
     if [ "${SESSION_MAP_FORCE:-0}" = 1 ]; then
         printf '\033[33mSESSION_MAP_FORCE=1: the lap closure check FAILED and is overridden by the operator; racing line built anyway.\033[0m\n'
     else
         printf '\033[31;1mMAP REFUSED FOR RACING: SLAM lap-end error above %.2f m (or no lap). Re-map at 0.5 m/s (16 Dec: 1.0 m/s drifted, 0.5 closed in 0.08 m), or SESSION_MAP_FORCE=1 to build the line anyway.\033[0m\n' "$MAP_CLOSE_MAX_M"
+        [ "$src" = slam ] && echo "   17 Dec: if the 'C1 EKF odom only' row above is within ~0.5 m of where the car stopped past the mark, the odometry closed the lap and slam_toolbox bent it: rerun with SESSION_MAP_SOURCE=odom (same run, no re-drive)."
         exit 4
     fi
 fi
