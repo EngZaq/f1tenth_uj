@@ -88,7 +88,7 @@ DEFAULTS = dict(
     max_amcl_age_s=1.0, publish_hz=20.0, status_ttl_s=0.5, speed_ttl_s=0.3,
     amcl_age_from_motion_start=True, steer_delay_s=0.0,
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
-    controller='pp', mpc_delay_s=0.25, mpc_tau_s=0.11, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08,
+    controller='pp', mpc_delay_s=0.10, mpc_tau_s=0.12, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08, mpc_r_du=30.0,
     yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0,
 )
 # 16 Dec: yaw_rate_topic = speed_topic -> the yaw rate is that Odometry's twist angular z (the Gym: /ego_racecar/odom;
@@ -102,6 +102,20 @@ DEFAULTS = dict(
 #   (yaw_rate_topic; offset limited to mpc_offset_max_rad, 0 = off) and predicts a late pose forward by its age.
 #   Only the steering changes: speed (constant / profile + accel ramp), every stop check, the mux, the guard and the
 #   status topic are PP's. The status adds controller, steer_pp (what PP would have steered) and mpc_offset_rad.
+# 20 Dec (car data: PP-1, MPC-1 shadow, MPC-2, MPC-2b and today's PP 2.0 / 3.0 profile runs): MPC defaults
+#   mpc_delay_s 0.10, mpc_tau_s 0.12, mpc_r_du 30 (was 0.25 / 0.11 / CAR_TUNING's 10). How they were chosen:
+#   - this file's own simulate() on the real line (testdata/path_20261220_odom.csv, race lookahead 0.8 / 2.2, pose
+#     noise) reproduces the three 1.0 m/s car runs: PP 0.032-0.045 / 0.08-0.12 m (car 0.039 / 0.093), MPC 0.10 /
+#     0.21 0.034-0.042 / 0.08-0.10 (car 0.042 / 0.103), MPC 0.17 / 0.25 0.058-0.067 / 0.14-0.16 (car 0.060 / 0.157);
+#   - on it, a grid of delay 0.10-0.25 x tau 0.08-0.21 x r_du 10 / 30 for the two steering chains fitted on the bags
+#     (0.20 s + 0.08 s, 0.10 s + 0.12 s): a short assumed delay is best for both (the fitted 'dead time' is command ->
+#     yaw, so it includes the yaw build-up the MPC's own model already has); 0.10 / 0.12 / 30: XTE RMS / max
+#     0.025-0.033 / 0.07-0.08 m at 1.0 m/s (PP 0.033-0.046 / 0.10-0.13), 0.021-0.034 / 0.05-0.09 m with the speed
+#     profile up to 3.0 (PP 0.055-0.085 / 0.14-0.21; the car's PP profile runs today: 0.087-0.097 / 0.23-0.41);
+#   - r_du 30: the car's heading wiggles +/-0.6 deg at 1-3 Hz (play, chassis); replaying the MPC on the recorded
+#     inputs of MPC-1 and of the 3.0 profile run, steering high-frequency RMS 0.0215 -> 0.0131 rad and 0.0337 ->
+#     0.0193 (PP 0.0050 / 0.0100). Gyro averaging, AMCL smoothing and path smoothing did not change it.
+#   The kinematic simulate() has no tyre grip limit: above ~1.5 m/s the car's real grip is not in these numbers.
 # 14 Dec (H1, opt-in): lookahead_curv_k > 0: Ld = max(lookahead_min_m, Ld_base / (1 + k kappa_ahead)), kappa_ahead =
 #   max |curvature| of the path from the closest point over the next Ld_base metres (path CSV column curvature);
 #   0 = exactly today's Ld. (Not standard F1TENTH practice: ForzaETH uses the speed-only L1 = q + m v.)
@@ -142,7 +156,8 @@ def validate(p):
     if q['controller'] not in ('pp', 'mpc', 'mpc_shadow'):                    # 16 Dec
         raise ValueError('controller %r: pp, mpc or mpc_shadow' % (q['controller'],))
     for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
-                      ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5)):
+                      ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5),
+                      ('mpc_r_du', 1.0, 200.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
@@ -293,7 +308,8 @@ class Tracker:
                                     p=model, delay=p.mpc_delay_s, dt=dt, N=int(round(p.mpc_horizon_s / dt)),
                                     tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad,
                                     steer_right=p.max_steer_right_rad, xte_stop=1e9, herr_stop=1e9,
-                                    bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s, **mpc_core.CAR_TUNING)
+                                    bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s,
+                                    **dict(mpc_core.CAR_TUNING, r_du=p.mpc_r_du))
 
     def motion_age(self, v, now):
         """seconds since the current motion started (None while standing); a motion ends only after STAND_RESET_S
@@ -858,7 +874,10 @@ def self_test_16dec_mpc(wheelbase):
     assert ta.mpc is None and tb.mpc is None
     res = {}
     for late in (0.25, 0.30):
-        for name, prm in (('pp', {}), ('pp-comp', dict(steer_delay_s=0.25)), ('mpc', dict(controller='mpc'))):
+        # 20 Dec: this test keeps the configuration it was written for (16 Dec defaults: told 0.25 / 0.11, r_du 10);
+        # the 20 Dec defaults are tested on the 20 Dec measured steering chain in self_test_20dec_mpc
+        for name, prm in (('pp', {}), ('pp-comp', dict(steer_delay_s=0.25)),
+                          ('mpc', dict(controller='mpc', mpc_delay_s=0.25, mpc_tau_s=0.11, mpc_r_du=10.0))):
             for v in (1.0, 2.0):
                 o, tr = simulate(ov, dict(speed_mps=v, max_xte_m=0.6, max_heading_err_deg=60.0, **prm), wheelbase,
                                  laps=3.0, steer_delay_s=late, steer_tau_s=0.11, steer_offset=0.03)
@@ -892,10 +911,46 @@ def self_test_16dec_mpc(wheelbase):
               for late in (0.25, 0.30) for v in (1.0, 2.0))))
 
 
+def self_test_20dec_mpc(wheelbase):
+    """20 Dec: the MPC defaults (mpc_delay_s 0.10, mpc_tau_s 0.12, mpc_r_du 30) on the real 20 Dec line
+    (testdata/path_20261220_odom.csv, race lookahead 0.8 / 2.2, Gauss-Markov pose noise), the two steering chains
+    fitted on the 20 Dec bags (0.20 s + 0.08 s, 0.10 s + 0.12 s), 1.0 m/s and the 2.0 m/s speed profile: the MPC
+    finishes, stays within 0.12 m and has a lower XTE RMS than PP."""
+    assert validate({}).mpc_delay_s == 0.10 and validate({}).mpc_tau_s == 0.12 and validate({}).mpc_r_du == 30.0
+    for bad in (dict(mpc_r_du=0.5), dict(mpc_r_du=500.0)):
+        try:
+            validate(bad)
+            raise AssertionError('%r accepted' % bad)
+        except ValueError:
+            pass
+    path = load_path(HERE / 'testdata/path_20261220_odom.csv')
+    out = []
+    for late, tau in ((0.20, 0.08), (0.10, 0.12)):
+        for v, prof in ((1.0, False), (2.0, True)):
+            r = {}
+            for name, prm in (('pp', {}), ('mpc', dict(controller='mpc'))):
+                q = dict(speed_mps=v, lookahead_gain_s=0.8, lookahead_max_m=2.2, max_xte_m=0.6,
+                         max_heading_err_deg=60.0, **prm)
+                if prof:
+                    q.update(speed_profile=True, v_max_mps=v)
+                o, _ = simulate(path, q, wheelbase, T=200.0, laps=3.0, steer_delay_s=late, steer_tau_s=tau,
+                                steer_offset=0.005, noise=(0.015, 0.3, 0.3))
+                m = metrics(o, dict(DEFAULTS, **{k: x for k, x in q.items() if k in DEFAULTS}), settle_m=path['length'])
+                m['done'] = bool(o['s'][-1] >= 2.99 * path['length'])
+                r[name] = m
+            assert r['mpc']['done'] and r['mpc']['xte_max'] <= 0.12, (late, tau, v, r['mpc'])
+            assert r['mpc']['xte_rms'] < r['pp']['xte_rms'], (late, tau, v, r)
+            out.append('chain %.2f + %.2f s, %.1f m/s%s: PP %.3f / %.3f, MPC %.3f / %.3f' % (
+                late, tau, v, ' profile' if prof else '', r['pp']['xte_rms'], r['pp']['xte_max'],
+                r['mpc']['xte_rms'], r['mpc']['xte_max']))
+    print('PASS 20 Dec MPC defaults (0.10 / 0.12, r_du 30) on the real 20 Dec line, XTE RMS / max m: ' + '; '.join(out))
+
+
 def self_test():
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
     self_test_14dec(wheelbase)
     self_test_16dec_mpc(wheelbase)
+    self_test_20dec_mpc(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))

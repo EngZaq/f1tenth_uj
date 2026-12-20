@@ -226,16 +226,19 @@ def next_args(summ, rec_delay, rec_tau, go):
         return 'repeat this step (fix the reasons above first)'
     ctrl = summ['controller']
     v = summ.get('v_max') or 0.0
-    args = "-p mpc_delay_s:=%.2f -p mpc_tau_s:=%.2f" % (rec_delay, rec_tau)
+    # 20 Dec: the NEXT line keeps the driver's MPC defaults (0.10 / 0.12 / r_du 30, chosen on the 20 Dec bags in the
+    # simulation that reproduces the car runs). The fit printed above is information only: it is command -> yaw (it
+    # includes the yaw build-up the MPC's model already has) and on 20 Dec it ranged 0.10-0.26 s between runs.
+    args = ""
     if ctrl == 'mpc_shadow':
-        return ("SESSION_PP_ARGS='-p controller:=mpc %s' tools/real_car_tests/session.sh race 1.0 <map_dir>   (MPC-2)" % args)
+        return ("SESSION_PP_ARGS='-p controller:=mpc%s' tools/real_car_tests/session.sh race 1.0 <map_dir>   (MPC-2)" % args)
     nxt = {1.0: '1.5 <map_dir> --profile   (MPC-3; PP-3 at 1.5 the same day)',
            1.5: '2.0 <map_dir> --profile   (MPC-4; PP-4 at 2.0 --profile the same day)'}
     step = next((s for k, s in sorted(nxt.items()) if v <= k + 0.1), None)
     if step is None:
         return ('done: 2.0 m/s passed. 2.5 / 3.0 are allowed by the stack since 17 Dec (V1-V5, 15 A brake gate): '
                 'a team decision, one step at a time, each after its PP baseline')
-    return "SESSION_PP_ARGS='-p controller:=mpc %s' tools/real_car_tests/session.sh race %s" % (args, step)
+    return "SESSION_PP_ARGS='-p controller:=mpc%s' tools/real_car_tests/session.sh race %s" % (args, step)
 
 
 # ---------------------------------------------------------------- report
@@ -342,8 +345,7 @@ def self_test():
     assert d == 0.17 and tau == 0.12, (d, tau, why)
     go, why, _ = verdict(s, d)
     assert go, why
-    assert "controller:=mpc -p mpc_delay_s:=0.17 -p mpc_tau_s:=0.12' tools/real_car_tests/session.sh race 1.0" in \
-        next_args(s, d, tau, go)
+    assert "SESSION_PP_ARGS='-p controller:=mpc' tools/real_car_tests/session.sh race 1.0" in next_args(s, d, tau, go)
     # an unsteady offset, a missing gyro, too little driving and a bad delay each say NO-GO
     s2 = dict(s, offset_spread_rad=0.05)
     assert not verdict(s2, d)[0]

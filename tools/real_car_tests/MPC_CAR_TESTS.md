@@ -19,6 +19,12 @@ guard brake table / plan, race 2.5 / 3.0 ceilings, centerline race line, slam sw
   (`f1tenth_uj_sim tools/ai_racing_line/hairpin_study.py`): every bend of the line at most 85 % of the lock
   (radius >= 0.85 m at the hairpins); 90 % still drives, 96 % and up fails with a 0.03 rad steering offset.
 
+**20 Dec evening (analysis of the 20 Dec bags):** the MPC defaults are now `mpc_delay_s 0.10`, `mpc_tau_s 0.12`,
+`mpc_r_du 30`, so the MPC runs need only `SESSION_PP_ARGS='-p controller:=mpc'` (and `mpc_analyze` prints exactly that
+as NEXT). Why: `pure_pursuit_driver.py --sim`'s model on the real 20 Dec line reproduces PP-1, MPC-2 and MPC-2b, and
+on it these values beat PP at every speed for both fitted steering chains; replaying the MPC on the real recorded
+inputs, `r_du 30` cuts its steering jitter by ~40 %. The `steering chain` line of `mpc_analyze` is information only.
+
 Rules: one step at a time, in this order. After every run: `session.sh judge`, then `mpc_analyze.py --latest`.
 Go to the next step only when it prints `VERDICT: GO`; it also prints the exact command for the next step.
 Spotter at the track, hand on R1 / KILL as always. Same track, same map / path as the PP runs.
