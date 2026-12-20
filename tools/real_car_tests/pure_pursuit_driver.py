@@ -1142,6 +1142,7 @@ def main_node():
             self.create_subscription(PoseWithCovarianceStamped, p.amcl_pose_topic, self.on_amcl, amcl_qos)
             self.create_subscription(Odometry, p.speed_topic, self.on_speed, 20)
             self.wz, self.wz_at = None, None
+            self.wz_sum, self.wz_n = 0.0, 0     # 20 Dec: gyro samples since the last tick (mean = anti-alias)
             if p.controller != 'pp' and p.yaw_rate_topic != p.speed_topic:   # 16 Dec: gyro yaw rate for the MPC
                 self.create_subscription(Imu, p.yaw_rate_topic, self.on_imu, 50)
             self.create_subscription(String, '/control/status', self.on_status, 10)
@@ -1209,6 +1210,8 @@ def main_node():
 
         def on_imu(self, msg):
             self.wz, self.wz_at = msg.angular_velocity.z, time.monotonic()
+            self.wz_sum += msg.angular_velocity.z
+            self.wz_n += 1
 
         def on_status(self, msg):
             try:
@@ -1250,6 +1253,11 @@ def main_node():
             pose, age, src, amcl_age = self.pose(now_s)
             std_xy, std_yaw = self.std if src == 'amcl+odom' else (None, None)
             wz = self.wz if self.wz_at is not None and mono - self.wz_at < p.yaw_rate_ttl_s else None
+            # 20 Dec: the MEAN of the gyro samples since the last tick (100 Hz IMU, 20 Hz tick), not the newest
+            # sample alone: 20 Dec bags, 2-10 Hz gyro vibration aliased into the MPC's steering
+            if wz is not None and self.wz_n > 0:
+                wz = self.wz_sum / self.wz_n
+            self.wz_sum, self.wz_n = 0.0, 0
             r = self.tr.step(pose, v, mono, pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age,
                              mux_mode=mux_mode, mux_fresh=fresh, yaw_rate=wz)
             self.tr.log_events(r['reason'], self.get_logger().warn)
