@@ -219,11 +219,13 @@ def next_args(summ, rec_delay, rec_tau, go):
     v = summ.get('v_max') or 0.0
     args = "-p mpc_delay_s:=%.2f -p mpc_tau_s:=%.2f" % (rec_delay, rec_tau)
     if ctrl == 'mpc_shadow':
-        return ("SESSION_PP_ARGS='-p controller:=mpc %s' tools/real_car_tests/session.sh race 1.0   (MPC-2)" % args)
-    nxt = {1.0: '1.5 --profile   (MPC-3)', 1.5: '2.0 --profile   (MPC-4; PP-4 at 2.0 --profile the same day)'}
+        return ("SESSION_PP_ARGS='-p controller:=mpc %s' tools/real_car_tests/session.sh race 1.0 <map_dir>   (MPC-2)" % args)
+    nxt = {1.0: '1.5 <map_dir> --profile   (MPC-3; PP-3 at 1.5 the same day)',
+           1.5: '2.0 <map_dir> --profile   (MPC-4; PP-4 at 2.0 --profile the same day)'}
     step = next((s for k, s in sorted(nxt.items()) if v <= k + 0.1), None)
     if step is None:
-        return 'done: 2.0 m/s passed. Above 2.0 needs the mux ceiling raised (team decision, not this test)'
+        return ('done: 2.0 m/s passed. 2.5 / 3.0 are allowed by the stack since 17 Dec (V1-V5, 15 A brake gate): '
+                'a team decision, one step at a time, each after its PP baseline')
     return "SESSION_PP_ARGS='-p controller:=mpc %s' tools/real_car_tests/session.sh race %s" % (args, step)
 
 
@@ -342,7 +344,7 @@ def self_test():
     # an MPC run: GO to the next speed only without stops, XTE max <= 0.30 and RMS not worse than PP
     m = dict(s, controller='mpc', v_max=1.02, xte_max=0.12, xte_rms=0.05, stop_ticks={})
     assert verdict(m, d, dict(xte_rms=0.08))[0]
-    assert '1.5 --profile' in next_args(m, d, tau, True)
+    assert '1.5 <map_dir> --profile' in next_args(m, d, tau, True)
     assert not verdict(dict(m, xte_max=0.35), d)[0] and not verdict(m, d, dict(xte_rms=0.04))[0]
     assert not verdict(dict(m, stop_ticks=dict(XTE_TOO_LARGE=3)), d)[0]
     assert '2.0 --profile' in next_args(dict(m, v_max=1.5), d, tau, True)
