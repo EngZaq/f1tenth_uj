@@ -39,6 +39,10 @@
 #   line only where it is infeasible); SESSION_LINE_METHOD=fit = the 11-16 Dec line (minimal move of the driven lap).
 #   The method used, a centre-line failure (then fit from the lap) and every narrow lane (< 0.45 m) are printed.
 #   Prints the time of every step and the total.
+#   21 Dec (A): step 4 passes race_path --fit-solver ${SESSION_FIT_SOLVER:-bvls_sparse} (bvls = the 11 Dec dense solve, which
+#   ran > 25 min on the 20 Dec map; bvls_sparse = the same algorithm on the sparse normal equations, same line within
+#   1 cm on the 12 / 16 / 17k / 20 Dec maps). race_path stops a line step longer than SESSION_LINE_TIMEOUT_S (default
+#   180 s, 0 = no limit) and falls back to --method fit from the driven lap: shown here in capitals (LINE TIMEOUT).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
@@ -53,6 +57,23 @@ line_method() {   # 17 Dec (R7): SESSION_LINE_METHOD -> race_path --method (defa
     esac
 }
 SPECK_CELLS=8
+fit_solver() {   # 21 Dec (A): SESSION_FIT_SOLVER -> race_path --fit-solver (default bvls_sparse)
+    case "${SESSION_FIT_SOLVER:-bvls_sparse}" in
+        bvls|bvls_sparse|trf|trf_lsmr) echo "${SESSION_FIT_SOLVER:-bvls_sparse}" ;;
+        *) echo "SESSION_FIT_SOLVER must be bvls_sparse, bvls, trf or trf_lsmr, got '${SESSION_FIT_SOLVER}'" >&2; return 1 ;;
+    esac
+}
+line_timeout_report() {   # 21 Dec (A3): path json -> prints the LINE TIMEOUT record in capitals (nothing when none)
+    python3 - "$1" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+t = j.get('line_timeout')
+if t:
+    print('\033[31;1mLINE TIMEOUT: STEP %r (METHOD %s) RAN LONGER THAN %.0f S (SESSION_LINE_TIMEOUT_S) AND WAS STOPPED. '
+          'THE LINE IS METHOD FIT FROM THE DRIVEN LAP (%s).\033[0m' % (t.get('step'), str(t.get('method')).upper(),
+                                                                         float(t.get('timeout_s') or 0), j.get('method')))
+PY
+}
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8"
 
 infeasible_report() {   # path json -> 0 feasible; else print INFEASIBLE (worst side, s, % of the lock) and return 1
@@ -187,7 +208,16 @@ PY
     [ "$(SESSION_LINE_METHOD= line_method)" = centerline ] && [ "$(SESSION_LINE_METHOD=fit line_method)" = fit ] \
         && ! SESSION_LINE_METHOD=push line_method 2>/dev/null >/dev/null || { echo "FAIL line_method"; fail=1; }
     [ "$(unset SESSION_LINE_METHOD; line_method)" = centerline ] || { echo "FAIL line_method unset"; fail=1; }
+    # 21 Dec (A): fit solver default bvls_sparse, bvls by switch, anything else refused; a line timeout in the json is
+    # printed in capitals, none -> nothing printed
+    [ "$(unset SESSION_FIT_SOLVER; fit_solver)" = bvls_sparse ] && [ "$(SESSION_FIT_SOLVER=bvls fit_solver)" = bvls ] \
+        && ! SESSION_FIT_SOLVER=lstsq fit_solver 2>/dev/null >/dev/null || { echo "FAIL fit_solver"; fail=1; }
+    echo '{"method": "fit (fallback: centerline+fit (fit_path from the centre line) timed out after 180 s)", "line_timeout": {"step": "centerline+fit (fit_path from the centre line)", "method": "centerline", "timeout_s": 180.0}}' > "$td/to.json"
+    out=$(line_timeout_report "$td/to.json")
+    [[ "$out" == *"LINE TIMEOUT: STEP 'centerline+fit (fit_path from the centre line)' (METHOD CENTERLINE) RAN LONGER THAN 180 S"* ]] || { echo "FAIL line timeout text: $out"; fail=1; }
+    [ -z "$(line_timeout_report "$td/ok.json")" ] || { echo "FAIL line timeout printed without one"; fail=1; }
     rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh 21 Dec (A): race_path --fit-solver bvls_sparse by default (SESSION_FIT_SOLVER=bvls = the 11 Dec solve, other values refused); a line timeout (SESSION_LINE_TIMEOUT_S) is printed in capitals with the step."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (R7): racing line --method centerline by default, SESSION_LINE_METHOD=fit = the 11 Dec line, other values refused."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec: lap closure from the SLAM trajectory (find_lap from the start mark): 0.10 m off passes, 0.45 m off and no return refused (limit $MAP_CLOSE_MAX_M m, SESSION_MAP_FORCE=1 overrides)."
     [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
@@ -339,10 +369,14 @@ fi
 # 4. racing line
 step "4. racing line"
 method=$(line_method) || exit 2
+solver=$(fit_solver) || exit 2
 echo "line method: $method (SESSION_LINE_METHOD=${SESSION_LINE_METHOD:-<unset> = centerline}; fit = the 11-16 Dec line)"
-echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M --method $method"
+echo "fit solver: $solver (SESSION_FIT_SOLVER=${SESSION_FIT_SOLVER:-<unset> = bvls_sparse}); line time budget: ${SESSION_LINE_TIMEOUT_S:-180} s (SESSION_LINE_TIMEOUT_S, 0 = none)"
+echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M --method $method --fit-solver $solver"
 python3 "$HERE/race_path.py" "$FINAL/clean/map_clean.yaml" "$RUN_DIR" --out "$FINAL/path" --tag "$tag" \
-    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" > "$OUT/race_path.log" 2>&1 || { tail -20 "$OUT/race_path.log"; exit 1; }
+    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" --fit-solver "$solver" > "$OUT/race_path.log" 2>&1 \
+    || { grep -a '^LINE ' "$OUT/race_path.log"; tail -20 "$OUT/race_path.log"; exit 1; }
+line_timeout_report "$FINAL/path/path_$tag.json"
 python3 - "$FINAL/path/path_$tag.json" "$CLEAR_FLAG_M" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1]))
