@@ -63,6 +63,71 @@ DEGENERACY_MAX_AGE_S = 0.3  # scan verdict older than this: not degenerate (scan
 TOPICS = dict(vesc='/ekf_shadow/in/vesc', vesc_dw='/ekf_shadow/in/vesc_dw', imu='/ekf_shadow/in/imu',
               rf2o='/ekf_shadow/in/rf2o')
 
+# 20 Dec (opt-in, default OFF = output unchanged): gyro scale + live yaw-bias tracking.
+# 10-turn hand test 20 Dec: left 3589.5 deg, right -3590.9 deg -> the gyro reads 0.27 % low -> scale 1.0027.
+# The leftover bias after the start-up still calibration changed by ~0.0005 rad/s within minutes (~1.7 deg / 60 s
+# lap), so it is re-measured at EVERY standstill (ZUPT: ERPM 0 and gyro quiet for 1 s), e.g. right before driving
+# off, so the stack need not be restarted before a lap. RF2O-based tracking while moving was tried and dropped:
+# with RF2O yaw noise (R_RF_WZ 1.2e-2) a 20 s filter has ~0.004 rad/s noise, worse than the bias it would remove.
+# Enable: env EKF_GYRO_SCALE=1.0027 EKF_BIAS_TRACK=1 (or -p gyro_scale / -p bias_track:=true).
+BIAS_CLAMP = 0.002          # rad/s, max tracked change from the start-up calibration
+ZUPT_SAMPLES = 100          # 1 s at 100 Hz
+ZUPT_MAX_MEAN = 0.005       # rad/s (0.3 deg/s): a larger 'still' mean = really turning, ignored
+
+
+class GyroBias:
+    """Extra yaw-rate bias (rad/s) on top of the start-up calibration. out = scale * (w0 - off)."""
+    def __init__(self, scale=1.0, track=False):
+        self.scale, self.track, self.off = float(scale), bool(track), 0.0
+        self.still, self.n_zupt = [], 0
+
+    def out(self, w0):
+        return self.scale * (w0 - self.off)
+
+    def on_gyro(self, w0, standstill):
+        if not self.track:
+            return
+        if not standstill:
+            self.still = []
+            return
+        self.still.append(w0)
+        if len(self.still) >= ZUPT_SAMPLES:
+            m = statistics.mean(self.still)
+            # also |mean| small: ERPM reads 0 while still rolling (sensorless), e.g. coasting through a turn
+            if statistics.pstdev(self.still) <= GYRO_STILL_STD and abs(m) <= ZUPT_MAX_MEAN:
+                self.set(0.5 * self.off + 0.5 * m)
+                self.n_zupt += 1
+            self.still = []
+
+    def set(self, v):
+        self.off = max(-BIAS_CLAMP, min(BIAS_CLAMP, v))
+
+
+def gyro_bias_test():
+    import random
+    g = GyroBias()
+    assert g.out(0.123) == 0.123                                   # default: unchanged
+    g.on_gyro(0.1, True)
+    assert g.off == 0.0 and g.out(0.123) == 0.123
+    assert abs(GyroBias(1.0027).out(1.0) - 1.0027) < 1e-12        # scale applied
+    z = GyroBias(1.0, True)                                        # ZUPT recovers a still bias
+    for _ in range(ZUPT_SAMPLES * 8):
+        z.on_gyro(0.0008 + random.gauss(0, 0.0005), True)
+    assert abs(z.off - 0.0008) < 0.0002, z.off
+    z.on_gyro(0.5, False)                                          # moving: no update, buffer reset
+    assert z.still == []
+    st = GyroBias(1.0, True)                                       # shaking at standstill: no update
+    for k in range(ZUPT_SAMPLES):
+        st.on_gyro(0.05 * (-1) ** k, True)
+    assert st.off == 0.0
+    tu = GyroBias(1.0, True)                                       # ERPM 0 but coasting in a turn: no update
+    for _ in range(ZUPT_SAMPLES):
+        tu.on_gyro(0.3, True)
+    assert tu.off == 0.0
+    c = GyroBias(1.0, True)                                        # clamp
+    c.set(0.01)
+    assert c.off == BIAS_CLAMP
+
 
 def gain_from_params():
     return float(vp.get(vp.load(), 'drivetrain.speed_to_erpm_gain'))
@@ -262,6 +327,8 @@ def rf2o_msg(src, degenerate=False, stamp=None):
 
 
 def self_test():
+    gyro_bias_test()
+    print('PASS: 20 Dec gyro_scale / bias_track: default unchanged, scale, ZUPT, clamp.')
     assert abs(vesc_vx(4207.0, 8414.0) - 0.5) < 1e-12
     assert brake_active('{"phase":"STOP_BRAKE","out":"brake"}') and not brake_active('{"phase":"DRIVE"}')
     assert not brake_active('garbage') and not brake_active('{"phase":"RELEASED"}')
@@ -413,6 +480,16 @@ def main():
             if not args.no_rf2o:
                 self.create_subscription(Odometry, '/odom_rf2o', self.on_rf2o, qos_profile_sensor_data)
             self.t_start = self.get_clock().now()
+            sc = float(os.environ.get('EKF_GYRO_SCALE') or self.declare_parameter('gyro_scale', 1.0).value)
+            tr = (os.environ.get('EKF_BIAS_TRACK', '').strip().lower() in ('1', 'true', 'yes')
+                  or bool(self.declare_parameter('bias_track', False).value))
+            if not (0.95 <= sc <= 1.05):
+                raise RuntimeError('gyro_scale %.4f outside 0.95..1.05' % sc)
+            self.gb, self.erpm = GyroBias(sc, tr), None
+            if sc != 1.0 or tr:
+                self.get_logger().warning('20 Dec GYRO: scale %.4f, bias_track %s (ZUPT at every standstill, clamp '
+                                          '+-%.4f rad/s)' % (sc, 'ON' if tr else 'off', BIAS_CLAMP))
+                self.create_timer(10.0, self.report_bias)
             self.create_timer(5.0, self.check_status)
             self.fresh = Rf2oFreshness()
             self.degeneracy_mode = bool(self.declare_parameter('degeneracy_mode', False).value) or args.degeneracy_mode
@@ -451,6 +528,7 @@ def main():
 
         @guarded
         def on_core(self, m):
+            self.erpm = m.state.speed
             for key, dw in (('vesc', False), ('vesc_dw', True)):
                 self.pub[key].publish(vesc_msg(m.header.stamp, m.state.speed, self.braking, gain, dw))
 
@@ -470,7 +548,12 @@ def main():
                                                   'the car still; retrying.' % math.degrees((r or {}).get('gyro_std', 0.0)))
                         self.calib = StillCalib()
                 return
-            self.pub['imu'].publish(imu_msg(m.header.stamp, (g.x, g.y, g.z), (a.x, a.y, a.z), self.cal))
+            o = imu_msg(m.header.stamp, (g.x, g.y, g.z), (a.x, a.y, a.z), self.cal)
+            if self.gb.scale != 1.0 or self.gb.track:
+                w0 = o.angular_velocity.z
+                self.gb.on_gyro(w0, self.erpm is not None and self.erpm == 0)
+                o.angular_velocity.z = self.gb.out(w0)
+            self.pub['imu'].publish(o)
 
         @guarded
         def on_scan(self, m):
@@ -492,6 +575,11 @@ def main():
                 self.deg_counts[1] += int(deg)
             self.pub['rf2o'].publish(rf2o_msg(m, deg, None if self.rf2o_stamp == 'source'
                                               else self.get_clock().now().to_msg()))
+
+        @guarded
+        def report_bias(self):
+            self.get_logger().info('GYRO bias_track: extra bias %+.5f rad/s (%d standstill updates), scale %.4f'
+                                   % (self.gb.off, self.gb.n_zupt, self.gb.scale))
 
         def now_s(self):
             return self.get_clock().now().nanoseconds * 1e-9
