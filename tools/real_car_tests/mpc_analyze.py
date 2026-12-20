@@ -27,7 +27,10 @@ import tempfile
 import time
 from pathlib import Path
 
-import numpy as np
+import os
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):   # as pure_pursuit_driver.py (20 Dec)
+    os.environ.setdefault(_v, '1')
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -303,7 +306,7 @@ def bench(n=400):
             k = (i * 3) % path['n']
             tr.step((path['x'][k], path['y'][k] + 0.03, path['yaw'][k]), 1.5, i * 0.05, yaw_rate=0.3)
         res[c] = (time.perf_counter() - t0) / n * 1e3
-    ok = res['mpc'] < 10.0
+    ok = res["mpc"] < 10.0
     print('per tick: PP %.2f ms, MPC %.2f ms -> %s (MPC must stay < 10 ms at 20 Hz; the Jetson also runs the '
           'rest of the stack)' % (res['pp'], res['mpc'], 'PASS' if ok else 'FAIL: tell Zaid'))
     return ok

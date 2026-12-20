@@ -237,6 +237,15 @@ class MPC:
 
     def _qp_box(self, H, g, u0, lo, hi, iters=80):
         """min 1/2 u'Hu + g'u, lo <= u <= hi: projected gradient, then a Newton polish on the free set."""
+        # 20 Dec: fast path. H is positive definite, so when the unconstrained optimum is inside the box it IS the
+        # solution (the projected-gradient + Newton polish below converge to the same point): one solve instead of up
+        # to 80 projected-gradient steps. Jetson under the full stack: 14.7 ms per tick before this.
+        try:
+            uc = np.linalg.solve(H, -g)
+            if np.all(uc >= lo) and np.all(uc <= hi):
+                return uc
+        except np.linalg.LinAlgError:
+            pass
         u = u0.copy()
         L = np.linalg.eigvalsh(H)[-1]
         for _ in range(iters):

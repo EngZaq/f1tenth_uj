@@ -60,14 +60,20 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
+import os
+# 20 Dec: numpy's BLAS with one thread. The MPC does many small (24 x 24) matrix operations per tick; a multithreaded
+# OpenBLAS spins its worker threads against the rest of the stack on the Jetson. Set before numpy is imported; an
+# explicit value in the environment wins.
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import params as vp  # noqa: E402
 import mpc_core  # noqa: E402  (controller mpc; vendored from f1tenth_uj_sim, see MPC_CORE_SOURCE)
 
-MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 373bba28956a'
+MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 30d2804e83d8'
 
 SPEED_CEILING = 3.0      # = mux MAX_SPEED_CEILING (17 Dec: 3.0 for race 2.5 / 3.0 --profile; 13 Dec 2.0; was 1.5); the mux cap is the limit
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING

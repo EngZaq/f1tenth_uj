@@ -48,6 +48,12 @@ else
 fi
 
 if [ "${1:-}" = --live ]; then
+    # 20 Dec: the same ROS environment as session.sh (env_up): without it, a fresh SSH terminal is on another DDS
+    # domain and sees none of the stack's topics
+    set +u
+    source /opt/ros/humble/setup.bash && source install/setup.bash \
+        && { [ "${SESSION_NO_ENV:-0}" = 1 ] || source tools/real_car_tests/local_env.sh; }
+    set -u
     for t in /ekf_shadow/in/imu /odom_vesc_observe /scan /control/status; do
         r=$(timeout 6 ros2 topic hz "$t" 2>/dev/null | awk '/average rate/ {print $3}' | tail -1)
         if [ -n "$r" ]; then ok "$t ${r} Hz"; else bad "$t: no messages in 6 s (is the stack up? session.sh race ...)"; fi
