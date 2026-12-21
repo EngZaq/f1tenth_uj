@@ -572,9 +572,13 @@ def main_node():
             self.bd = build(q, P['x'], P['y'], closed=True)
             self.map_sha = map_sha12(q['map_yaml'])
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
-            self.tfl = TransformListener(self.tfb, self)
+            # 21 Dec S1: TF on its own thread. With the TF callbacks on the node's own executor, a slow tick (planner
+            # + FTG, the node started with nice 10 beside AMCL and MPC) left the TF buffer behind: odom->base_link up
+            # to 3.4 s old in the node while the bag shows it at 30 Hz, 11 ms late (PP's pose age p95 0.037 s).
+            self.tfl = TransformListener(self.tfb, self, spin_thread=True)
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
             self.amcl_pending, self.amcl_age_of = None, AmclAge()
+            self.tick_at = None
             self.v, self.v_at, self.mux, self.mux_at = None, None, None, None
             self.scan, self.scan_pose, self.scan_t = None, None, None
             self.state, self.mv_action = None, None
@@ -673,6 +677,8 @@ def main_node():
             q = self.q
             self.apply_amcl()
             mono = time.monotonic()
+            tick_gap = None if self.tick_at is None else mono - self.tick_at
+            self.tick_at = mono
             now_s = self.get_clock().now().nanoseconds * 1e-9
             mux_mode = (self.mux or {}).get('mode')
             fresh = self.mux_at is not None and mono - self.mux_at < q['status_ttl_s']
@@ -706,7 +712,9 @@ def main_node():
                       map_sha12=self.map_sha,
                       pose_source=src, pose_age_s=None if age is None else round(age, 3), mux_mode=mux_mode,
                       mux_fresh=fresh, v_meas=round(v, 3), amcl_age_eff_s=None if amcl_age is None else round(amcl_age, 3),
-                      amcl_pending=self.amcl_pending is not None, std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(q))
+                      amcl_pending=self.amcl_pending is not None,
+                      tick_ms=round(1000.0 * (time.monotonic() - mono), 1),
+                      tick_gap_s=None if tick_gap is None else round(tick_gap, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(q))
             self.st_pub.publish(String(data=json.dumps(st, default=str)))
 
     rclpy.init()
