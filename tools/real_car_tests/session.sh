@@ -64,6 +64,9 @@ TMUX_SESSION=car
 CFG="$REPO/config/real_car"
 PREFIX="cd $REPO && source /opt/ros/humble/setup.bash && source install/setup.bash && source tools/real_car_tests/local_env.sh"
 DRY="${SESSION_DRY_RUN:-0}"
+# 22 Dec (C): every SESSION_* variable set in the environment, taken before any default below (RUNNING banner);
+# SESSION_MANAGER is the desktop's X session manager, not ours
+SESSION_ENV_SET="$(env | grep -E '^SESSION_[A-Za-z0-9_]*=' | grep -v '^SESSION_MANAGER=' | sort)"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 CAR_HOST=ftenth-desktop
@@ -166,6 +169,64 @@ guard_switches() {   # speed phase(map|race) -> the launch arguments of SESSION_
 }
 guard_say() {   # speed phase -> one printed line
     say "[guard] SESSION_GUARD_LENGTH=$SESSION_GUARD_LENGTH SESSION_GUARD_PATH=$SESSION_GUARD_PATH -> mux:$(guard_switches "$1" "$2")$( [ "$SESSION_GUARD_LENGTH" = fixed ] && echo ' (none: fixed 0.80 m / speed-dependent, arc = today)')$( [ "$SESSION_GUARD_PATH" = plan ] && [ "$2" != race ] && echo ' (map phase: no PP plan, arc)')"
+}
+# 22 Dec (C): RUNNING banner, one bold line right before the stack starts (map / race / brake), then "set: SESSION_X=..."
+# for every SESSION_* of the environment. The guard length comes from the mux's own functions (physical_path_guard:
+# brake_table_length on config/real_car/brake_table.yaml, or the fixed / speed-dependent travel with the phase's decel).
+guard_len() {   # speed -> the AUTO guard length at that speed, metres (2 decimals, * = extrapolated), "?" if unreadable
+    local v="$1" dec
+    dec=$(auto_guard_decel "$v") || dec=1.0
+    python3 - "$SESSION_GUARD_LENGTH" "$v" "$(auto_brake_a "$v")" "$(auto_guard "$v")" "$dec" \
+        "$HERE/../../config/real_car/brake_table.yaml" "$HERE/../../src/f1tenth_bringup/scripts" <<'PY' 2>/dev/null || echo "?"
+import sys
+mode, v, a, sd, dec, yml, scripts = sys.argv[1:]
+sys.path.insert(0, scripts)
+import physical_path_guard as pg
+v = float(v)
+if mode == 'brake_table':
+    L = pg.brake_table_length(pg.load_brake_table(yml), float(a), v, v)
+    print('%.2f%s' % (L['length_m'], '*' if L['extrapolated'] else ''))
+elif sd == 'true':
+    print('%.2f' % pg.speed_dependent_travel(v, decel_mps2=float(dec)))
+else:
+    print('%.2f' % pg.LOOKAHEAD_TRAVEL_M)
+PY
+}
+last_param() {   # name "args" default -> the value of the last "name:=value" in args (later -p wins), else default
+    local v
+    v=$(printf '%s\n' "$2" | grep -oE "(^|[[:space:]])$1:=[^[:space:]]+" | tail -1 | sed "s/.*$1:=//")
+    echo "${v:-$3}"
+}
+running_banner() {   # phase speed [profile] [map_dir] [path_csv] -> the RUNNING line + the set: lines
+    local ph="$1" v="$2" prof="${3:-}" md="${4:-}" path="${5:-}" drv steer guard mapl="-" line="-" m rd=pure_pursuit
+    # SESSION_RACE_DRIVER only where this session.sh has the behaviour driver (ahmad/behavior*: behavior_cmd); on a
+    # branch without it a leftover export must not print "behavior" while Pure Pursuit runs
+    declare -F behavior_cmd >/dev/null && rd="${SESSION_RACE_DRIVER:-pure_pursuit}"
+    case "$ph" in
+        map) m=$(last_param mode "-p mode:=wall ${SESSION_DRIVER_ARGS:-}" wall)
+             case "$m" in wall) drv="wall follower" ;; ftg) drv=FTG ;; *) drv="reactive mode $m" ;; esac
+             steer="-" ;;
+        race) drv="$rd"
+              if [ "$drv" = pure_pursuit ]; then
+                  [ "$SESSION_PP_IMPL" = cpp ] && drv="pure_pursuit (C++)"
+                  case "$(last_param controller "${SESSION_PP_ARGS:-}" pp)" in
+                      mpc) steer=MPC ;; mpc_shadow) steer="PP (MPC in shadow)" ;; *) steer=PP ;; esac
+              else
+                  steer="$drv (own)"
+              fi
+              mapl="${md%/}"; [ "$(basename "$mapl")" = final ] && mapl="$(basename "$(dirname "$mapl")")/final" || mapl=$(basename "$mapl")
+              line=$(basename "${path:--}") ;;
+        brake) drv="PS4 teleop (run_test.py teleop_ps4)"; steer="-" ;;
+    esac
+    if [ "$ph" = brake ]; then
+        guard="- (teleop brake test: the mux front gates only WARN)"
+    else
+        local src="$SESSION_GUARD_PATH"
+        [ "$src" = plan ] && { [ "$ph" != race ] || [ "$rd" != pure_pursuit ]; } && src="arc (plan: Pure Pursuit race only)"
+        guard="$SESSION_GUARD_LENGTH / $src ($v m/s -> $(guard_len "$v") m)"
+    fi
+    say "RUNNING: $ph $v${prof:+ --profile} | driver $drv | steering $steer | guard $guard | map $mapl | line $line | host ${SESSION_HOSTNAME:-$(hostname 2>/dev/null)}"
+    if [ -n "$SESSION_ENV_SET" ]; then printf '%s\n' "$SESSION_ENV_SET" | sed 's/^/set: /'; else echo "set: (no SESSION_* in the environment: every default)"; fi
 }
 check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_EKF_INPUTS" in python|cpp) ;; *) die "SESSION_EKF_INPUTS must be python or cpp, got '$SESSION_EKF_INPUTS'" ;; esac
@@ -580,6 +641,7 @@ phase_map() {
     say "MAP phase $v m/s: car ON THE TAPED FOOTPRINT before this (the map origin = the footprint). Car still 3 s after the launch."
     say "mapping speed 0.5 m/s (17 Dec M: 16 Dec map at 1.0 drifted, SLAM lap-end 1.47 m; at 0.5 it closed in 0.08 m; build_map.sh refuses a lap-end error > 0.30 m)$( [ "$v" = 0.5 ] || echo ": THIS RUN IS AT $v m/s")"
     guard_say "$v" map
+    running_banner map "$v"
     start launch "$(auto_launch_cmd "$v")$(guard_switches "$v" map)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no driver started. Fix, then session.sh stop / session.sh map $v"; return 1; }
     start joy "$JOY_CMD"
@@ -629,6 +691,7 @@ phase_race() {
     echo "No live SLAM in the race (slam:=false): /map = the saved map from map_republisher, AMCL on the same file."
     guard_say "$v" race
     pp_say
+    running_banner race "$v" "$prof" "$md" "$path"
     start launch "$(auto_launch_cmd "$v" noslam $prof)$(guard_switches "$v" race)$(stack_switches)"
     after_launch || { echo "preflight FAILED: no AMCL / PP started. Fix, then session.sh stop / session.sh race $v"; return 1; }
     start map_pub "$(map_pub_cmd "$map")"
@@ -710,6 +773,7 @@ phase_brake() {
     find_ps4_hidraw
     clock_policy
     begin_phase "brake_v${v}_${a}A"
+    running_banner brake "$v"
     start launch "$(brake_launch_cmd "$v" "$a")$(stack_switches)"
     after_launch || { echo "preflight FAILED. Fix, then session.sh stop / session.sh brake $v $a"; return 1; }
     if [ "$DRY" != 1 ]; then
@@ -1135,6 +1199,26 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( SESSION_GUARD_LENGTH=fixed; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=fixed"*"(none: fixed"* && "$out" != *guard_length_mode* ]] || { echo "FAIL race dry run guard fixed"; fail=1; }
     # 22 Dec B: the default in a fresh process with no SESSION_GUARD_* in the environment (map 0.5 dry run)
     out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" map 0.5 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=arc"* && "$out" == *"[launch]"*"guard_speed_dependent:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs:=python"* ]] || { echo "FAIL 22 Dec default guard brake_table (fresh process): $out"; fail=1; }
+    # 22 Dec (C): the RUNNING banner of the three B3 dry runs (no SESSION_* in the environment), bold, right before
+    # [launch]; with SESSION_* set: MPC / FTG / plan / fixed and one "set:" line per variable
+    local cf=0 rb=$'\033[1mRUNNING: '
+    out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 )
+    [[ "$out" == *"${rb}race 1.0 | driver pure_pursuit | steering PP | guard brake_table / arc (1.0 m/s -> 0.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner race 1.0: $out"; cf=1; }
+    out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 3.0 "$md" --profile 2>&1 )
+    [[ "$out" == *"${rb}race 3.0 --profile | driver pure_pursuit | steering PP | guard brake_table / arc (3.0 m/s -> 1.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"* ]] || { echo "FAIL C banner race 3.0: $out"; cf=1; }
+    out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_map 0.5 2>&1 )
+    [[ "$out" == *"${rb}map 0.5 | driver wall follower | steering - | guard brake_table / arc (0.5 m/s -> 0.20 m) | map - | line - | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner map 0.5: $out"; cf=1; }
+    out=$( SESSION_ENV_SET=$'SESSION_GUARD_PATH=plan\nSESSION_PP_ARGS=-p controller:=mpc'; SESSION_GUARD_PATH=plan SESSION_PP_ARGS='-p controller:=mpc'; SESSION_HOSTNAME=x; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 2.0 "$md" --profile 2>&1 )
+    [[ "$out" == *"${rb}race 2.0 --profile | driver pure_pursuit | steering MPC | guard brake_table / plan (2.0 m/s -> 0.85 m) |"*$'\n'"set: SESSION_GUARD_PATH=plan"$'\n'"set: SESSION_PP_ARGS=-p controller:=mpc"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner MPC / plan / set lines: $out"; cf=1; }
+    out=$( SESSION_ENV_SET=x; SESSION_GUARD_LENGTH=fixed SESSION_DRIVER_ARGS='-p mode:=ftg'; DRY=1; EVID="$t"; phase_map 1.0 2>&1 )
+    [[ "$out" == *"${rb}map 1.0 | driver FTG | steering - | guard fixed / arc (1.0 m/s -> 0.80 m) |"* ]] || { echo "FAIL C banner FTG / fixed: $out"; cf=1; }
+    [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 2.0)" = 1.26 ] && [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 1.5)" = 1.42 ] && [ "$(guard_len 2.5)" = 1.10 ] || { echo "FAIL C guard_len"; cf=1; }
+    [ "$(last_param controller '-p controller:=mpc -p x:=1 -p controller:=mpc_shadow' pp)" = mpc_shadow ] && [ "$(last_param controller '-p xcontroller:=mpc' pp)" = pp ] || { echo "FAIL C last_param"; cf=1; }
+    out=$( SESSION_ENV_SET=x; DRY=1; EVID="$t"; phase_brake 1.0 5 2>&1 ); [[ "$out" == *"${rb}brake 1.0 | driver PS4 teleop"*"| guard - (teleop"* ]] || { echo "FAIL C banner brake: $out"; cf=1; }
+    out=$( SESSION_RACE_DRIVER=behavior; behavior_cmd() { :; }; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver behavior | steering behavior (own)"* ]] || { echo "FAIL C banner behavior: $out"; cf=1; }
+    out=$( SESSION_RACE_DRIVER=behavior; unset -f behavior_cmd; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver pure_pursuit | steering PP"* ]] || { echo "FAIL C banner leftover SESSION_RACE_DRIVER without the behaviour driver: $out"; cf=1; }
+    [ $cf = 0 ] && echo "PASS: session.sh 22 Dec (C): RUNNING banner (bold, right before [launch]) for race 1.0 / race 3.0 --profile / map 0.5 with no SESSION_* set (guard brake_table / arc 0.50 / 1.50 / 0.20 m), MPC + plan + one set: line per variable, FTG + fixed (0.80 m), brake (teleop), behavior only where session.sh has it (a leftover SESSION_RACE_DRIVER elsewhere prints pure_pursuit); guard_len = physical_path_guard (fixed 1.5: 1.42 (1.425), 2.0: 1.26; brake_table 2.5: 1.10)."
+    [ $cf = 0 ] || fail=1
     # 17 Dec (J): judge refuses while a supervisor / runner / bag recorder / the phase runs; passes when none does
     bash -c "exec -a 'python3 tools/real_car_tests/auto_supervisor.py --driver pure_pursuit' sleep 30" & local jp=$!
     sleep 0.3
