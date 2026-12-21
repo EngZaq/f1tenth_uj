@@ -179,6 +179,8 @@ check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     [ "$SESSION_GUARD_PATH" = arc ] || [ "$SESSION_GUARD_LENGTH" = brake_table ] || die "SESSION_GUARD_PATH=plan needs SESSION_GUARD_LENGTH=brake_table"
     # 20 Dec: the MPC (controller:=mpc / mpc_shadow) lives only in the Python driver; the C++ port has no such parameter
     case "${SESSION_PP_ARGS:-}" in *controller:=mpc*) [ "$SESSION_PP_IMPL" = python ] || die "controller:=mpc / mpc_shadow needs SESSION_PP_IMPL=python (the C++ port has no MPC)" ;; esac
+    # 21 Dec: the reactive box speed (box_speed:=shadow / on) lives only in the Python driver too
+    case "${SESSION_PP_ARGS:-}" in *box_speed:=*) [ "$SESSION_PP_IMPL" = python ] || die "box_speed needs SESSION_PP_IMPL=python (the C++ port has no box speed)" ;; esac
     case "$SESSION_JOY_COALESCE_MS" in ''|*[!0-9]*) die "SESSION_JOY_COALESCE_MS must be an integer 1..20 ms, got '$SESSION_JOY_COALESCE_MS'" ;; esac
     [ "$SESSION_JOY_COALESCE_MS" -ge 1 ] && [ "$SESSION_JOY_COALESCE_MS" -le 20 ] || die "SESSION_JOY_COALESCE_MS must be 1..20 ms (autorepeat 50 Hz = 20 ms), got '$SESSION_JOY_COALESCE_MS'"
 }

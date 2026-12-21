@@ -72,6 +72,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import params as vp  # noqa: E402
 import mpc_core  # noqa: E402  (controller mpc; vendored from f1tenth_uj_sim, see MPC_CORE_SOURCE)
+sys.path.insert(0, str(HERE / 'behavior'))   # 21 Dec: box_speed_core (imported only when box_speed is not off)
 
 MPC_CORE_SOURCE = 'EngZaq/f1tenth_uj_sim ai/ga-racing-line tools/ai_racing_line/mpc_core.py sha256 30d2804e83d8'
 
@@ -90,7 +91,16 @@ DEFAULTS = dict(
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
     controller='pp', mpc_delay_s=0.10, mpc_tau_s=0.12, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08, mpc_r_du=30.0,
     yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0,
+    box_speed='off', box_a_brake_mps2=2.0, box_d_stop_m=0.7, box_range_m=4.0, box_corridor_m=0.30,
+    box_t_react_s=0.15, box_map_yaml='', scan_topic='/scan',
 )
+# 21 Dec (opt-in, default box_speed off = today's driver, unchanged): reactive box speed (behavior/box_speed_core.py).
+#   The LiDAR box detector + map filter of the behaviour planner; a box ON the line (|lateral| - r < box_corridor_m)
+#   within box_range_m caps the speed at sqrt(2 a (gap - d_stop - v t_react)): the car races at the profile speed
+#   while the line is clear and brakes to rest box_d_stop_m before a box. Steering (PP or MPC) is never touched.
+#   box_speed shadow = computed and in the status (box_cap_mps, box_gap_m), not applied. box_a_brake_mps2 must be
+#   at or below the car's measured braking at that speed (box_speed_core self-test: 3 m/s with the car braking
+#   1.5 m/s^2 against a cap of 2.0 reaches the box). box_map_yaml: the race map (map filter); '' = no filter.
 # 16 Dec: yaw_rate_topic = speed_topic -> the yaw rate is that Odometry's twist angular z (the Gym: /ego_racecar/odom;
 #   no Imu topic there); else an Imu topic. mpc_ref_x_m: where the pose is, metres ahead of the centre of mass; -1 =
 #   the car's own value -wheelbase / 2 (base_link = rear axle); the Gym's pose is its centre of mass: 0.
@@ -162,12 +172,24 @@ def validate(p):
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    q['box'] = box_params(q)                                               # 21 Dec
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
     for k in ('speed_profile', 'amcl_age_from_motion_start', 'lookahead_min_from_xte'):
         if not isinstance(q[k], bool):
             raise ValueError('%s must be true or false, got %r' % (k, q[k]))
     return SimpleNamespace(**q)
+
+
+def box_params(q):
+    """21 Dec: DEFAULTS box_* -> box_speed_core.BoxSpeedParams (validated)"""
+    from box_speed_core import BoxSpeedParams, DetectorParams
+    if q['box_speed'] not in ('off', 'shadow', 'on'):
+        raise ValueError('box_speed %r: off, shadow or on' % (q['box_speed'],))
+    rng = float(q['box_range_m'])
+    return BoxSpeedParams(mode=q['box_speed'], a_brake=float(q['box_a_brake_mps2']), d_stop=float(q['box_d_stop_m']),
+                          range_m=rng, corridor_m=float(q['box_corridor_m']), t_react=float(q['box_t_react_s']),
+                          detector=DetectorParams(max_detect_range=rng)).check()
 
 
 def wrap(a):
@@ -293,6 +315,12 @@ class Tracker:
         self.events = {}
         self.moving_since, self.stand_since = None, None
         self.last_steer = 0.0                       # 11 Dec: curvature for steer_delay_s
+        self.box = None                             # 21 Dec: reactive box speed
+        self.box_prev = (None, 0.0)
+        if self.p.box_speed != 'off':
+            from box_speed_core import BoxSpeed
+            from map_core import load_map
+            self.box = BoxSpeed(path, self.p.box, load_map(self.p.box_map_yaml) if self.p.box_map_yaml else None)
         self.mpc = None
         if self.p.controller in ('mpc', 'mpc_shadow'):   # 16 Dec
             p = self.p
@@ -456,6 +484,20 @@ class Tracker:
             self.last_steer = steer
             extra = dict(controller=p.controller, steer_pp=steer_pp, steer_mpc=steer_mpc,
                          mpc_offset_rad=round(self.mpc.bias, 4), yaw_rate=yaw_rate)
+        if self.box is not None:                    # 21 Dec: lowers the speed only; steering untouched
+            vcap, binfo = self.box.cap(k, v, now)
+            binfo['box_speed'] = p.box_speed
+            binfo['box_capped'] = bool(vcap < speed)
+            if p.box_speed == 'on':
+                # pull away gently once the box is gone: the command rises at most a_accel_mps2 (the profile's own
+                # acceleration) from the last one, so 0 -> race speed is a ramp, not a step
+                prev_t, prev_v = self.box_prev
+                if prev_t is not None:
+                    speed = min(speed, prev_v + p.a_accel_mps2 * max(0.0, now - prev_t))
+                speed = min(speed, vcap)
+            extra.update(binfo)
+        if self.box is not None:
+            self.box_prev = (now, speed if (reason is None and active) else 0.0)
         return dict(publish=reason is None, reason=reason, speed=speed if reason is None else 0.0, steer=steer,
                     **extra, xte=xte, heading_err=herr, Ld=Ld, Ld_base=Ld_base, kappa_ahead=kap, target=(tx, ty),
                     v_target=v_target, idx=k, active=active,
@@ -946,11 +988,77 @@ def self_test_20dec_mpc(wheelbase):
     print('PASS 20 Dec MPC defaults (0.10 / 0.12, r_du 30) on the real 20 Dec line, XTE RMS / max m: ' + '; '.join(out))
 
 
+def self_test_21dec_box(wheelbase, verbose=True):
+    """21 Dec box_speed: oval (straights 12 m), box (0.30 m) on the line at x 8; car already at race speed at x 0.
+    on: PP and MPC at 1.0 / 2.0 / 3.0 m/s brake to rest before the box (range 6 m above 2 m/s); steering unchanged;
+    shadow: speed unchanged, cap in the status; off: no box keys; box 0.8 m beside the line: no slow-down."""
+    from box_speed_core import fake_scan
+    P = oval_path(12.0, 1.5)
+    out = []
+
+    def drive(ctrl, vr, mode, box=(8.0, 0.0), rng=4.0, T=8.0, dt=0.05, remove_at=None):
+        tr = Tracker(P, dict(speed_profile=True, v_max_mps=vr, a_lat_mps2=4.0, controller=ctrl, box_speed=mode,
+                             box_range_m=rng, max_xte_m=0.6), wheelbase)
+        tr.active_since = -100.0
+        x, y, th, v, delta, t = 0.0, 0.0, 0.0, vr, 0.0, 0.0
+        gap_min, capped, keys, vmax_seen, dv_max, last_cmd = math.inf, False, set(), 0.0, 0.0, None
+        while t < T:
+            gone = remove_at is not None and t >= remove_at
+            r_, a0, ai = fake_scan((x, y, th), [] if gone else [(box[0], box[1], 0.15)])
+            if tr.box is not None:
+                tr.box.update(r_, a0, ai, 0.02, 30.0, (x, y, th), t)
+            r = tr.step((x, y, th), v, t, pose_age=0.02, yaw_rate=v * math.tan(delta) / wheelbase)
+            keys |= set(k for k in r if k.startswith('box_'))
+            capped |= bool(r.get('box_capped'))
+            vc = r['speed'] if r['publish'] else 0.0
+            if gone and last_cmd is not None:
+                dv_max = max(dv_max, vc - last_cmd)
+            last_cmd = vc
+            v = max(vc, v - 2.4 * dt) if vc < v else min(vc, v + 2.0 * dt)
+            delta = r['steer']
+            for _ in range(5):
+                x += v * math.cos(th) * dt / 5
+                y += v * math.sin(th) * dt / 5
+                th = wrap(th + v * math.tan(delta) / wheelbase * dt / 5)
+            vmax_seen = max(vmax_seen, v)
+            if abs(y - box[1]) < 0.3 and x < box[0]:
+                gap_min = min(gap_min, box[0] - 0.15 - (x + 0.35))
+            t += dt
+        return dict(gap=gap_min, v_end=v, x_end=x, capped=capped, keys=keys, dv_max=dv_max)
+
+    for ctrl in ('pp', 'mpc'):
+        for vr in (1.0, 2.0, 3.0):
+            rng = 4.0 if vr <= 2.0 else 6.0
+            d = drive(ctrl, vr, 'on', rng=rng)
+            out.append((ctrl, vr, rng, d))
+            assert d['v_end'] < 0.05 and 0.3 < d['gap'] < 1.5 and d['x_end'] < 8.0, (ctrl, vr, d)
+    d = drive('mpc', 2.0, 'on', T=14.0, remove_at=7.0)     # stopped, box taken away -> ramps back up
+    assert d['x_end'] > 9.0 and d['dv_max'] <= 0.5 * 0.05 + 1e-6, d
+    d = drive('pp', 2.0, 'shadow', T=3.0)
+    assert d['capped'] and d['x_end'] > 5.0 and 'box_cap_mps' in d['keys'], d     # shadow: computed, not applied
+    d = drive('pp', 2.0, 'off', T=2.0)
+    assert not d['keys'], d
+    d = drive('pp', 2.0, 'on', box=(8.0, 0.8), T=6.0)
+    assert not d['capped'] and d['x_end'] > 9.0, d
+    for bad in (dict(box_speed='fast'), dict(box_speed='on', box_a_brake_mps2=0.0)):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % bad)
+        except ValueError:
+            pass
+    if verbose:
+        for ctrl, vr, rng, d in out:
+            print('  box_speed on, %s %.1f m/s (range %.0f m): rest %.2f m before the box' % (ctrl, vr, rng, d['gap']))
+    print('PASS 21 Dec box_speed (pp and mpc 1-3 m/s stop before a box on the line; shadow logs only; off unchanged; '
+          'box beside the line ignored; box removed -> pulls away at <= a_accel_mps2)')
+
+
 def self_test():
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
     self_test_14dec(wheelbase)
     self_test_16dec_mpc(wheelbase)
     self_test_20dec_mpc(wheelbase)
+    self_test_21dec_box(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))
@@ -1143,7 +1251,7 @@ def main_node():
     from ackermann_msgs.msg import AckermannDriveStamped
     from geometry_msgs.msg import PointStamped, PoseStamped, PoseWithCovarianceStamped
     from nav_msgs.msg import Odometry, Path as PathMsg
-    from sensor_msgs.msg import Imu
+    from sensor_msgs.msg import Imu, LaserScan
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
     from rclpy.node import Node
@@ -1175,7 +1283,12 @@ def main_node():
             self.tr = Tracker(load_path(vals['path_csv']), vals)
             p = self.tr.p
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
-            self.tfl = TransformListener(self.tfb, self)
+            # 21 Dec: with box_speed the TF listener gets its own thread (the scan work must not delay the TF
+            # callbacks: behaviour driver S1, 21 Dec); box_speed off = exactly as before
+            self.tfl = TransformListener(self.tfb, self, spin_thread=p.box_speed != 'off')
+            self.scan = None
+            if p.box_speed != 'off':
+                self.create_subscription(LaserScan, p.scan_topic, self.on_scan, 10)   # as behavior_driver.py
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
             self.amcl_pending = None
             self.v, self.v_at, self.mux, self.mux_at = None, None, None, None
@@ -1231,6 +1344,9 @@ def main_node():
                         'MPC' if p.controller == 'mpc' else 'PP, MPC IN SHADOW (computed, not sent)',
                         MPC_CORE_SOURCE, p.mpc_delay_s, p.mpc_tau_s, p.mpc_horizon_s, p.yaw_rate_topic,
                         p.mpc_offset_max_rad)))
+
+        def on_scan(self, msg):                     # 21 Dec: newest scan only; the work is done in tick()
+            self.scan = msg
 
         def on_amcl(self, msg):
             self.amcl_pending = msg
@@ -1313,6 +1429,9 @@ def main_node():
             if wz is not None and self.wz_n > 0:
                 wz = self.wz_sum / self.wz_n
             self.wz_sum, self.wz_n = 0.0, 0
+            if self.tr.box is not None and self.scan is not None:     # 21 Dec: one scan per tick at most
+                sc, self.scan = self.scan, None
+                self.tr.box.update(sc.ranges, sc.angle_min, sc.angle_increment, sc.range_min, sc.range_max, pose, mono)
             r = self.tr.step(pose, v, mono, pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age,
                              mux_mode=mux_mode, mux_fresh=fresh, yaw_rate=wz)
             self.tr.log_events(r['reason'], self.get_logger().warn)
