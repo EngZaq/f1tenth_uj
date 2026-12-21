@@ -1,22 +1,27 @@
 # brake_table.yaml: the mux guard_length_mode brake_table (physical_path_guard.load_brake_table / brake_table_length)
-# and tools/real_car_tests/guard_compare.py. Default guard stays guard_length_mode fixed (nothing here is used then).
+# and tools/real_car_tests/guard_compare.py. 22 Dec: session.sh SESSION_GUARD_LENGTH default brake_table (this file);
+# SESSION_GUARD_LENGTH=fixed = the mux's own fixed / speed-dependent guard (nothing here is used then).
 #
 # 17 Dec 13:10 (Moatasem's decision): length_is_total: true, the rows give the TOTAL checked length past the bumper:
 #   1.0: 0.50, 1.5: 0.50, 2.0: 0.70, 2.5: 0.80, 3.0: 1.00 m (same at 5 A and 15 A where both are used).
+# 22 Dec (Moatasem): 15 A rows above 1.5 m/s longer: 2.0: 0.85, 2.5: 1.10, 3.0: 1.50 m. 21 Dec 20261221_152557 (PP
+#   3.0, people walking in on the line): the guard fired with the person ~1.05 m ahead (the 1.00 m row) and the car
+#   passed him by ~0.2 m: ~1.25 m trigger -> rest at 3.0; 1.50 = that + 0.25 m. 2.0 / 2.5: Moatasem's values.
+#   1.0 / 1.5 rows (0.50) and d_brake_rows unchanged.
 #   Below 1.0: v^2 scaling from the 1.0 row, minimum 0.20 m. Between rows: linear. Above 3.0: v^2, extrapolated.
 # NOTE (measured, brake command -> rest): 2.0 m/s 15 A 17 Dec 124535: 0.95-1.01 m; 3.0 m/s 15 A 17 Dec 130215:
 #   LiDAR to the wall 1.83-1.91 m, RF2O 1.94-2.01, EKF 1.83-1.84, wheels 0.76-0.77, tape ~0.9 m; 2.5 m/s 12 Dec
-#   121109 RF2O 1.28-1.47. These rows are shorter than those distances above 1.0 m/s.
-# Fixed mode (default): 0.80 / 0.80 / 1.425 / 1.259 / 1.820 / 2.495 m at 0.5 / 1.0 / 1.5 / 2.0 / 2.5 / 3.0 m/s.
+#   121109 RF2O 1.28-1.47. These rows are shorter than those distances above 1.0 m/s (22 Dec: 3.0 now 1.50).
+# Fixed mode (SESSION_GUARD_LENGTH=fixed): 0.80 / 0.80 / 1.425 / 1.259 / 1.820 / 2.495 m at 0.5 / 1.0 / 1.5 / 2.0 / 2.5 / 3.0 m/s.
 length_is_total: true
 rows:
   - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 0.70, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 0.80, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 3.0, length_m: 1.00, source: "Moatasem 17 Dec (total)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 0.85, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 1.10, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 1.50, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
 d_brake_rows:
   - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
   - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}
