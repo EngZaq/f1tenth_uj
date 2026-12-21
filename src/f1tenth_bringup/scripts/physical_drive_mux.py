@@ -705,7 +705,8 @@ def self_test_guard_length():
         with open(total_yaml, 'w') as f:
             f.write('length_is_total: true\nrows:\n' + ''.join(
                 '  - {current_a: %g, speed_mps: %g, length_m: %g}\n' % r for r in (
-                    (5, 1.0, 0.5), (5, 1.5, 0.5), (15, 1.0, 0.5), (15, 1.5, 0.5), (15, 2.0, 0.7), (15, 2.5, 0.8))))
+                    (5, 1.0, 0.5), (5, 1.5, 0.5), (15, 1.0, 0.5), (15, 1.5, 0.5), (15, 2.0, 0.85), (15, 2.5, 1.1),
+                    (15, 3.0, 1.5))))
     assert validate_guard_length('fixed', 'arc', '', 5.0) == ('fixed', 'arc', None)
     for bad in (('fast', 'arc', '', 5), ('fixed', 'map', '', 5), ('fixed', 'plan', table_yaml, 5),
                 ('brake_table', 'arc', '', 5), ('brake_table', 'arc', '/nonexistent.yaml', 5),
@@ -743,8 +744,8 @@ def self_test_guard_length():
     total_want = {}
     for a, v, L, ext in ((5.0, 0.5, 0.20, False), (5.0, 1.0, 0.50, False), (5.0, 1.5, 0.50, False),
                          (5.0, 2.0, 0.50 * (2.0 / 1.5) ** 2, True), (15.0, 0.5, 0.20, False), (15.0, 0.7, 0.245, False),
-                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.50, False), (15.0, 1.75, 0.60, False),
-                         (15.0, 2.0, 0.70, False), (15.0, 2.5, 0.80, False), (15.0, 3.0, 0.80 * 1.44, True)):
+                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.50, False), (15.0, 1.75, 0.675, False),
+                         (15.0, 2.0, 0.85, False), (15.0, 2.5, 1.10, False), (15.0, 3.0, 1.50, False)):   # 22 Dec rows
         kw, st = guard_call('brake_table', 'arc', tt, a, v, 0.0, None, None, True, 2.2)
         assert abs(st['length_m'] - L) < 1e-4 and st['length_extrapolated'] == ext, (a, v, st)
         assert abs(kw['lookahead_travel_m'] - L) < 1e-9, (a, v, kw)
