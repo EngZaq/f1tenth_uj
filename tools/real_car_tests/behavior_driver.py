@@ -55,6 +55,7 @@ sys.path.insert(0, str(VENDOR))
 import pure_pursuit_driver as ppd  # noqa: E402
 import reactive_driver as rd  # noqa: E402
 from behavior_driver_core import BehaviorDriver, BehaviorDriverParams, PoseLimits  # noqa: E402  (vendored)
+from behavior_driver_core import pose_ok as pose_ok_fn  # noqa: E402  (vendored)
 from frenet_core import _build, xy_to_sd  # noqa: E402  (vendored)
 from planner_driver_core import PlanDriver, PlanDriverParams  # noqa: E402  (vendored)
 from map_core import lane_room, load_map  # noqa: E402  (vendored)
@@ -99,6 +100,32 @@ TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_righ
                 'lookahead_gain_s', 'lookahead_min_m', 'lookahead_max_m', 'max_pose_age_s', 'max_xte_m',
                 'max_heading_err_deg', 'max_xy_std_m', 'max_yaw_std_deg', 'max_amcl_age_s', 'publish_hz',
                 'status_ttl_s', 'speed_ttl_s')
+
+
+class AmclAge:
+    """21 Dec (S1 on the car: POSE_STALE / NO_POSE with a healthy AMCL): the age of the AMCL correction the way
+    pure_pursuit_driver counts it (amcl_age_from_motion_start, 10 Dec). AMCL publishes once after the seed and then
+    only after motion, so at standstill its stamp grows old although the pose is still right. The age is counted from
+    the later of the AMCL stamp and the start of the current motion (|v| > ppd.MOVING_MPS; a motion ends only after
+    ppd.STAND_RESET_S at |v| <= MOVING_MPS). While moving an update must still arrive within max_amcl_age_s."""
+
+    def __init__(self):
+        self.moving_since, self.stand_since = None, None
+
+    def __call__(self, amcl_stamp, v, now):
+        if abs(v or 0.0) > ppd.MOVING_MPS:
+            self.stand_since = None
+            if self.moving_since is None:
+                self.moving_since = now
+        else:
+            if self.stand_since is None:
+                self.stand_since = now
+            if now - self.stand_since >= ppd.STAND_RESET_S:
+                self.moving_since = None
+        if amcl_stamp is None:
+            return None
+        age = now - amcl_stamp
+        return age if self.moving_since is None else min(age, now - self.moving_since)
 
 
 def sha12(fn):
@@ -308,7 +335,22 @@ def self_test():
     print('  crossing box: YIELD %.2f-%.2f s (box in the lane |y| < 1.1 m: %.2f-%.2f s, would reach the car\'s width at '
           '%.2f s), driving again at %.2f s' % (0.05 * yld[0], 0.05 * yld[-1], (1.6 - 1.1) / 0.4, (1.6 + 1.1) / 0.4,
                                                t_car, t_go))
-    print('PASS behavior_driver self-test (sources identical, params, FTG crawl + wall margin + 85 % steering + '
+    # 21 Dec (S1 on the car): AMCL stamps that only change while the car moves
+    ag = AmclAge()
+    assert ag(0.0, 0.0, 60.0) == 60.0, 'standing: plain age (not checked by pose_ok while standing)'
+    assert pose_ok_fn((0, 0, 0), 0.02, 0.05, 1.0, ag(0.0, 0.0, 60.1), 0.0)[0], 'standing with an old AMCL stamp = ok'
+    a1 = ag(0.0, 0.5, 61.0)                                  # motion starts 61 s after the last AMCL update
+    assert a1 == 0.0 and pose_ok_fn((0, 0, 0), 0.02, 0.05, 1.0, a1, 0.5)[0], ('motion start not stale', a1)
+    a2 = ag(0.0, 0.5, 61.8)
+    assert abs(a2 - 0.8) < 1e-9 and pose_ok_fn((0, 0, 0), 0.02, 0.05, 1.0, a2, 0.5)[0], a2
+    a3 = ag(61.8, 0.5, 62.6)                                 # updates arrive while moving: age from the stamp
+    assert abs(a3 - 0.8) < 1e-9, a3
+    a4 = ag(61.8, 0.5, 63.0)                                 # no update for 1.2 s while moving: still caught
+    assert pose_ok_fn((0, 0, 0), 0.02, 0.05, 1.0, a4, 0.5)[1] == 'AMCL_STALE', a4
+    ag(61.8, 0.0, 63.1); ag(61.8, 0.0, 63.7)                 # stands >= 0.5 s: the motion ends
+    assert abs(ag(61.8, 0.5, 70.0) - 0.0) < 1e-9, 'a new motion restarts the clock'
+    assert ag(None, 0.5, 70.1) is None, 'no AMCL yet -> None'
+    print('PASS behavior_driver self-test (sources identical, params, AMCL age from the motion start, FTG crawl + wall margin + 85 % steering + '
           'ftg_* passed, FOLLOW, pose lost -> FTG, box in 1.1 m lane -> STOP, box in 2.2 m lane -> AVOID, '
           'blocked_action ftg -> FTG after 3 s, obstacle_action ftg -> FTG, fallback_action stop -> speed 0 and back '
           'to the planner, never FTG, moving off by default, moving on: '
@@ -352,6 +394,7 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
         corr.append((ppd.correction(_pose_of(m), odom_at(t)),
                      math.sqrt(max(c[0], c[7], 0.0)), math.degrees(math.sqrt(max(c[35], 0.0)))))
     rows, t0 = [], scans[0][0]
+    amcl_age_of = AmclAge()
     for t, sc in scans[::every]:
         j = bisect.bisect_right(st_t, t) - 1
         if j < 0 or st_v[j]['mode'] != 'AUTO_ACTIVE' or t - st_t[j] > 0.5:
@@ -364,7 +407,7 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
         i = bisect.bisect_right(vt, t) - 1
         v = spd[i][1].twist.twist.linear.x if i >= 0 else 0.0
         r = bd.step(sc, t, pose, pose, v, t, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=sxy, std_yaw_deg=syaw,
-                    amcl_age=t - at[k])
+                    amcl_age=amcl_age_of(at[k], v, t))
         bd.ftg.latch = None
         bd.planner.latch = None
         mem = bd.planner.mem
@@ -494,6 +537,7 @@ def main_node():
     from nav_msgs.msg import Odometry
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.node import Node
     from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
@@ -530,12 +574,15 @@ def main_node():
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
             self.tfl = TransformListener(self.tfb, self)
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
+            self.amcl_pending, self.amcl_age_of = None, AmclAge()
             self.v, self.v_at, self.mux, self.mux_at = None, None, None, None
             self.scan, self.scan_pose, self.scan_t = None, None, None
             self.state, self.mv_action = None, None
             self.pub = self.create_publisher(AckermannDriveStamped, '/exploration/drive', 10)
             self.st_pub = self.create_publisher(String, '/behavior_driver/status', 10)
-            self.create_subscription(PoseWithCovarianceStamped, q['amcl_pose_topic'], self.on_amcl, 10)
+            amcl_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                  reliability=ReliabilityPolicy.RELIABLE)       # = pure_pursuit_driver (latched pose)
+            self.create_subscription(PoseWithCovarianceStamped, q['amcl_pose_topic'], self.on_amcl, amcl_qos)
             self.create_subscription(Odometry, q['speed_topic'], self.on_speed, 20)
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_subscription(LaserScan, q['scan_topic'], self.on_scan, 10)
@@ -567,11 +614,21 @@ def main_node():
                     stamp_s(tf.header.stamp))
 
         def on_amcl(self, msg):
+            self.amcl_pending = msg
+            self.apply_amcl()
+
+        def apply_amcl(self):
+            """the newest AMCL pose; with no odometry TF yet keep it and retry every tick (pure_pursuit_driver):
+            otherwise AMCL's one latched start pose is lost until the car moves (NO_POSE at standstill)"""
+            msg = self.amcl_pending
+            if msg is None:
+                return
             o, _ = self.odom_at(Time.from_msg(msg.header.stamp))
             if o is None:
                 o, _ = self.odom_at(Time())
             if o is None:
                 return
+            self.amcl_pending = None
             p = msg.pose.pose
             self.C = ppd.correction((p.position.x, p.position.y, yaw_of(p.orientation)), o)
             self.amcl_stamp = stamp_s(msg.header.stamp)
@@ -593,8 +650,12 @@ def main_node():
             q = self.q
             try:
                 tf = self.tfb.lookup_transform(q['map_frame'], q['base_frame'], stamp)
-                return ((tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)),
-                        stamp_s(tf.header.stamp), 'tf')
+                now_s = self.get_clock().now().nanoseconds * 1e-9
+                if now_s - stamp_s(tf.header.stamp) <= q['max_pose_age_s'] or stamp != Time():
+                    return ((tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)),
+                            stamp_s(tf.header.stamp), 'tf')
+                # 21 Dec: a map->odom TF that AMCL only refreshes on motion grows old at standstill (S1: pose age up
+                # to 3.4 s): use the AMCL correction with the live odometry instead, as pure_pursuit_driver does
             except TransformException:
                 pass
             if self.C is None:
@@ -610,6 +671,7 @@ def main_node():
 
         def tick(self):
             q = self.q
+            self.apply_amcl()
             mono = time.monotonic()
             now_s = self.get_clock().now().nanoseconds * 1e-9
             mux_mode = (self.mux or {}).get('mode')
@@ -618,7 +680,7 @@ def main_node():
             pose, pt, src = self.map_pose(Time())
             age = None if pt is None else now_s - pt
             std_xy, std_yaw = self.std if src == 'amcl+odom' else (None, None)
-            amcl_age = now_s - self.amcl_stamp if (src == 'amcl+odom' and self.amcl_stamp) else None
+            amcl_age = self.amcl_age_of(self.amcl_stamp if src == 'amcl+odom' else None, v, now_s)
             if self.scan is None:
                 return
             r = self.bd.step(self.scan, self.scan_t, self.scan_pose, pose, v, now_s, mux_mode, fresh,
@@ -643,7 +705,8 @@ def main_node():
             st.update(n_boxes=int(self.bd.planner.mem[0].size), n_on_wall=self.bd.planner.n_on_wall,
                       map_sha12=self.map_sha,
                       pose_source=src, pose_age_s=None if age is None else round(age, 3), mux_mode=mux_mode,
-                      mux_fresh=fresh, v_meas=round(v, 3), std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(q))
+                      mux_fresh=fresh, v_meas=round(v, 3), amcl_age_eff_s=None if amcl_age is None else round(amcl_age, 3),
+                      amcl_pending=self.amcl_pending is not None, std_xy=std_xy, std_yaw_deg=std_yaw, **supervisor_fields(q))
             self.st_pub.publish(String(data=json.dumps(st, default=str)))
 
     rclpy.init()
