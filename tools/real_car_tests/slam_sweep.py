@@ -412,7 +412,8 @@ def build(run, config, force):
         shutil.rmtree(out)
     out.mkdir(parents=True)
     print('  %s (bag %.0f s, timeout %.0f s) ...' % (out.name, bag_s, timeout), flush=True)
-    env = dict(os.environ, ROS_DOMAIN_ID='89', ROS_LOCALHOST_ONLY='1', PATH='/usr/bin:' + os.environ.get('PATH', ''))
+    env = dict(os.environ, ROS_DOMAIN_ID='89', ROS_LOCALHOST_ONLY='1', PATH='/usr/bin:' + os.environ.get('PATH', ''),
+               SESSION_MAP_SOURCE='slam')       # 22 Dec: build_map.sh default is odom; the sweep is slam_toolbox
     env.pop('CYCLONEDDS_URI', None)
     t0 = time.monotonic()
     with open(out / 'build_map.out', 'w') as log:
