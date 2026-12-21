@@ -57,6 +57,7 @@ def pose_ok(pose, pose_age, std_xy, std_yaw_deg, amcl_age, v, lim=PoseLimits()):
 class BehaviorDriverParams:
     blocked_action: str = 'stop'    # 'stop' or 'ftg' (Q4)
     obstacle_action: str = 'planner'  # 'planner' (default) or 'ftg' (15 Dec)
+    fallback_action: str = 'ftg'    # 'ftg' (default) or 'stop' (21 Dec): stop wherever FTG would drive
     moving: object = None           # 16 Dec: motion_core.MovingParams = trail / yield for moving objects; None = off
     scan_timeout: float = 0.25      # s
     fsm: FsmParams = field(default_factory=FsmParams)
@@ -67,6 +68,8 @@ class BehaviorDriverParams:
             raise ValueError("blocked_action must be 'stop' or 'ftg', got %r" % (self.blocked_action,))
         if self.obstacle_action not in ('planner', 'ftg'):
             raise ValueError("obstacle_action must be 'planner' or 'ftg', got %r" % (self.obstacle_action,))
+        if self.fallback_action not in ('ftg', 'stop'):
+            raise ValueError("fallback_action must be 'ftg' or 'stop', got %r" % (self.fallback_action,))
 
 
 class BehaviorDriver:
@@ -130,6 +133,12 @@ class BehaviorDriver:
             source_used = 'none'
             out = dict(speed=0.0, steer=self.last_steer, latch=pl.get('latch') if source == 'planner' else None,
                        reason=why if not ok else pl.get('reason'))
+        if source_used == 'ftg' and self.p.fallback_action == 'stop':
+            # 21 Dec: no FTG driving. Speed 0 with the wheels where they are (straight wheels in a bend fail the mux's
+            # check of the zero command, 9 Dec); the FSM state stays FALLBACK so the hand-back is unchanged.
+            source_used = 'none'
+            out = dict(speed=0.0, steer=self.last_steer, latch=None,
+                       reason='FALLBACK_STOP:%s' % (why or pl.get('reason') or 'ftg'))
         if self.moving is not None and ok and 's' in pl and scan_t is not None and scan_t != self.mv_scan_t:
             self.mv_scan_t = scan_t                     # one tracker step per new scan, at its stamp
             self.mv = self.moving.step(scan_t, self.planner.last_dets, float(pl['s']), float(pl.get('d') or 0.0),

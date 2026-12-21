@@ -64,7 +64,7 @@ from motion_core import MovingParams  # noqa: E402  (vendored)
 # and by f1tenth_uj_sim tests/behavior/test_car_contract.py). Change them there first, copy, update these lines.
 BEHAVIOR_SOURCES = {
     'behavior_core.py': '16954fa5cfb6',
-    'behavior_driver_core.py': 'dffe723f1234',
+    'behavior_driver_core.py': 'ac940f016d29',
     'follow_core.py': '4af4ea0af463',
     'frenet_core.py': '2f279695f792',
     'map_core.py': '3833ab61b11f',
@@ -91,7 +91,7 @@ DEFAULTS = dict(
     # FTG fallback crawl speed
     map_yaml='', map_tol_m=0.10, wall_margin_m=0.13, steer_fraction=0.85, ftg_unknown_speed_mps=0.0,
     # 16 Dec: who drives for a box (decision 012: planner), moving objects (default OFF)
-    obstacle_action='planner', moving=False, moving_corridor_half_m=0.40, moving_gap_min_m=1.0,
+    obstacle_action='planner', fallback_action='ftg', moving=False, moving_corridor_half_m=0.40, moving_gap_min_m=1.0,
     moving_time_gap_s=1.0, moving_clear_s=0.5,
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
@@ -129,6 +129,8 @@ def validate(p):
         raise ValueError('blocked_action must be stop or ftg, got %r' % (q['blocked_action'],))
     if q['obstacle_action'] not in ('planner', 'ftg'):
         raise ValueError('obstacle_action must be planner or ftg, got %r' % (q['obstacle_action'],))
+    if q['fallback_action'] not in ('ftg', 'stop'):
+        raise ValueError('fallback_action must be ftg or stop, got %r' % (q['fallback_action'],))
     if not isinstance(q['moving'], bool):
         if str(q['moving']).lower() in ('true', 'false'):         # --replay -p moving:=true arrives as text
             q['moving'] = str(q['moving']).lower() == 'true'
@@ -193,6 +195,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     return BehaviorDriver(planner, ftg, BehaviorDriverParams(blocked_action=q['blocked_action'],
                                                              scan_timeout=q['scan_ttl_s'], pose=lim,
                                                              obstacle_action=q['obstacle_action'],
+                                                             fallback_action=q['fallback_action'],
                                                              moving=moving_params(q)))
 
 
@@ -270,6 +273,21 @@ def self_test():
     assert o[-1]['state'] == 'FALLBACK' and o[-1]['source'] == 'ftg', o[-1]
     o = drive(_corridor(2.2, box=(4.0, 0.0)), 10, lane=2.2, obstacle_action='ftg')
     assert o[-1]['state'] == 'FALLBACK' and o[-1]['used'] == 'ftg', ('obstacle_action ftg', o[-1])
+    # 21 Dec: fallback_action stop: pose lost -> FALLBACK, but speed 0 with the wheels kept, never FTG's command
+    o = drive(_corridor(1.1), 30, std=lambda t: 0.5 if t >= 0.5 else 0.05, fallback_action='stop')
+    assert o[-1]['state'] == 'FALLBACK' and o[-1]['used'] == 'none' and o[-1]['speed'] == 0.0, o[-1]
+    assert str(o[-1]['reason']).startswith('FALLBACK_STOP'), o[-1]
+    assert not any(r['used'] == 'ftg' for r in o), 'fallback_action stop let FTG drive'
+    # and the hand-back: pose good again near the line -> the planner drives again
+    o = drive(_corridor(1.1), 80, std=lambda t: 0.5 if 0.5 <= t < 1.5 else 0.05, fallback_action='stop')
+    assert o[-1]['state'] == 'FOLLOW' and o[-1]['used'] == 'planner' and o[-1]['speed'] > 0.1, o[-1]
+    assert not any(r['used'] == 'ftg' for r in o), 'fallback_action stop let FTG drive (hand-back)'
+    for bad in (dict(fallback_action='wall'),):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % (bad,))
+        except ValueError:
+            pass
     # 16 Dec, moving on: a still corridor stays FOLLOW with action NONE
     o = drive(_corridor(2.2), 30, lane=2.2, moving=True)
     assert o[-1]['state'] == 'FOLLOW' and o[-1]['moving'] == 'NONE' and o[-1]['speed'] > 0.25, o[-1]
@@ -292,7 +310,8 @@ def self_test():
                                                t_car, t_go))
     print('PASS behavior_driver self-test (sources identical, params, FTG crawl + wall margin + 85 % steering + '
           'ftg_* passed, FOLLOW, pose lost -> FTG, box in 1.1 m lane -> STOP, box in 2.2 m lane -> AVOID, '
-          'blocked_action ftg -> FTG after 3 s, obstacle_action ftg -> FTG, moving off by default, moving on: '
+          'blocked_action ftg -> FTG after 3 s, obstacle_action ftg -> FTG, fallback_action stop -> speed 0 and back '
+          'to the planner, never FTG, moving off by default, moving on: '
           'still lane NONE, crossing box YIELD at speed 0 then FOLLOW)')
 
 
@@ -523,13 +542,13 @@ def main_node():
             self.create_timer(1.0 / float(q['publish_hz']), self.tick)
             self.get_logger().warn(
                 'behavior_driver -> /exploration/drive at %.0f Hz, path %s (%d points, %.2f m), %.2f m/s (%.2f off '
-                'the line), lane %.2f m, blocked_action %s, obstacle_action %s, AUTO_ACTIVE only; steering left '
+                'the line), lane %.2f m, blocked_action %s, obstacle_action %s, fallback_action %s, AUTO_ACTIVE only; steering left '
                 '%.3f / right %.3f rad; FTG fallback when AMCL std > %.2f m / %.0f deg or pose > %.2f s old; map %s '
                 '(pgm sha256 %s): map filter + per-side room %s; wall margin %.2f m; steering %.0f %% of the locks; '
                 'FTG crawl %.2f m/s; moving objects %s. Not a safety system: the mux gates, the PS4 hold and the '
                 'physical cutoff stay in charge.' % (
                     q['publish_hz'], q['path_csv'], P['n'], P['length'], q['speed_mps'], q['v_avoid_mps'],
-                    q['lane_width_m'], q['blocked_action'], q['obstacle_action'], q['max_steer_left_rad'],
+                    q['lane_width_m'], q['blocked_action'], q['obstacle_action'], q['fallback_action'], q['max_steer_left_rad'],
                     q['max_steer_right_rad'], q['max_xy_std_m'], q['max_yaw_std_deg'], q['max_pose_age_s'],
                     q['map_yaml'] or 'none', self.map_sha or '-',
                     'ON' if q['map_yaml'] else 'OFF (lane_width_m for both sides)', q['wall_margin_m'],
