@@ -10,6 +10,10 @@ the next step (MPC_CAR_TESTS.md) may go ahead. Read-only: no ROS node, nothing p
 From the bag (sqlite3 read like steer_delay.py; zstd bags unpacked as a temp copy):
   1. run: controller, AUTO_ACTIVE time while moving, speed, cross-track error (XTE) RMS / max from
      /pure_pursuit/status (moving > 0.3 m/s, AUTO_ACTIVE), stop reasons seen.
+     22 Dec: the XTE RMS / max of the verdict leave out the standing start like the judge (pure_pursuit_driver
+     xte_split): from the first moving tick with v >= 0.9 x the run's largest commanded speed, or 4 s after the first
+     moving tick if that comes first. The whole-run numbers stay in the report ("whole run incl. start"). 21 Dec:
+     the taped start was 0.43 m / 40 deg off the line, so the whole-run max was the start on every MPC run.
   2. steering chain (steer_delay.py --stages): drive -> servo lag, servo -> yaw dead time Td + lag tau; the MPC
      settings that follow: mpc_delay_s = drive->servo + Td + 0.05 s (pose age / loop), mpc_tau_s = tau.
   3. steering offset: the MPC's own estimate (status mpc_offset_rad, last half of the run, its spread) and the one
@@ -38,6 +42,8 @@ import steer_delay as sd  # noqa: E402
 
 STATUS = '/pure_pursuit/status'
 MOVING = 0.3
+START_FRAC = 0.9                 # 22 Dec: XTE of the verdict from v >= 0.9 x target (judge, xte_split) ...
+START_MOTION_S = 4.0             # ... or 4 s after the first moving tick, whichever comes first
 DELAY_RANGE = (0.10, 0.40)       # mpc_delay_s validate allows [0, 0.5]; outside this the fit is suspect
 GATE = dict(shadow_valid_frac=0.95, offset_abs_max=0.06, offset_spread_max=0.025, xte_max_m=0.30, min_moving_s=20.0,
             xte_rms_tol_m=0.01, xte_rms_tol_frac=0.15)
@@ -117,6 +123,19 @@ def run_summary(rows):
     mov = act & (v > MOVING)
     dt = np.diff(t, append=t[-1])
     xte = np.array([abs(float(s['xte'])) if s.get('xte') is not None else np.nan for s in st])
+    # 22 Dec: the standing start out of the verdict numbers (judge rule, or 4 s of motion if that comes first)
+    cmd = np.array([float(s['speed']) if s.get('speed') is not None else np.nan for s in st])
+    target = float(np.nanmax(cmd[mov])) if mov.any() and np.isfinite(cmd[mov]).any() else None
+    from_t, rule = None, None
+    if mov.any():
+        t_mov0 = float(t[mov][0])
+        fast = mov & (v >= START_FRAC * target) if target and target > 0 else np.zeros_like(mov)
+        t_fast = float(t[fast][0]) if fast.any() else None
+        if t_fast is not None and t_fast <= t_mov0 + START_MOTION_S:
+            from_t, rule = t_fast, 'v >= %.1f x %.2f m/s' % (START_FRAC, target)
+        else:
+            from_t, rule = t_mov0 + START_MOTION_S, '%.0f s after the first motion' % START_MOTION_S
+    at = mov & (t >= from_t) if from_t is not None else np.zeros_like(mov)
     reasons = {}
     for s in st:
         if s.get('reason'):
@@ -124,8 +143,12 @@ def run_summary(rows):
     out = dict(controller=ctrl, status_ticks=len(st), moving_auto_s=round(float(dt[mov].sum()), 1),
                v_mean=round(float(v[mov].mean()), 2) if mov.any() else None,
                v_max=round(float(v[mov].max()), 2) if mov.any() else None,
-               xte_rms=round(float(np.sqrt(np.nanmean(xte[mov] ** 2))), 3) if mov.any() else None,
-               xte_max=round(float(np.nanmax(xte[mov])), 3) if mov.any() else None, stop_ticks=reasons)
+               xte_rms=round(float(np.sqrt(np.nanmean(xte[at] ** 2))), 3) if at.any() else None,
+               xte_max=round(float(np.nanmax(xte[at])), 3) if at.any() else None,
+               xte_from_s=None if from_t is None else round(from_t - float(t[0]), 2), xte_from_rule=rule,
+               target_mps=None if target is None else round(target, 3),
+               xte_rms_all=round(float(np.sqrt(np.nanmean(xte[mov] ** 2))), 3) if mov.any() else None,
+               xte_max_all=round(float(np.nanmax(xte[mov])), 3) if mov.any() else None, stop_ticks=reasons)
     if ctrl in ('mpc', 'mpc_shadow'):
         off = np.array([float(s['mpc_offset_rad']) if s.get('mpc_offset_rad') is not None else np.nan for s in st])
         late = mov & (np.cumsum(mov) > mov.sum() / 2)
@@ -265,9 +288,11 @@ def print_report(r, cmp=None):
     if s.get('error'):
         print('  ' + s['error'])
     else:
-        print('  controller %s: %.1f s moving in AUTO, v mean %s / max %s m/s, XTE RMS %s / max %s m, stop ticks %s'
+        print('  controller %s: %.1f s moving in AUTO, v mean %s / max %s m/s, XTE RMS %s / max %s m (verdict: from '
+              '%s s, %s), stop ticks %s'
               % (s['controller'], s['moving_auto_s'], s['v_mean'], s['v_max'], s['xte_rms'], s['xte_max'],
-                 s['stop_ticks'] or 'none'))
+                 s.get('xte_from_s'), s.get('xte_from_rule'), s['stop_ticks'] or 'none'))
+        print('  whole run incl. start: XTE RMS %s / max %s m' % (s.get('xte_rms_all'), s.get('xte_max_all')))
         if 'offset_rad' in s:
             print('  MPC offset estimate %+.4f rad (%+.1f deg), 10-90 %% spread %.4f rad; yaw rate in %.0f %% of '
                   'moving ticks' % (s['offset_rad'], math.degrees(s['offset_rad']), s.get('offset_spread_rad', 0),
@@ -340,6 +365,24 @@ def self_test():
     assert abs(s['offset_rad'] - 0.03) < 0.001 and s['offset_spread_rad'] < 0.002, s
     assert s['mpc_vs_pp']['rms_rad'] < 0.012 and s['mpc_vs_pp']['corr'] > 0.99 and s['mpc_valid_frac'] == 1.0, s
     assert abs(s['xte_max'] - 0.05) < 0.002, s
+    # 22 Dec: a standing start 0.45 m off the line: the verdict XTE starts at v >= 0.9 x target (or 4 s of motion
+    # if earlier); the whole-run numbers keep the start
+    rows2 = []
+    for i in range(1500):
+        t = i * 0.05
+        a = i >= 20
+        vv = min(2.0, max(0.0, 0.8 * (t - 1.0))) if a else 0.0          # 0.8 m/s^2 from t = 1 s: 1.8 m/s at t 3.25 s
+        rows2.append((t, dict(controller='mpc', active=a, mux_mode='AUTO_ACTIVE' if a else 'ARMED', v_meas=vv,
+                              speed=2.0 if a else 0.0, xte=0.45 if t < 3.0 else 0.05 * math.sin(3 * t),
+                              reason=None, mpc_offset_rad=0.01, yaw_rate=0.3, steer_mpc=0.1 * math.sin(t),
+                              steer_pp=0.1 * math.sin(t))))
+    s3 = run_summary(rows2)
+    assert s3['xte_max_all'] == 0.45 and abs(s3['xte_max'] - 0.05) < 0.002, s3
+    assert abs(s3['xte_from_s'] - 3.25) < 0.051 and s3['xte_from_rule'].startswith('v >= 0.9 x 2.00'), s3
+    rows3 = [(t, dict(r, speed=3.0)) for t, r in rows2]                    # 0.9 x 3.0 never reached in 4 s: 4 s rule
+    s4 = run_summary(rows3)
+    assert s4['xte_from_rule'] == '4 s after the first motion' and abs(s4['xte_from_s'] - 5.4) < 0.051, s4   # moving from 1.4 s
+    assert verdict(dict(s3, v_max=2.0), 0.15)[0] and not verdict(dict(s3, v_max=2.0, xte_max=s3['xte_max_all']), 0.15)[0]
     stg = dict(fit=dict(td_s=0.08, tau_s=0.12, K=1.0, c=0.0, rms=0.05, n=3000), **{'drive->servo': dict(delay_s=0.04)})
     d, tau, why = recommend(stg)
     assert d == 0.17 and tau == 0.12, (d, tau, why)
@@ -373,7 +416,8 @@ def self_test():
           'recommended mpc_delay_s = drive->servo + Td + 0.05, tau from the fit, refused outside 0.10-0.40 s; '
           'verdict GO / NO-GO (shadow: offset steady and < 0.06 rad, yaw rate present, MPC valid >= 95 %%, >= 20 s; '
           'MPC: no XTE / heading stop, XTE max <= 0.30 m, RMS not worse than PP) and the next SESSION_PP_ARGS line; '
-          'gyro offset recovers 0.030 rad (got %.4f). No ROS.' % off)
+          'gyro offset recovers 0.030 rad (got %.4f); 22 Dec: verdict XTE without the standing start (0.45 m start: '
+          'whole run 0.45, verdict 0.05; from v >= 0.9 x target, or 4 s after the first motion if earlier). No ROS.' % off)
 
 
 def main():
