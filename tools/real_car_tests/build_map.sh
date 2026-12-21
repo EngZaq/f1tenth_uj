@@ -14,8 +14,8 @@
 #   19 Dec (offline tests): --rate R = bag play rate of step 2 (default 1.0 = unchanged); --monitor (needs --ekf-bag) =
 #   hall_loop_map.py --monitor (slam_replay_monitor.py: scans delivered / received, nodes, relay delay, CPU).
 #     1. rsync the run from the Jetson (always --exclude the damaged 5 Dec 134341 original)
-#     2. offline C1 EKF replay + slam_toolbox with loop closing ON (ekf_map_rebuild.py --variants on; isolated ROS
-#        domain 89, localhost only; real-time bag play, so this takes about the run's length)
+#     2. map, 22 Dec default (SESSION_MAP_SOURCE unset / odom): odom_loop_map.py, live C1 EKF + one scan-verified loop
+#        closure; SESSION_MAP_SOURCE=slam: offline C1 EKF replay + slam_toolbox, loop closing ON (domain 89, real time)
 #     3. map checks (map_checks.py): origin = start pose, lap closure, wall thickness / doubled-wall candidates,
 #        --ref: rigid ICP against a reference map (walls within ~5 cm for the same room)
 #     4. racing line (race_path.py, --start-pose 0 0 0, flag < 0.40 m clearance): minimum wall clearance reported.
@@ -43,9 +43,10 @@
 #   The method used, a centre-line failure (then fit from the lap) and every narrow lane (< 0.45 m) are printed.
 #   17 Dec (S): SESSION_MAP_SOURCE=odom builds step 2 with odom_loop_map.py instead of slam_toolbox: the live C1 EKF
 #   (/ekf/odom) + one scan-verified loop closure (lap end registered onto the lap start) + 2 scan-to-grid refinement
-#   passes; steps 3-5 unchanged (map checks, lap closure gate on its trajectory, racing line, copy). Default (unset or
-#   slam) = the slam_toolbox rebuild as before. 17 Dec v2/v3: the EKF closed every lap within 0.06-0.43 m of the
-#   scan-to-scan truth while slam_toolbox ended 1.0-2.8 m off it.
+#   passes; steps 3-5 unchanged (map checks, lap closure gate on its trajectory, racing line, copy). 17 Dec v2/v3: the
+#   EKF closed every lap within 0.06-0.43 m of the scan-to-scan truth while slam_toolbox ended 1.0-2.8 m off it.
+#   22 Dec: default (unset) = odom (every map since 20 Dec was built with SESSION_MAP_SOURCE=odom typed by hand);
+#   SESSION_MAP_SOURCE=slam = the slam_toolbox rebuild (--slam-yaml / --ekf-bag / --gyro-scale / --monitor need it).
 #   Prints the time of every step and the total.
 #   21 Dec (A): step 4 passes race_path --fit-solver ${SESSION_FIT_SOLVER:-bvls_sparse} (bvls = the 11 Dec dense solve, which
 #   ran > 25 min on the 20 Dec map; bvls_sparse = the same algorithm on the sparse normal equations, same line within
@@ -65,9 +66,9 @@ line_method() {   # 17 Dec (R7): SESSION_LINE_METHOD -> race_path --method (defa
     esac
 }
 SPECK_CELLS=8
-map_source() {   # 17 Dec (S): SESSION_MAP_SOURCE -> step 2 (default slam = slam_toolbox rebuild; odom = odom_loop_map.py)
-    case "${SESSION_MAP_SOURCE:-slam}" in
-        slam|odom) echo "${SESSION_MAP_SOURCE:-slam}" ;;
+map_source() {   # 17 Dec (S): SESSION_MAP_SOURCE -> step 2 (22 Dec default odom = odom_loop_map.py; slam = slam_toolbox rebuild)
+    case "${SESSION_MAP_SOURCE:-odom}" in
+        slam|odom) echo "${SESSION_MAP_SOURCE:-odom}" ;;
         *) echo "SESSION_MAP_SOURCE must be slam or odom, got '${SESSION_MAP_SOURCE}'" >&2; return 1 ;;
     esac
 }
@@ -232,10 +233,11 @@ PY
     [ "$(SESSION_LINE_METHOD= line_method)" = centerline ] && [ "$(SESSION_LINE_METHOD=fit line_method)" = fit ] \
         && ! SESSION_LINE_METHOD=push line_method 2>/dev/null >/dev/null || { echo "FAIL line_method"; fail=1; }
     [ "$(unset SESSION_LINE_METHOD; line_method)" = centerline ] || { echo "FAIL line_method unset"; fail=1; }
-    # 17 Dec (S): map source default slam, odom by switch, anything else refused
-    [ "$(unset SESSION_MAP_SOURCE; map_source)" = slam ] && [ "$(SESSION_MAP_SOURCE=odom map_source)" = odom ] \
+    # 17 Dec (S): map source odom / slam by switch, anything else refused; 22 Dec: default (unset or empty) odom
+    [ "$(unset SESSION_MAP_SOURCE; map_source)" = odom ] && [ "$(SESSION_MAP_SOURCE= map_source)" = odom ] \
+        && [ "$(SESSION_MAP_SOURCE=slam map_source)" = slam ] && [ "$(SESSION_MAP_SOURCE=odom map_source)" = odom ] \
         && ! SESSION_MAP_SOURCE=cartographer map_source 2>/dev/null >/dev/null || { echo "FAIL map_source"; fail=1; }
-    [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (S): map source slam_toolbox by default, SESSION_MAP_SOURCE=odom = odom_loop_map.py, other values refused."
+    [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (S) / 22 Dec: map source odom_loop_map.py by default (22 Dec), SESSION_MAP_SOURCE=slam = slam_toolbox, other values refused."
     # 21 Dec (A): fit solver default bvls_sparse, bvls by switch, anything else refused; a line timeout in the json is
     # printed in capitals, none -> nothing printed
     [ "$(unset SESSION_FIT_SOLVER; fit_solver)" = bvls_sparse ] && [ "$(SESSION_FIT_SOLVER=bvls fit_solver)" = bvls ] \
@@ -334,9 +336,10 @@ done_step "1 run (rsync)"
 # 2. C1 EKF + SLAM, loop closing on (or 17 Dec (S): SESSION_MAP_SOURCE=odom, EKF + one scan-verified loop closure)
 src=$(map_source) || exit 2
 if [ "$src" = odom ]; then
-    step "2. map from the live C1 EKF + scan-verified loop closure (SESSION_MAP_SOURCE=odom)"
-    [ -z "$ekf_bag" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --ekf-bag does not apply"; exit 2; }
-    [ -z "$gyro_scale" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --gyro-scale does not apply"; exit 2; }
+    step "2. map from the live C1 EKF + scan-verified loop closure (SESSION_MAP_SOURCE=${SESSION_MAP_SOURCE:-<unset> = odom, 22 Dec default})"
+    [ -z "$ekf_bag" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --ekf-bag does not apply (SESSION_MAP_SOURCE=slam for the slam_toolbox rebuild)"; exit 2; }
+    [ -z "$gyro_scale" ] || { echo "SESSION_MAP_SOURCE=odom uses the run's live /ekf/odom: --gyro-scale does not apply (SESSION_MAP_SOURCE=slam for the slam_toolbox rebuild)"; exit 2; }
+    [ $monitor = 0 ] || { echo "SESSION_MAP_SOURCE=odom: --monitor is the slam_toolbox replay monitor (SESSION_MAP_SOURCE=slam)"; exit 2; }
     echo "python3 $HERE/odom_loop_map.py $RUN_DIR --out $OUT/rebuild/odom"
     python3 "$HERE/odom_loop_map.py" "$RUN_DIR" --out "$OUT/rebuild/odom" > "$OUT/rebuild.log" 2>&1
     rc=$?
@@ -344,7 +347,7 @@ if [ "$src" = odom ]; then
     MAP_STEM="$OUT/rebuild/odom/map_odom"
     TRAJ="$OUT/rebuild/odom/map_odom_trajectory.csv"
 else
-    step "2. offline C1 EKF replay + slam_toolbox (loop closing on)"
+    step "2. offline C1 EKF replay + slam_toolbox (loop closing on; SESSION_MAP_SOURCE=slam)"
     echo "slam_toolbox params: $slam_yaml"
     if [ -n "$ekf_bag" ]; then
         mon_arg=""; [ $monitor = 1 ] && mon_arg="--monitor"
