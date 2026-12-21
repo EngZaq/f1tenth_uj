@@ -78,6 +78,38 @@ fit_solver() {   # 21 Dec (A): SESSION_FIT_SOLVER -> race_path --fit-solver (def
         *) echo "SESSION_FIT_SOLVER must be bvls_sparse, bvls, trf or trf_lsmr, got '${SESSION_FIT_SOLVER}'" >&2; return 1 ;;
     esac
 }
+START_MARK_MAX_M=0.30      # 22 Dec (D): start mark (map origin = the tape) vs the race line: warn above these
+START_MARK_MAX_DEG=25
+start_mark_report() {   # 22 Dec (D): path csv -> distance / heading of the map origin (0, 0, 0 deg = the taped start)
+                        # to the nearest race line point (segment projection; last -> first only when they are < 1 m apart); red warning above the limits.
+                        # Report only: exit 0 either way (the line is still built and copied).
+    python3 - "$1" "$START_MARK_MAX_M" "$START_MARK_MAX_DEG" <<'PY'
+import csv, math, sys
+import numpy as np
+r = list(csv.DictReader(open(sys.argv[1])))
+lim_m, lim_deg = float(sys.argv[2]), float(sys.argv[3])
+x = np.array([float(q['x']) for q in r]); y = np.array([float(q['y']) for q in r])
+s = np.array([float(q['s']) for q in r]) if r and 's' in r[0] else np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
+x2, y2 = np.append(x[1:], x[0]), np.append(y[1:], y[0])        # closed loop: last -> first too
+dx, dy = x2 - x, y2 - y
+L2 = np.maximum(dx * dx + dy * dy, 1e-12)
+t = np.clip(-(x * dx + y * dy) / L2, 0.0, 1.0)
+px, py = x + t * dx, y + t * dy
+d = np.hypot(px, py)
+if math.hypot(x[-1] - x[0], y[-1] - y[0]) > 1.0:                # not a loop: no last -> first segment
+    d[-1] = np.inf
+k = int(np.argmin(d))
+head = math.degrees(math.atan2(dy[k], dx[k]))
+herr = (head + 180.0) % 360.0 - 180.0
+sk = s[k] + t[k] * math.sqrt(L2[k])
+print('start mark (map origin 0, 0, 0 deg = the tape) vs the race line: nearest line point s %.2f m (%.2f, %.2f), '
+      'distance %.2f m, line heading %+.1f deg -> %.0f deg off (limits %.2f m / %.0f deg)'
+      % (sk, px[k], py[k], d[k], head, abs(herr), lim_m, lim_deg))
+if d[k] > lim_m or abs(herr) > lim_deg:
+    print('\033[31;1mSTART MARK %.2f m / %.0f deg OFF THE LINE: races need -p max_xte_m / -p max_heading_err_deg, or put the '
+          'tape on a straight 1-2 m after a corner and map again\033[0m' % (d[k], abs(herr)))
+PY
+}
 line_timeout_report() {   # 21 Dec (A3): path json -> prints the LINE TIMEOUT record in capitals (nothing when none)
     python3 - "$1" <<'PY'
 import json, sys
@@ -237,6 +269,26 @@ PY
     [ "$(unset SESSION_MAP_SOURCE; map_source)" = odom ] && [ "$(SESSION_MAP_SOURCE= map_source)" = odom ] \
         && [ "$(SESSION_MAP_SOURCE=slam map_source)" = slam ] && [ "$(SESSION_MAP_SOURCE=odom map_source)" = odom ] \
         && ! SESSION_MAP_SOURCE=cartographer map_source 2>/dev/null >/dev/null || { echo "FAIL map_source"; fail=1; }
+    # 22 Dec (D): start mark vs race line: on the line -> no warning; 0.45 m / 40 deg off -> red warning with the numbers;
+    # 0.10 m but 30 deg off -> warning (heading alone)
+    python3 - "$td" <<'PY'
+import math, sys
+td = sys.argv[1]
+def line(f, pts):
+    with open(f, 'w') as o:
+        o.write('x,y,yaw,s,curvature\n')
+        for i, (x, y) in enumerate(pts):
+            o.write('%f,%f,0,%f,0\n' % (x, y, 0.05 * i))
+line(td + '/on.csv', [(2 * math.sin(2 * math.pi * i / 80), 2 - 2 * math.cos(2 * math.pi * i / 80)) for i in range(80)])
+th = math.radians(40)
+line(td + '/off.csv', [(-2 + 0.05 * i * math.cos(th), 0.45 / math.cos(th) - 2 * math.tan(th) + 0.05 * i * math.sin(th)) for i in range(120)])
+th = math.radians(30)
+line(td + '/head.csv', [(-2 + 0.05 * i * math.cos(th), 0.10 / math.cos(th) - 2 * math.tan(th) + 0.05 * i * math.sin(th)) for i in range(120)])
+PY
+    out=$(start_mark_report "$td/on.csv"); [[ "$out" == *"distance 0.00 m, line heading +2.2 deg -> 2 deg off"* && "$out" != *"OFF THE LINE"* ]] || { echo "FAIL start mark on the line: $out"; fail=1; }
+    out=$(start_mark_report "$td/off.csv"); [[ "$out" == *"distance 0.45 m, line heading +40.0 deg -> 40 deg off"*"START MARK 0.45 m / 40 deg OFF THE LINE: races need -p max_xte_m / -p max_heading_err_deg, or put the tape on a straight 1-2 m after a corner and map again"* ]] || { echo "FAIL start mark 0.45 / 40: $out"; fail=1; }
+    out=$(start_mark_report "$td/head.csv"); [[ "$out" == *"distance 0.10 m"*"START MARK 0.10 m / 30 deg OFF THE LINE"* ]] || { echo "FAIL start mark heading only: $out"; fail=1; }
+    [ $fail = 0 ] && echo "PASS: build_map.sh 22 Dec (D): start mark vs race line (segment projection, loop closed when the ends are < 1 m apart): on the line (circle, chord 2 deg) no warning; 0.45 m / 40 deg and 0.10 m / 30 deg -> START MARK ... OFF THE LINE in red (limits $START_MARK_MAX_M m / $START_MARK_MAX_DEG deg)."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (S) / 22 Dec: map source odom_loop_map.py by default (22 Dec), SESSION_MAP_SOURCE=slam = slam_toolbox, other values refused."
     # 21 Dec (A): fit solver default bvls_sparse, bvls by switch, anything else refused; a line timeout in the json is
     # printed in capitals, none -> nothing printed
@@ -433,6 +485,7 @@ python3 "$HERE/race_path.py" "$FINAL/clean/map_clean.yaml" "$RUN_DIR" --out "$FI
     --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" --fit-solver "$solver" > "$OUT/race_path.log" 2>&1 \
     || { grep -a '^LINE ' "$OUT/race_path.log"; tail -20 "$OUT/race_path.log"; exit 1; }
 line_timeout_report "$FINAL/path/path_$tag.json"
+start_mark_report "$FINAL/path/path_$tag.csv"
 python3 - "$FINAL/path/path_$tag.json" "$CLEAR_FLAG_M" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1]))
