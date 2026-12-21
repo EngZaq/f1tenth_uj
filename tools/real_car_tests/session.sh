@@ -8,6 +8,9 @@
 # The supervisor / runner stays a separate interactive terminal: session.sh run "<note>" (prints the command, then
 # runs it). Target: terminal 1 = session.sh <phase> + session.sh logs, terminal 2 = session.sh run.
 #
+#   21 Dec (F2): clean / map / race / brake / ftg-shadow / run / stop start or stop ROS processes: refused unless the
+#   hostname is the car (ftenth-desktop) or SESSION_ALLOW_HOST=1 (20 Dec: session.sh stop on the laptop killed laptop
+#   processes). print <phase> (dry run), status, judge, logs and --self-test run anywhere.
 #   session.sh clean                       leftover cleanup (pkill list, sleep 3, ros2 daemon stop) + preflight clean
 #   session.sh map <speed>                 mapping lap (mapping speed 0.5 m/s, 17 Dec): launch (odom_source ekf, live SLAM) + joy_node + odom monitor;
 #                                          terminal 2: session.sh run -> auto_supervisor --driver reactive (records)
@@ -63,6 +66,19 @@ PREFIX="cd $REPO && source /opt/ros/humble/setup.bash && source install/setup.ba
 DRY="${SESSION_DRY_RUN:-0}"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
+CAR_HOST=ftenth-desktop
+host_guard() {   # 21 Dec (F2): command -> 0 when it may run here; refused (exit 2) on another host unless SESSION_ALLOW_HOST=1
+    local h="${SESSION_HOSTNAME:-$(hostname 2>/dev/null)}"
+    case "$1" in clean|map|race|brake|ftg-shadow|run|stop) ;; *) return 0 ;; esac
+    [ "$DRY" = 1 ] && return 0
+    [ "$h" = "$CAR_HOST" ] && return 0
+    if [ "${SESSION_ALLOW_HOST:-0}" = 1 ]; then
+        printf '\033[31mHOST %s IS NOT THE CAR (%s): session.sh %s runs anyway (SESSION_ALLOW_HOST=1)\033[0m\n' "$h" "$CAR_HOST" "$1" >&2
+        return 0
+    fi
+    printf '\033[31mREFUSED: session.sh %s starts / stops ROS processes and this host is %s, not the car (%s). Run it on the Jetson (ssh ftenth@10.119.56.86), or session.sh print %s for a dry run; SESSION_ALLOW_HOST=1 only if you mean this machine.\033[0m\n' "$1" "$h" "$CAR_HOST" "$1" >&2
+    exit 2
+}
 die() { printf '\033[31mREFUSED: %s\033[0m\n' "$*" >&2; exit 2; }
 
 # ------------------------------------------------------------------ per-speed values (6 Dec, unchanged)
@@ -782,7 +798,7 @@ print('%s: %s (clean lap <= 0.15); whole run incl. the standing start: max %.3f 
         s=$(python3 -c "
 import csv,sys
 ev=[r for r in csv.DictReader(open(sys.argv[1]))]
-st=[r['detail'] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
+st=[r['detail'].split(' | ')[0] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
 print('%s: %d mux stops %s, %d KILL / link lost' % ('PASS' if not st and not k else 'CHECK', len(st), sorted(set(st)), len(k)))" "$run/supervisor_events.csv" 2>&1 | tail -1)
         verdicts+=("Supervisor events: $s")
         [[ "$run" == *_auto_reactive_* ]] && verdicts+=("Mapping lap? laptop: tools/real_car_tests/build_map.sh $(basename "$run")")
@@ -1098,6 +1114,19 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     [[ "$(SESSION_PP_IMPL=cpp; pp_say)" == *"C++ f1tenth_pure_pursuit_cpp at $PP_CPP_HZ_DEFAULT Hz (publish_hz passed)"* ]] && [[ "$(pp_say)" == *"Python pure_pursuit_driver.py at 20 Hz"* ]] || { echo "FAIL pp_say"; sw_fail=1; }
     [[ "/home/ftenth/f1tenth_uj/install/f1tenth_pure_pursuit_cpp/lib/f1tenth_pure_pursuit_cpp/pure_pursuit_driver --ros-args" =~ ${RENICE_HIGH[10]} ]] && [[ " $PKILL_LIST " == *" pure_pursuit "* ]] || { echo "FAIL C++ PP renice / pkill pattern"; sw_fail=1; }
     [ $sw_fail = 0 ] && echo "PASS: 14 Dec switches: SESSION_EKF_INPUTS python (default) / cpp -> ekf_inputs:= on every stack launch line (printed); other values refused before anything starts; PKILL_LIST + ekf_inputs_node. G2: ps4_link_node next to joy_node in map / race / brake, no controller hidraw = refused before anything starts; SESSION_PS4_LINK python (default) / cpp saved with the phase -> --ps4-link-source on the supervisor / runner line. C2: joy_node -p coalesce_interval_ms:=\$SESSION_JOY_COALESCE_MS (default 20, 1..20). F1: clock synchronized -> NTP left on; not synchronized + NTP on -> sudo set-ntp false + marker, stop restores only with the marker; NTP off -> left; clock.json. F2: renice +10 / -5 by exact pattern on every thread, no sudo -> exact command printed, SESSION_RENICE=0 off; ros2 topic hz / echo warning. F3: race PP lookahead_gain_s 0.8 / lookahead_max_m 2.2, SESSION_PP_ARGS after them. B / D: SESSION_IMU_IMPL / SESSION_GUARD_IMPL / SESSION_MUX_FORWARD -> imu_impl:= / guard_impl:= / mux_forward_on_arrival:= only when switched on; bad values refused. I3: judge steering line from steer_delay.py --stages for PP runs. 17 Dec G6: SESSION_GUARD_LENGTH fixed (default, nothing passed) / brake_table (+ the phase brake current) and SESSION_GUARD_PATH arc / plan (race only; needs brake_table), printed as [guard]; bad values refused. 17 Dec J: judge refused (exit 2, \"run session.sh stop first\") while a supervisor / runner, a bag recorder or the phase runs. 17 Dec K: race without a map argument refused when the newest date has more than one usable maps_<date>* folder (listed); the chosen map folder, path CSV, length and file times printed before anything starts. 17 Dec P5: SESSION_PP_IMPL python (default, line unchanged) / cpp (ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver, publish_hz $PP_CPP_HZ_DEFAULT unless SESSION_PP_HZ), SESSION_PP_HZ 20..50 for both (SESSION_PP_ARGS still last), bad values refused, printed as [pp]; renice / pkill patterns cover the C++ binary."
+    # 21 Dec (F2): host guard (function only: the test never reaches a phase)
+    local hc hf=0
+    for hc in clean map race brake ftg-shadow run stop; do
+        out=$( DRY=0; SESSION_ALLOW_HOST=0; SESSION_HOSTNAME=laptop host_guard "$hc" 2>&1 ); [ $? = 2 ] && [[ "$out" == *"REFUSED: session.sh $hc starts / stops ROS processes and this host is laptop, not the car (ftenth-desktop)"* ]] || { echo "FAIL host guard $hc: $out"; hf=1; }
+        ( DRY=0; SESSION_ALLOW_HOST=0; SESSION_HOSTNAME=ftenth-desktop host_guard "$hc" ) >/dev/null 2>&1 || { echo "FAIL host guard on the car: $hc"; hf=1; }
+        out=$( DRY=0; SESSION_ALLOW_HOST=1; SESSION_HOSTNAME=laptop host_guard "$hc" 2>&1 ); [ $? = 0 ] && [[ "$out" == *"IS NOT THE CAR"*"SESSION_ALLOW_HOST=1"* ]] || { echo "FAIL host guard override $hc: $out"; hf=1; }
+        ( DRY=1; SESSION_ALLOW_HOST=0; SESSION_HOSTNAME=laptop host_guard "$hc" ) >/dev/null 2>&1 || { echo "FAIL host guard dry run $hc"; hf=1; }
+    done
+    for hc in status judge logs print "" --self-test; do
+        ( DRY=0; SESSION_ALLOW_HOST=0; SESSION_HOSTNAME=laptop host_guard "$hc" ) >/dev/null 2>&1 || { echo "FAIL host guard blocks $hc"; hf=1; }
+    done
+    [ $hf = 0 ] && echo "PASS: session.sh 21 Dec (F2): clean / map / race / brake / ftg-shadow / run / stop refused (exit 2, text) on a host other than ftenth-desktop; SESSION_ALLOW_HOST=1 runs with a red warning; dry run (print), status, judge, logs, --self-test run anywhere."
+    [ $hf = 0 ] || fail=1
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5; 17 Dec 3.0 / 15 A exact), 20 A / 3.0 m/s at 5 A / 3.5 refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). 17 Dec: race 2.5 / 3.0 --profile = the 2.0 line with the speed's VESC file (vesc_t3_erpm23140 / 27750), 15 A, guard_decel 2.2; refused without --profile, in map / ftg-shadow and above 3.0. No ROS."
     return $fail
@@ -1111,6 +1140,7 @@ case "$cmd" in
     print) DRY=1; cmd="${1:-}"; shift || true ;;
 esac
 [ "$DRY" = 1 ] && echo "(print only: nothing is started)"
+host_guard "$cmd"
 case "$cmd" in
     clean) env_up; do_clean ;;
     map) [ "$DRY" = 1 ] || env_up; phase_map "$@" ;;

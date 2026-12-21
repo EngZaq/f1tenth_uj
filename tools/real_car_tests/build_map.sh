@@ -30,7 +30,10 @@
 #   uses BatchMode (no password prompt: a missing key prints the ssh-keygen / ssh-copy-id commands and stops); every
 #   rsync keeps the 134341 exclude and is followed by zstd -t on each copied .zstd (a failure stops with the name).
 #   TAG: default = the run's date (YYYYMMDD). A second map on the same day: --tag 20261210_2 (sorts after).
-#   Env: JETSON (default ftenth@10.172.154.86), LOCAL_EVID (default ~/Data/real_car_evidence).
+#   Env: JETSON (default ftenth@10.119.56.86; 21 Dec F1, was 10.172.154.86), LOCAL_EVID (default ~/Data/real_car_evidence).
+#   21 Dec (F1): when ssh (BatchMode) fails, the ssh-keygen / ssh-copy-id lines are printed and the build continues as
+#   --no-jetson: step 1 uses the run already in LOCAL_EVID/real_car_tests/<name> (none there = stop, nothing to build),
+#   step 5 prints the copy commands instead of copying.
 #   17 Dec (M): after the map checks, the lap closure is printed (SLAM trajectory in the final map: lap start = the start
 #   mark, lap end = race_path.find_lap: back within 0.6 m and 45 deg after leaving by 2 m; distance + heading) next to the
 #   RF2O / EKF / SLAM closure table of the rebuild; a SLAM lap-end error > 0.30 m (or no lap) refuses the racing line
@@ -44,10 +47,14 @@
 #   slam) = the slam_toolbox rebuild as before. 17 Dec v2/v3: the EKF closed every lap within 0.06-0.43 m of the
 #   scan-to-scan truth while slam_toolbox ended 1.0-2.8 m off it.
 #   Prints the time of every step and the total.
+#   21 Dec (A): step 4 passes race_path --fit-solver ${SESSION_FIT_SOLVER:-bvls_sparse} (bvls = the 11 Dec dense solve, which
+#   ran > 25 min on the 20 Dec map; bvls_sparse = the same algorithm on the sparse normal equations, same line within
+#   1 cm on the 12 / 16 / 17k / 20 Dec maps). race_path stops a line step longer than SESSION_LINE_TIMEOUT_S (default
+#   180 s, 0 = no limit) and falls back to --method fit from the driven lap: shown here in capitals (LINE TIMEOUT).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-JETSON="${JETSON:-ftenth@10.172.154.86}"
+JETSON="${JETSON:-ftenth@10.119.56.86}"
 LOCAL_EVID="${LOCAL_EVID:-$HOME/Data/real_car_evidence}"
 EXCLUDE='20261205_134341_auto_reactive_v0.70_brake5A_erpmmax6480_armed/'
 CLEAR_FLAG_M=0.40
@@ -63,6 +70,23 @@ map_source() {   # 17 Dec (S): SESSION_MAP_SOURCE -> step 2 (default slam = slam
         slam|odom) echo "${SESSION_MAP_SOURCE:-slam}" ;;
         *) echo "SESSION_MAP_SOURCE must be slam or odom, got '${SESSION_MAP_SOURCE}'" >&2; return 1 ;;
     esac
+}
+fit_solver() {   # 21 Dec (A): SESSION_FIT_SOLVER -> race_path --fit-solver (default bvls_sparse)
+    case "${SESSION_FIT_SOLVER:-bvls_sparse}" in
+        bvls|bvls_sparse|trf|trf_lsmr) echo "${SESSION_FIT_SOLVER:-bvls_sparse}" ;;
+        *) echo "SESSION_FIT_SOLVER must be bvls_sparse, bvls, trf or trf_lsmr, got '${SESSION_FIT_SOLVER}'" >&2; return 1 ;;
+    esac
+}
+line_timeout_report() {   # 21 Dec (A3): path json -> prints the LINE TIMEOUT record in capitals (nothing when none)
+    python3 - "$1" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+t = j.get('line_timeout')
+if t:
+    print('\033[31;1mLINE TIMEOUT: STEP %r (METHOD %s) RAN LONGER THAN %.0f S (SESSION_LINE_TIMEOUT_S) AND WAS STOPPED. '
+          'THE LINE IS METHOD FIT FROM THE DRIVEN LAP (%s).\033[0m' % (t.get('step'), str(t.get('method')).upper(),
+                                                                         float(t.get('timeout_s') or 0), j.get('method')))
+PY
 }
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8"
 
@@ -120,6 +144,11 @@ ssh_check() {   # -> 0 when key login works; else the key commands and 1 (never 
     ssh_help
     return 1
 }
+jetson_or_local() {   # 21 Dec (F1): -> 0 when the Jetson answers (BatchMode); else the key lines + "--no-jetson" and 1
+    ssh_check && return 0
+    echo "CONTINUING AS --no-jetson (JETSON=$JETSON unreachable or no key)"
+    return 1
+}
 rsync_j() {   # every rsync: BatchMode ssh + the 134341 exclude
     rsync -e "ssh $SSH_OPTS" --exclude "$EXCLUDE" "$@"
 }
@@ -170,6 +199,11 @@ self_test() {   # no ROS, no Jetson: the INFEASIBLE refusal on a feasible / infe
     out=$(JETSON=nobody@127.0.0.2 SSH_OPTS="$SSH_OPTS -o ConnectTimeout=2" bash -c "$(declare -f ssh_check ssh_help); ssh_check" < /dev/null)
     [[ "$out" == *"ssh-keygen -t ed25519"* && "$out" == *"ssh-copy-id nobody@127.0.0.2"* ]] || { echo "FAIL ssh help: $out"; fail=1; }
     [[ "$SSH_OPTS" == *"BatchMode=yes"* ]] || { echo "FAIL BatchMode"; fail=1; }
+    # 21 Dec (F1): Jetson default, unreachable -> key lines + "--no-jetson", rc 1 (the caller continues locally)
+    [ "$(unset JETSON; bash "$HERE/build_map.sh" --print-jetson)" = "ftenth@10.119.56.86" ] || { echo "FAIL JETSON default"; fail=1; }
+    [ "$(JETSON=me@host bash "$HERE/build_map.sh" --print-jetson)" = "me@host" ] || { echo "FAIL JETSON env"; fail=1; }
+    out=$(JETSON=nobody@127.0.0.2 SSH_OPTS="$SSH_OPTS -o ConnectTimeout=2" bash -c "$(declare -f ssh_check ssh_help jetson_or_local); jetson_or_local" < /dev/null); rc=$?
+    [ $rc = 1 ] && [[ "$out" == *"ssh-copy-id nobody@127.0.0.2"* && "$out" == *"CONTINUING AS --no-jetson"* ]] || { echo "FAIL jetson_or_local: $rc $out"; fail=1; }
     # 17 Dec (M): lap closure on a SLAM trajectory: a stadium lap back at the start 0.10 m off passes, 0.45 m off and
     # one that never comes back are refused
     for case in "0.10 0" "0.45 1" "none 1"; do
@@ -201,8 +235,18 @@ PY
     # 17 Dec (S): map source default slam, odom by switch, anything else refused
     [ "$(unset SESSION_MAP_SOURCE; map_source)" = slam ] && [ "$(SESSION_MAP_SOURCE=odom map_source)" = odom ] \
         && ! SESSION_MAP_SOURCE=cartographer map_source 2>/dev/null >/dev/null || { echo "FAIL map_source"; fail=1; }
-    rm -rf "$td"
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (S): map source slam_toolbox by default, SESSION_MAP_SOURCE=odom = odom_loop_map.py, other values refused."
+    # 21 Dec (A): fit solver default bvls_sparse, bvls by switch, anything else refused; a line timeout in the json is
+    # printed in capitals, none -> nothing printed
+    [ "$(unset SESSION_FIT_SOLVER; fit_solver)" = bvls_sparse ] && [ "$(SESSION_FIT_SOLVER=bvls fit_solver)" = bvls ] \
+        && ! SESSION_FIT_SOLVER=lstsq fit_solver 2>/dev/null >/dev/null || { echo "FAIL fit_solver"; fail=1; }
+    echo '{"method": "fit (fallback: centerline+fit (fit_path from the centre line) timed out after 180 s)", "line_timeout": {"step": "centerline+fit (fit_path from the centre line)", "method": "centerline", "timeout_s": 180.0}}' > "$td/to.json"
+    out=$(line_timeout_report "$td/to.json")
+    [[ "$out" == *"LINE TIMEOUT: STEP 'centerline+fit (fit_path from the centre line)' (METHOD CENTERLINE) RAN LONGER THAN 180 S"* ]] || { echo "FAIL line timeout text: $out"; fail=1; }
+    [ -z "$(line_timeout_report "$td/ok.json")" ] || { echo "FAIL line timeout printed without one"; fail=1; }
+    rm -rf "$td"
+    [ $fail = 0 ] && echo "PASS: build_map.sh 21 Dec (F1): JETSON default ftenth@10.119.56.86 (env overrides); BatchMode ssh failure prints ssh-keygen / ssh-copy-id and CONTINUING AS --no-jetson (local run copy, copy commands printed)."
+    [ $fail = 0 ] && echo "PASS: build_map.sh 21 Dec (A): race_path --fit-solver bvls_sparse by default (SESSION_FIT_SOLVER=bvls = the 11 Dec solve, other values refused); a line timeout (SESSION_LINE_TIMEOUT_S) is printed in capitals with the step."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec (R7): racing line --method centerline by default, SESSION_LINE_METHOD=fit = the 11 Dec line, other values refused."
     [ $fail = 0 ] && echo "PASS: build_map.sh 17 Dec: lap closure from the SLAM trajectory (find_lap from the start mark): 0.10 m off passes, 0.45 m off and no return refused (limit $MAP_CLOSE_MAX_M m, SESSION_MAP_FORCE=1 overrides)."
     [ $fail = 0 ] && echo "PASS: build_map.sh: feasible line passes; infeasible (11 Dec worst point, and a pre-11 Dec json from kappa_max) -> INFEASIBLE in capitals with side, s and % of the lock, non-zero; zstd -t (good passes, truncated stops with the name); rsync keeps the 134341 exclude; BatchMode ssh failure prints ssh-keygen / ssh-copy-id. No ROS, no Jetson."
@@ -214,6 +258,7 @@ run_arg="" tag="" ref="" to_jetson=1 force=0 slam_yaml="$REPO/src/f1tenth_bringu
 while [ $# -gt 0 ]; do
     case "$1" in
         --self-test) SELF_TEST=1; shift ;;
+        --print-jetson) echo "$JETSON"; exit 0 ;;
         --tag) tag="$2"; shift 2 ;;
         --ref) ref="$2"; shift 2 ;;
         --no-jetson) to_jetson=0; shift ;;
@@ -264,10 +309,15 @@ if [ -d "$run_arg" ]; then
 else
     name="$(basename "$run_arg")"
     RUN_DIR="$LOCAL_EVID/real_car_tests/$name"
-    ssh_check || exit 1
-    echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $JETSON:f1tenth_hw_evidence/real_car_tests/$name/ $RUN_DIR/"
-    rsync_j -av "$JETSON:f1tenth_hw_evidence/real_car_tests/$name/" "$RUN_DIR/" | tail -3
-    [ "${PIPESTATUS[0]}" = 0 ] || { echo "rsync failed"; exit 1; }
+    if [ $to_jetson = 1 ] && jetson_or_local; then
+        echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $JETSON:f1tenth_hw_evidence/real_car_tests/$name/ $RUN_DIR/"
+        rsync_j -av "$JETSON:f1tenth_hw_evidence/real_car_tests/$name/" "$RUN_DIR/" | tail -3
+        [ "${PIPESTATUS[0]}" = 0 ] || { echo "rsync failed"; exit 1; }
+    else
+        to_jetson=0
+        [ -f "$RUN_DIR/bag/metadata.yaml" ] || { echo "no local copy of $name in $LOCAL_EVID/real_car_tests and no Jetson: nothing to build"; exit 1; }
+        echo "using the local copy $RUN_DIR (not refreshed from the Jetson)"
+    fi
     verify_zstd "$RUN_DIR" || exit 1
 fi
 [ -f "$RUN_DIR/bag/metadata.yaml" ] || { echo "no bag in $RUN_DIR"; exit 1; }
@@ -372,10 +422,14 @@ fi
 # 4. racing line
 step "4. racing line"
 method=$(line_method) || exit 2
+solver=$(fit_solver) || exit 2
 echo "line method: $method (SESSION_LINE_METHOD=${SESSION_LINE_METHOD:-<unset> = centerline}; fit = the 11-16 Dec line)"
-echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M --method $method"
+echo "fit solver: $solver (SESSION_FIT_SOLVER=${SESSION_FIT_SOLVER:-<unset> = bvls_sparse}); line time budget: ${SESSION_LINE_TIMEOUT_S:-180} s (SESSION_LINE_TIMEOUT_S, 0 = none)"
+echo "python3 $HERE/race_path.py $FINAL/clean/map_clean.yaml $RUN_DIR --out $FINAL/path --tag $tag --start-pose 0 0 0 --flag-m $CLEAR_FLAG_M --method $method --fit-solver $solver"
 python3 "$HERE/race_path.py" "$FINAL/clean/map_clean.yaml" "$RUN_DIR" --out "$FINAL/path" --tag "$tag" \
-    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" > "$OUT/race_path.log" 2>&1 || { tail -20 "$OUT/race_path.log"; exit 1; }
+    --start-pose 0 0 0 --flag-m "$CLEAR_FLAG_M" --method "$method" --fit-solver "$solver" > "$OUT/race_path.log" 2>&1 \
+    || { grep -a '^LINE ' "$OUT/race_path.log"; tail -20 "$OUT/race_path.log"; exit 1; }
+line_timeout_report "$FINAL/path/path_$tag.json"
 python3 - "$FINAL/path/path_$tag.json" "$CLEAR_FLAG_M" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1]))
@@ -419,8 +473,10 @@ done_step "4 racing line"
 step "5. copy to the Jetson"
 D="f1tenth_hw_evidence/maps_$tag/final"
 CL="$FINAL/clean/map_clean.yaml $FINAL/clean/map_clean.pgm $FINAL/clean/map_clean.sha256"
+if [ $to_jetson = 1 ] && ! jetson_or_local; then
+    to_jetson=0                 # 21 Dec (F1): print the copy commands (below) instead of stopping
+fi
 if [ $to_jetson = 1 ]; then
-    ssh_check || { echo "copy NOT done: set up the key, then rerun with --force (or copy by hand, below)"; exit 1; }
     echo "ssh $SSH_OPTS $JETSON mkdir -p $D/clean $D/path"
     echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $CL $JETSON:$D/clean/"
     echo "rsync -av -e 'ssh $SSH_OPTS' --exclude '$EXCLUDE' $FINAL/path/ $JETSON:$D/path/"

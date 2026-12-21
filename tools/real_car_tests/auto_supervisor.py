@@ -41,7 +41,21 @@ v_max_mps with speed_profile). Evidence folder <stamp>_auto_pp_v<speed>_...; the
   After q the recorder gets up to 60 s to close, then zstd -t: BAG CHECK PASS / FAIL printed and written to
   run_info.json bag_check; the same for <run>/ekf_inputs and <run>/ftg_shadow when present (still recording ->
   RECORDING: session.sh stop runs --check-bags <run> once they are closed).
+21 Dec (B1; 20 Dec 154911: the car was moved after session.sh race started, AMCL said (2.13, -0.24) while the scan
+put it on the start mark (0.08, 0.01); PP steered at the island wall, 3 guard stops): pre-arm localization check,
+--driver pure_pursuit only. At every options press (IDLE), before the AUTO request: the newest /scan is fitted to
+/map around the current /amcl_shadow/pose (distance-transform score, truncated at ARM_FIT_TRUNC_M; grid along the AMCL
+heading +-0.6 m, across +-0.3 m, yaw +-8 deg, then refined) -> arming refused when the best fit is more than
+--arm-scan-check-m (default 0.15; 0 = off; env SESSION_ARM_SCAN_CHECK_M) or --arm-scan-check-deg (4; env
+SESSION_ARM_SCAN_CHECK_DEG) from AMCL, or when the scan / AMCL pose / map is missing: event LOCALIZATION_MISMATCH
+(pass: LOCALIZATION_OK). AMCL pose, fit pose, offset (along / across / yaw) and scores are printed; on a refusal a wider
+search (+-2.5 m, +-21 deg) says where the scan puts the car.
+21 Dec (G): a mux STOP is printed and logged (supervisor_events.csv MUX_STOP detail) as the latch name + ' | ' + the
+mux's own last_stop_snapshot (read-only, /control/status): path_reason, nearest blocking return (distance, angle),
+blocking returns, front nearest + scan_reason, proposed speed / steer, swept known fraction; a snapshot of another
+latch is not used, one older than 2 s is marked.
   python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit]
+                             [--arm-scan-check-m M] [--arm-scan-check-deg DEG]
   python3 auto_supervisor.py --check-bags RUN_DIR      (bag check of a finished run, no ROS)
   python3 auto_supervisor.py --self-test
 """
@@ -49,6 +63,7 @@ import argparse
 import collections
 import csv
 import json
+import math
 import os
 import signal
 import subprocess
@@ -80,6 +95,18 @@ EKF_AUTO_MIN_HZ = 20.0      # while ARMED: below this for more than EKF_LOW_FOR_
 EKF_LOW_FOR_S = 0.5
 EKF_GAP_S = 0.3             # while ARMED: no /ekf/odom for this long -> latched stop
 EKF_RESTART_TEXT = 'restart the stack: q here, session.sh stop, then the same session.sh phase again'
+# 21 Dec (B1) pre-arm localization check (--driver pure_pursuit): scan-to-map fit vs AMCL at every options press
+AMCL_TOPIC = '/amcl_shadow/pose'
+ARM_SCAN_CHECK_M = 0.15     # refuse when the fit is farther than this from AMCL (0 = check off)
+ARM_SCAN_CHECK_DEG = 4.0    # ... or turned more than this
+ARM_FIT_ALONG_M = 0.6       # search window around AMCL: along its heading
+ARM_FIT_ACROSS_M = 0.3      # across
+ARM_FIT_YAW_DEG = 8.0
+ARM_FIT_TRUNC_M = 0.30      # distance-transform truncation (beams on unmapped objects / people count at most this)
+ARM_FIT_RANGE_M = (0.35, 12.0)   # beams used: beyond the car's self mask (0.30 m), inside the reliable range
+ARM_FIT_POINTS = 240        # at most this many beams (evenly sub-sampled)
+ARM_FIT_SCAN_TTL_S = 0.5    # newest /scan older than this = no scan
+ARM_FIT_WIDE_M = 2.5        # refusal only: wider search (+- this, both axes, +-21 deg) to say where the car is
 
 
 class EkfRate:
@@ -126,6 +153,43 @@ class ClockWatch:
         return None
 
 
+STOP_SNAPSHOT_STALE_S = 2.0     # 21 Dec (G): a snapshot recorded longer ago than this is marked old
+
+
+def stop_snapshot_text(mux, wall_now=None):
+    """21 Dec (G): /control/status dict -> the mux's last_stop_snapshot in one line ('' when there is none, or it
+    belongs to another latch than last_stop_reason). Read-only; field names as physical_drive_mux publishes them."""
+    mux = mux or {}
+    snap = mux.get('last_stop_snapshot') or {}
+    why = mux.get('last_stop_reason')
+    if not isinstance(snap, dict) or not snap or (why and snap.get('stop_reason') != why):
+        return ''
+    parts = []
+    if snap.get('path_reason'):
+        parts.append('path %s' % snap['path_reason'])
+    blk = [b for b in snap.get('closest_blocking_returns') or [] if isinstance(b, dict) and b.get('distance_m') is not None]
+    if blk:
+        b = min(blk, key=lambda q: float(q['distance_m']))
+        parts.append('nearest obstacle %.2f m at %+.1f deg' % (float(b['distance_m']), float(b.get('angle_deg') or 0.0)))
+    elif snap.get('nearest_path_obstacle_m') is not None:
+        parts.append('nearest obstacle %.2f m' % float(snap['nearest_path_obstacle_m']))
+    if snap.get('blocking_return_count') is not None:
+        parts.append('%d blocking returns' % int(snap['blocking_return_count']))
+    if snap.get('nearest_front_m') is not None:
+        parts.append('front %.2f m (%s)' % (float(snap['nearest_front_m']), snap.get('scan_reason')))
+    if snap.get('proposed_speed_mps') is not None or snap.get('proposed_steer_rad') is not None:
+        parts.append('proposed %.2f m/s / %+.3f rad' % (float(snap.get('proposed_speed_mps') or 0.0),
+                                                        float(snap.get('proposed_steer_rad') or 0.0)))
+    if snap.get('swept_known_fraction') is not None:
+        parts.append('swept known %.1f %%' % (100.0 * float(snap['swept_known_fraction'])))
+    if snap.get('mode_before_tick'):
+        parts.append('mode before %s' % snap['mode_before_tick'])
+    rec = snap.get('recorded_unix_s')
+    if wall_now is not None and rec is not None and wall_now - float(rec) > STOP_SNAPSHOT_STALE_S:
+        parts.append('snapshot %.1f s old' % (wall_now - float(rec)))
+    return ', '.join(parts)
+
+
 class AutoHold:
     """Pure state machine (time injected). step() -> (hold, request or None). States IDLE, REQUESTED, ARMED,
     KILLED, DONE. mux = latest /control/status dict (or None)."""
@@ -161,8 +225,10 @@ class AutoHold:
             self.t_ekf_low = None
         return None
 
-    def step(self, now, problem, r1, key, mux, ekf=None):
-        """ekf (13 Dec) = (rate_hz, age_s) of /ekf/odom when the run's odom source is ekf, else None (no watchdog)"""
+    def step(self, now, problem, r1, key, mux, ekf=None, loc=None):
+        """ekf (13 Dec) = (rate_hz, age_s) of /ekf/odom when the run's odom source is ekf, else None (no watchdog)
+        loc (21 Dec, B1) = the pre-arm localization check made for THIS options press (arm_scan_check() dict with ok /
+        detail / text), None = check off or no options press: not ok -> LOCALIZATION_MISMATCH, stays IDLE"""
         mode = (mux or {}).get('mode')
         req = None
         if self.state != 'ARMED':
@@ -191,7 +257,12 @@ class AutoHold:
                     self.log(now, 'ARM_REFUSED_EKF', '%.1f Hz' % ekf[0])
                     self.message = ('not armed: %s %.1f Hz < %.0f Hz (EKF overloaded or down: %s)'
                                     % (EKF_TOPIC, ekf[0], EKF_ARM_MIN_HZ, EKF_RESTART_TEXT))
+                elif loc is not None and not loc.get('ok'):
+                    self.log(now, 'LOCALIZATION_MISMATCH', loc.get('detail', ''))
+                    self.message = '*** LOCALIZATION_MISMATCH *** not armed: %s' % loc.get('text', '')
                 else:
+                    if loc is not None:
+                        self.log(now, 'LOCALIZATION_OK', loc.get('detail', ''))
                     self._to(now, 'REQUESTED', 'AUTO_REQUEST', '', 'AUTO requested, waiting for AUTO_READY')
                     self.t_req = now
                     return False, 'AUTO'
@@ -225,7 +296,9 @@ class AutoHold:
             return False, None
         if mode not in ('AUTO_READY', 'AUTO_ACTIVE'):          # mux left AUTO (latched STOP, status lost, ...)
             why = (mux or {}).get('last_stop_reason')
-            self._to(now, 'IDLE', 'MUX_STOP', str(why), 'MUX STOP: %s. Release R1, options = re-arm' % why)
+            snap = stop_snapshot_text(mux, time.time())          # 21 Dec (G): the mux's own snapshot, read-only
+            self._to(now, 'IDLE', 'MUX_STOP', str(why) + (' | ' + snap if snap else ''),
+                     'MUX STOP: %s%s. Release R1, options = re-arm' % (why, ' (%s)' % snap if snap else ''))
             return False, None
         if r1:
             self.was_held = True
@@ -392,6 +465,471 @@ def auto_problems(st, drv, n_exploration, conv, steer_issue, timeout_ok, speed_m
     if not brake_gate[0]:
         out.append(brake_gate[1])
     return out
+
+
+# ---------------------------------------------------------------- 21 Dec (B1): pre-arm localization check
+
+def _wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+class FitMap:
+    """21 Dec (B1): occupancy grid -> distance (m) to the nearest occupied cell, truncated at ARM_FIT_TRUNC_M.
+    occ[row, col], row 0 = the lowest y (nav_msgs/OccupancyGrid order); origin = (x, y[, yaw]) of cell (0, 0)."""
+
+    def __init__(self, occ, res, origin):
+        import numpy as np
+        from scipy import ndimage
+        self.occ = np.asarray(occ, bool)
+        self.res = float(res)
+        self.ox, self.oy = float(origin[0]), float(origin[1])
+        self.oyaw = float(origin[2]) if len(origin) > 2 else 0.0
+        self.h, self.w = self.occ.shape
+        # SIGNED distance to the wall surface (+ outside, - inside an occupied blob; cell centres +-res/2 next to the
+        # surface, so the bilinear field crosses 0 on it), truncated at +-ARM_FIT_TRUNC_M; the fit cost is |sd|.
+        # A one-sided field (0 inside walls) let forward beams sink into thick walls for free: ~3 cm bias along the
+        # heading on the synthetic room (the rear 90 deg of the LiDAR are blind)
+        out = ndimage.distance_transform_edt(~self.occ) * self.res - 0.5 * self.res
+        ins = ndimage.distance_transform_edt(self.occ) * self.res - 0.5 * self.res
+        self.sd = np.clip(np.where(self.occ, -ins, out), -ARM_FIT_TRUNC_M, ARM_FIT_TRUNC_M).astype(np.float32)
+        gy, gx = np.gradient(self.sd.astype(np.float64), self.res)
+        flat = np.abs(self.sd) >= ARM_FIT_TRUNC_M - 1e-6                     # truncated: no pull
+        gx[flat], gy[flat] = 0.0, 0.0
+        if self.oyaw:                                                         # gradient in the world frame
+            c, s = math.cos(self.oyaw), math.sin(self.oyaw)
+            gx, gy = c * gx - s * gy, s * gx + c * gy
+        # padded by one cell (truncation / no gradient): every point outside the grid reads the border
+        self._sd = np.pad(self.sd, 1, constant_values=ARM_FIT_TRUNC_M)
+        self._gx = np.pad(gx.astype(np.float32), 1)
+        self._gy = np.pad(gy.astype(np.float32), 1)
+
+    @classmethod
+    def from_msg(cls, msg):
+        """nav_msgs/OccupancyGrid (map_republisher: 100 occupied, 0 free, -1 unknown) -> FitMap"""
+        import numpy as np
+        info = msg.info
+        data = np.asarray(msg.data, dtype=np.int8).reshape(int(info.height), int(info.width))
+        q = info.origin.orientation
+        return cls(data >= 50, info.resolution,
+                   (info.origin.position.x, info.origin.position.y, 2.0 * math.atan2(q.z, q.w)))
+
+    def _cells(self, X, Y):
+        """world -> continuous cell coordinates (cell (0, 0) spans [0, 1)) in the padded arrays"""
+        dx, dy = X - self.ox, Y - self.oy
+        if self.oyaw:
+            c, s = math.cos(self.oyaw), math.sin(self.oyaw)
+            dx, dy = c * dx + s * dy, -s * dx + c * dy
+        return dx / self.res + 1.0, dy / self.res + 1.0
+
+    def _bilinear(self, fx, fy, arrays):
+        import numpy as np
+        u, v = fx - 0.5, fy - 0.5
+        i0 = np.clip(np.floor(u).astype(np.intp), 0, self.w)
+        j0 = np.clip(np.floor(v).astype(np.intp), 0, self.h)
+        a = np.clip(u - i0, 0.0, 1.0)
+        b = np.clip(v - j0, 0.0, 1.0)
+        w00, w10, w01, w11 = (1 - a) * (1 - b), a * (1 - b), (1 - a) * b, a * b
+        return [A[j0, i0] * w00 + A[j0, i0 + 1] * w10 + A[j0 + 1, i0] * w01 + A[j0 + 1, i0 + 1] * w11
+                for A in arrays]
+
+    def score(self, X, Y, interp=False):
+        """mean |signed distance| of the points (last axis; outside the grid = the truncation) -> array over the
+        leading axes (lower = better). interp False = nearest cell (coarse grid), True = bilinear"""
+        import numpy as np
+        fx, fy = self._cells(X, Y)
+        if interp:
+            v = self._bilinear(fx, fy, [self._sd])[0]
+        else:
+            i = np.clip(np.floor(fx).astype(np.intp), 0, self.w + 1)
+            j = np.clip(np.floor(fy).astype(np.intp), 0, self.h + 1)
+            v = self._sd[j, i]
+        return np.abs(v).mean(axis=-1)
+
+    def sample(self, X, Y):
+        """bilinear signed distance and its world-frame gradient at the points -> (sd, dx, dy)"""
+        fx, fy = self._cells(X, Y)
+        return tuple(self._bilinear(fx, fy, [self._sd, self._gx, self._gy]))
+
+
+def scan_points(ranges, angle_min, angle_inc, laser=(0.0, 0.0, 0.0), rng=ARM_FIT_RANGE_M, n_max=ARM_FIT_POINTS):
+    """LaserScan ranges -> beam end points in base_link (x, y arrays); laser = base_link -> laser (x, y, yaw)"""
+    import numpy as np
+    r = np.asarray(ranges, dtype=np.float64)
+    a = angle_min + angle_inc * np.arange(r.size) + laser[2]
+    idx = np.nonzero(np.isfinite(r) & (r > rng[0]) & (r < rng[1]))[0]
+    if idx.size > n_max:
+        idx = idx[np.linspace(0, idx.size - 1, n_max).round().astype(int)]
+    return laser[0] + r[idx] * np.cos(a[idx]), laser[1] + r[idx] * np.sin(a[idx])
+
+
+def _grid_scores(fm, bx, by, pose, along, across, yaws, interp):
+    """scores of every pose pose (+) along / across (pose heading frame) x yaw offsets -> (scores, poses n x 3)"""
+    import numpy as np
+    x0, y0, t0 = pose
+    AA, CC = np.meshgrid(along, across, indexing='ij')
+    AA, CC = AA.ravel(), CC.ravel()
+    px = x0 + AA * math.cos(t0) - CC * math.sin(t0)
+    py = y0 + AA * math.sin(t0) + CC * math.cos(t0)
+    sc, ps = [], []
+    for dth in yaws:
+        th = t0 + dth
+        c, s = math.cos(th), math.sin(th)
+        X = px[:, None] + (bx * c - by * s)[None, :]
+        Y = py[:, None] + (bx * s + by * c)[None, :]
+        sc.append(fm.score(X, Y, interp))
+        ps.append(np.c_[px, py, np.full(px.size, th)])
+    return np.concatenate(sc), np.concatenate(ps)
+
+
+def refine_pose(fm, bx, by, pose, iters=15):
+    """Gauss-Newton on the bilinear signed distance field (residual = signed distance of each beam end point to the
+    wall surface; beams at the truncation have no gradient and drop out), damped, steps capped at 5 cm / 1 deg
+    -> (score, pose)"""
+    import numpy as np
+    x, y, t = pose
+    for _ in range(iters):
+        c, s = math.cos(t), math.sin(t)
+        X, Y = x + bx * c - by * s, y + bx * s + by * c
+        d, gx, gy = fm.sample(X, Y)
+        J = np.c_[gx, gy, gx * (-bx * s - by * c) + gy * (bx * c - by * s)]
+        H = J.T @ J + np.diag([1e-3, 1e-3, 1e-3])
+        dx = -np.linalg.solve(H, J.T @ d)
+        dx[:2] = np.clip(dx[:2], -0.05, 0.05)
+        dx[2] = float(np.clip(dx[2], -math.radians(1.0), math.radians(1.0)))
+        x, y, t = x + dx[0], y + dx[1], t + dx[2]
+        if abs(dx[0]) < 1e-4 and abs(dx[1]) < 1e-4 and abs(dx[2]) < 1e-4:
+            break
+    c, s = math.cos(t), math.sin(t)
+    return float(fm.score((x + bx * c - by * s)[None, :], (y + bx * s + by * c)[None, :], True)[0]), \
+        (float(x), float(y), float(_wrap(t)))
+
+
+def scan_fit(fm, bx, by, pose, along_m=ARM_FIT_ALONG_M, across_m=ARM_FIT_ACROSS_M, yaw_deg=ARM_FIT_YAW_DEG,
+             step_m=0.1, step_deg=2.0, top=3):
+    """best pose of the scan points (bx, by in base_link) on fm near pose (x, y, yaw): coarse grid (step_m /
+    step_deg, nearest cell) over +-along_m (pose heading) x +-across_m x +-yaw_deg, the top distinct candidates
+    refined by Gauss-Newton on the bilinear distance transform (refine_pose), the best one polished on a bilinear
+    grid (+-2 cm in 1 cm, +-0.75 deg in 0.25 deg; the minimum is flat in yaw) -> (score, (x, y, yaw))"""
+    import numpy as np
+
+    def ax(half, step):
+        n = int(round(half / step))
+        return np.arange(-n, n + 1) * step
+    sc, ps = _grid_scores(fm, bx, by, pose, ax(along_m, step_m), ax(across_m, step_m),
+                          np.radians(ax(yaw_deg, step_deg)), False)
+    cands = []
+    for k in np.argsort(sc, kind='stable'):
+        if all(math.hypot(ps[k, 0] - q[0], ps[k, 1] - q[1]) > 1.5 * step_m or
+               abs(_wrap(ps[k, 2] - q[2])) > math.radians(1.5 * step_deg) for q in cands):
+            cands.append(tuple(ps[k]))
+        if len(cands) >= top:
+            break
+    best = (float('inf'), None)
+    for c in cands:
+        r = refine_pose(fm, bx, by, c)
+        if r[0] < best[0]:
+            best = r
+    s2, p2 = _grid_scores(fm, bx, by, best[1], ax(0.02, 0.01), ax(0.02, 0.01), np.radians(ax(0.75, 0.25)), True)
+    k = int(np.argmin(s2))
+    if s2[k] < best[0]:
+        best = (float(s2[k]), (float(p2[k, 0]), float(p2[k, 1]), float(_wrap(p2[k, 2]))))
+    return best
+
+
+def loc_check_on(driver, max_m):
+    """21 Dec (B1): the check runs with --driver pure_pursuit (AMCL) and arm_scan_check_m > 0"""
+    return driver == 'pure_pursuit' and float(max_m) > 0.0
+
+
+def arm_scan_check(fm, scan, amcl, max_m=ARM_SCAN_CHECK_M, max_deg=ARM_SCAN_CHECK_DEG, scan_age=0.0,
+                   laser=(0.0, 0.0, 0.0), wide=True):
+    """21 Dec (B1): the pre-arm localization check. fm = FitMap of /map (None = no map), scan = (ranges, angle_min,
+    angle_increment) of the newest /scan (None = none) received scan_age s ago, amcl = (x, y, yaw) of the current
+    /amcl_shadow/pose (None = none). ok = every input present and the best scan fit within max_m and max_deg of
+    AMCL. -> dict(ok, text (printed), detail (events csv), amcl, fit, offset_m, along_m, across_m, dyaw_deg,
+    score_amcl, score_fit, cpu_ms, wide (refusal only: where the scan puts the car within +-ARM_FIT_WIDE_M))"""
+    t0 = time.process_time()
+    missing = [n for n, v in (('/map', fm), ('/scan', scan), (AMCL_TOPIC, amcl)) if v is None]
+    if scan is not None and scan_age > ARM_FIT_SCAN_TTL_S:
+        missing.append('/scan (newest %.2f s old > %.1f s)' % (scan_age, ARM_FIT_SCAN_TTL_S))
+    if missing:
+        t = 'no %s: the scan-to-map check cannot run (session.sh race starts map_republisher + AMCL)' % ', '.join(
+            missing)
+        return dict(ok=False, text=t, detail=t)
+    bx, by = scan_points(scan[0], scan[1], scan[2], laser)
+    if bx.size < 30:
+        t = 'only %d usable /scan beams (%.2f-%.1f m)' % (bx.size, ARM_FIT_RANGE_M[0], ARM_FIT_RANGE_M[1])
+        return dict(ok=False, text=t, detail=t)
+    ax_, ay_, at_ = (float(v) for v in amcl)
+    c, s = math.cos(at_), math.sin(at_)
+    s_amcl = float(fm.score((ax_ + bx * c - by * s)[None, :], (ay_ + bx * s + by * c)[None, :], True)[0])
+    s_fit, (fx, fy, ft) = scan_fit(fm, bx, by, (ax_, ay_, at_))
+    dx, dy = fx - ax_, fy - ay_
+    along, across = dx * c + dy * s, -dx * s + dy * c
+    off, dyaw = math.hypot(dx, dy), math.degrees(_wrap(ft - at_))
+    ok = off <= max_m and abs(dyaw) <= max_deg
+    r = dict(ok=bool(ok), amcl=[round(ax_, 3), round(ay_, 3), round(math.degrees(at_), 2)],
+             fit=[round(fx, 3), round(fy, 3), round(math.degrees(ft), 2)], offset_m=round(off, 3),
+             along_m=round(along, 3), across_m=round(across, 3), dyaw_deg=round(dyaw, 2),
+             score_amcl=round(s_amcl, 4), score_fit=round(s_fit, 4), beams=int(bx.size), wide=None)
+    if not ok and wide:
+        sw, pw = scan_fit(fm, bx[::2], by[::2], (ax_, ay_, at_), ARM_FIT_WIDE_M, ARM_FIT_WIDE_M, 21.0, 0.2, 3.0)
+        r['wide'] = dict(pose=[round(pw[0], 3), round(pw[1], 3), round(math.degrees(pw[2]), 2)], score=round(sw, 4),
+                         offset_m=round(math.hypot(pw[0] - ax_, pw[1] - ay_), 3),
+                         dyaw_deg=round(math.degrees(_wrap(pw[2] - at_)), 2))
+    r['cpu_ms'] = round(1000.0 * (time.process_time() - t0), 1)
+    r['detail'] = ('amcl (%.3f, %.3f, %.2f deg) fit (%.3f, %.3f, %.2f deg) offset %.3f m (along %+.3f across %+.3f) '
+                   'yaw %+.2f deg score amcl %.4f fit %.4f (limits %.2f m / %.1f deg)%s'
+                   % (ax_, ay_, math.degrees(at_), fx, fy, math.degrees(ft), off, along, across, dyaw, s_amcl, s_fit,
+                      max_m, max_deg, '' if r['wide'] is None else ' wide search: (%.3f, %.3f, %.2f deg) %.3f m / '
+                      '%+.2f deg from amcl, score %.4f' % tuple(r['wide']['pose'] + [r['wide']['offset_m'],
+                                                                                     r['wide']['dyaw_deg'],
+                                                                                     r['wide']['score']])))
+    if ok:
+        r['text'] = 'localization check OK: ' + r['detail']
+    else:
+        r['text'] = ('AMCL disagrees with the scan: %s. The car is not where AMCL thinks: put it back on the start '
+                     'mark (or restart the phase: session.sh stop, session.sh race ...), then options again'
+                     % r['detail'])
+    return r
+
+
+class LocCheck:
+    """21 Dec (B1): the supervisor's inputs for the pre-arm check (newest /scan, /amcl_shadow/pose, /map; the ROS
+    callbacks call on_*, thread-safe) and the check itself. The FitMap is rebuilt only when the grid changes."""
+
+    def __init__(self, max_m=ARM_SCAN_CHECK_M, max_deg=ARM_SCAN_CHECK_DEG, laser=(0.0, 0.0, 0.0), say=print):
+        self.max_m, self.max_deg, self.laser, self.say = float(max_m), float(max_deg), tuple(laser), say
+        self.lock = threading.Lock()
+        self.scan = self.scan_at = self.amcl = self.map_msg = None
+        self.fm, self.map_key = None, None
+
+    def on_scan(self, msg, now):
+        with self.lock:
+            self.scan, self.scan_at = msg, now
+
+    def on_amcl(self, msg):
+        q = msg.pose.pose.orientation
+        with self.lock:
+            self.amcl = (float(msg.pose.pose.position.x), float(msg.pose.pose.position.y),
+                         2.0 * math.atan2(q.z, q.w))
+
+    def on_map(self, msg):
+        with self.lock:
+            self.map_msg = msg
+
+    def has_map(self):
+        with self.lock:
+            return self.map_msg is not None
+
+    def fitmap(self):
+        """FitMap of the newest /map (rebuilt when its size, origin or cells change) or None"""
+        import zlib
+        import numpy as np
+        with self.lock:
+            mm = self.map_msg
+        if mm is None:
+            return None
+        i = mm.info
+        key = (int(i.width), int(i.height), round(float(i.resolution), 6), round(float(i.origin.position.x), 4),
+               round(float(i.origin.position.y), 4), zlib.crc32(np.asarray(mm.data, dtype=np.int8).tobytes()))
+        if key != self.map_key:
+            t0 = time.process_time()
+            self.fm, self.map_key = FitMap.from_msg(mm), key
+            self.say('localization check: /map %dx%d at %.3f m prepared (%.0f ms)'
+                     % (i.width, i.height, i.resolution, 1000 * (time.process_time() - t0)))
+        return self.fm
+
+    def check(self, now):
+        """the check for this options press -> arm_scan_check dict (printed)"""
+        fm = self.fitmap()
+        with self.lock:
+            sc, sc_at, am = self.scan, self.scan_at, self.amcl
+        scan = None if sc is None else (sc.ranges, float(sc.angle_min), float(sc.angle_increment))
+        r = arm_scan_check(fm, scan, am, self.max_m, self.max_deg, (now - sc_at) if sc_at is not None else 0.0,
+                           self.laser)
+        self.say(('%s (%.0f ms)' % (r['text'], r.get('cpu_ms', 0.0))) if r['ok'] else
+                 '\a\nLOCALIZATION_MISMATCH: %s (%.0f ms)' % (r['text'], r.get('cpu_ms', 0.0)))
+        return r
+
+
+def _synthetic_fit_map(res=0.05):
+    """21 Dec (B1) self-test: an 8 x 5 m room with an island and two boxes (asymmetric) -> FitMap"""
+    import numpy as np
+    W, H = int(10 / res), int(7 / res)
+    ox, oy = -5.0, -3.5
+    X, Y = np.meshgrid(ox + (np.arange(W) + 0.5) * res, oy + (np.arange(H) + 0.5) * res)
+    occ = (np.abs(X) > 4.0) | (np.abs(Y) > 2.5)                      # walls (outside the room = solid)
+    occ &= (np.abs(X) < 4.1) & (np.abs(Y) < 2.6)                     # 10 cm thick
+    occ |= (np.abs(X) < 2.0) & (np.abs(Y) < 0.6) & ~((np.abs(X) < 1.9) & (np.abs(Y) < 0.5))   # island outline
+    occ |= (np.abs(X - 3.3) < 0.2) & (np.abs(Y - 1.9) < 0.3)         # box, north-east corner
+    occ |= (np.abs(X + 2.8) < 0.15) & (np.abs(Y + 2.2) < 0.15)       # box, south-west
+    return FitMap(occ, res, (ox, oy))
+
+
+def _synthetic_scan(fm, pose, laser=(0.215, 0.0, 0.0), n=1440, rmax=12.0, noise=0.01, seed=3):
+    """ray cast of fm.occ from pose (base_link) -> ranges (inf = no return; LiDAR fov -135.75 .. 134.25 deg)"""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    x, y, th = pose
+    lx, ly = x + laser[0] * math.cos(th) - laser[1] * math.sin(th), y + laser[0] * math.sin(th) + laser[1] * math.cos(th)
+    ang = -math.pi + 2 * math.pi / n * np.arange(n)
+    steps = np.arange(0.02, rmax, 0.01)
+    a = th + laser[2] + ang
+    PX, PY = lx + steps[None, :] * np.cos(a)[:, None], ly + steps[None, :] * np.sin(a)[:, None]
+    i, j = np.floor((PX - fm.ox) / fm.res).astype(int), np.floor((PY - fm.oy) / fm.res).astype(int)
+    ok = (i >= 0) & (j >= 0) & (i < fm.w) & (j < fm.h)
+    hit = ok & fm.occ[np.clip(j, 0, fm.h - 1), np.clip(i, 0, fm.w - 1)]
+    r = np.where(hit.any(axis=1), steps[np.argmax(hit, axis=1)], np.inf) + rng.normal(0, noise, n)
+    deg = np.degrees(ang)
+    r[(deg < -135.75) | (deg > 134.25)] = np.inf
+    return r, -math.pi, 2 * math.pi / n
+
+
+def self_test_21dec_loc():
+    """21 Dec (B1): pre-arm localization check on a synthetic room: AMCL right -> OK; 2 m along / 0.25 m across /
+    6 deg off -> LOCALIZATION_MISMATCH (the wide search finds the car); missing or stale inputs refused; state machine"""
+    laser = (0.215, 0.0, 0.0)
+    fm = _synthetic_fit_map()
+    truth = (-1.0, -1.55, math.radians(3.0))                      # on the south straight, heading east
+    scan = _synthetic_scan(fm, truth, laser)
+    r = arm_scan_check(fm, scan, truth, laser=laser)
+    assert r['ok'] and r['offset_m'] < 0.03 and abs(r['dyaw_deg']) < 0.5 and r['wide'] is None, r['detail']
+    near = arm_scan_check(fm, scan, (truth[0] + 0.08, truth[1] - 0.05, truth[2] + math.radians(2.0)), laser=laser)
+    assert near['ok'] and abs(near['fit'][0] - truth[0]) < 0.03 and abs(near['fit'][1] - truth[1]) < 0.03, near['detail']
+    far = arm_scan_check(fm, scan, (truth[0] + 2.0, truth[1], truth[2]), laser=laser)     # 154911-like: 2 m along
+    assert not far['ok'] and far['offset_m'] > 0.15, far['detail']
+    assert far['wide'] and abs(far['wide']['offset_m'] - 2.0) < 0.1, far['wide']
+    assert 'LOCALIZATION' not in far['text'] and 'start mark' in far['text']
+    lat = arm_scan_check(fm, scan, (truth[0], truth[1] + 0.25, truth[2]), laser=laser)
+    assert not lat['ok'] and abs(lat['across_m'] + 0.25) < 0.04, lat['detail']
+    yaw = arm_scan_check(fm, scan, (truth[0], truth[1], truth[2] + math.radians(6.0)), laser=laser)
+    assert not yaw['ok'] and abs(yaw['dyaw_deg'] + 6.0) < 0.6 and yaw['offset_m'] < 0.1, yaw['detail']
+    assert arm_scan_check(fm, scan, (truth[0], truth[1], truth[2] + math.radians(6.0)), 0.15, 7.0, laser=laser)['ok']
+    for args, want in (((None, scan, truth), 'no /map'), ((fm, None, truth), 'no /scan'),
+                       ((fm, scan, None), 'no ' + AMCL_TOPIC)):
+        m = arm_scan_check(*args, laser=laser)
+        assert not m['ok'] and want in m['text'], m['text']
+    stale = arm_scan_check(fm, scan, truth, scan_age=1.0, laser=laser)
+    assert not stale['ok'] and 'old' in stale['text'], stale['text']
+    blind = arm_scan_check(fm, ([float('inf')] * len(scan[0]), scan[1], scan[2]), truth, laser=laser)
+    assert not blind['ok'] and 'usable' in blind['text']
+    assert loc_check_on('pure_pursuit', 0.15) and not loc_check_on('pure_pursuit', 0.0) and \
+        not loc_check_on('reactive', 0.15)
+    # state machine: a failed check refuses the options press (event LOCALIZATION_MISMATCH, no AUTO request)
+    m = AutoHold()
+    assert m.step(0.0, None, False, 'n', dict(mode='STOP'), None, far) == (False, None) and m.state == 'IDLE'
+    assert m.events[-1]['event'] == 'LOCALIZATION_MISMATCH' and 'LOCALIZATION_MISMATCH' in m.message
+    assert m.step(0.1, None, False, 'n', dict(mode='STOP'), None, r) == (False, 'AUTO') and m.state == 'REQUESTED'
+    assert [e['event'] for e in m.events[-2:]] == ['LOCALIZATION_OK', 'AUTO_REQUEST']
+    m2 = AutoHold()                                               # check off (None): unchanged behaviour
+    assert m2.step(0.0, None, False, 'n', dict(mode='STOP')) == (False, 'AUTO') and \
+        [e['event'] for e in m2.events] == ['AUTO_REQUEST']
+    m3 = AutoHold()                                               # R1 held: refused for R1 first, no event
+    assert m3.step(0.0, None, True, 'n', dict(mode='STOP'), None, far) == (False, None) and not m3.events
+    # LocCheck = the node side: real nav_msgs / sensor_msgs / geometry_msgs objects when ROS is sourced
+    import numpy as np
+    try:
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from nav_msgs.msg import OccupancyGrid
+        from sensor_msgs.msg import LaserScan
+        kind = 'ROS messages'
+    except ImportError:
+        from types import SimpleNamespace as NS
+        kind = 'plain objects (ROS not sourced)'
+
+        def OccupancyGrid():
+            return NS(info=NS(width=0, height=0, resolution=0.0, origin=NS(position=NS(x=0.0, y=0.0, z=0.0),
+                                                                        orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0))),
+                      data=[])
+
+        def LaserScan():
+            return NS(ranges=[], angle_min=0.0, angle_increment=0.0)
+
+        def PoseWithCovarianceStamped():
+            return NS(pose=NS(pose=NS(position=NS(x=0.0, y=0.0, z=0.0), orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0))))
+    grid = OccupancyGrid()
+    grid.info.width, grid.info.height, grid.info.resolution = fm.w, fm.h, fm.res
+    grid.info.origin.position.x, grid.info.origin.position.y = fm.ox, fm.oy
+    grid.data = [int(v) for v in np.where(fm.occ, 100, 0).astype(np.int8).ravel()]
+    ls = LaserScan()
+    ls.angle_min, ls.angle_increment = float(scan[1]), float(scan[2])
+    ls.ranges = [float(v) for v in scan[0]]
+
+    def pose_msg(x, y, th):
+        pm = PoseWithCovarianceStamped()
+        pm.pose.pose.position.x, pm.pose.pose.position.y = float(x), float(y)
+        pm.pose.pose.orientation.z, pm.pose.pose.orientation.w = math.sin(th / 2.0), math.cos(th / 2.0)
+        return pm
+    said = []
+    lc = LocCheck(0.15, 4.0, laser, said.append)
+    assert not lc.check(10.0)['ok'] and 'no /map, /scan, ' + AMCL_TOPIC in said[-1]
+    lc.on_map(grid)
+    lc.on_scan(ls, 10.0)
+    lc.on_amcl(pose_msg(*truth))
+    ok = lc.check(10.1)
+    assert ok['ok'] and ok['offset_m'] < 0.03 and said[-1].startswith('localization check OK'), said[-1]
+    assert sum('prepared' in t for t in said) == 1
+    lc.on_amcl(pose_msg(truth[0] + 2.0, truth[1], truth[2]))
+    bad = lc.check(10.2)
+    assert not bad['ok'] and said[-1].startswith('\a\nLOCALIZATION_MISMATCH: AMCL disagrees'), said[-1]
+    assert not lc.check(11.0)['ok'] and 'old' in said[-1]                   # the scan is 1.0 s old by now
+    grid2 = OccupancyGrid()                                                  # republished, same cells: no rebuild
+    grid2.info, grid2.data = grid.info, list(grid.data)
+    lc.on_map(grid2)
+    lc.on_scan(ls, 12.0)
+    lc.on_amcl(pose_msg(*truth))
+    assert lc.check(12.0)['ok'] and sum('prepared' in t for t in said) == 1
+    grid2.data[0] = 100                                                      # changed cells: rebuilt
+    lc.on_map(grid2)
+    assert lc.check(12.0)['ok'] and sum('prepared' in t for t in said) == 2
+    print('PASS: 21 Dec B1 pre-arm localization check (synthetic room): AMCL on the car -> OK (fit %.3f m / %.2f deg);'
+          % (r['offset_m'], r['dyaw_deg']))
+    print('      2 m along -> REFUSED %.2f m (wide search %.2f m), 0.25 m across -> REFUSED, 6 deg -> REFUSED (7 deg limit: OK);'
+          % (far['offset_m'], far['wide']['offset_m']))
+    print('      no map / scan / AMCL, stale scan, no usable beams -> REFUSED; LOCALIZATION_MISMATCH keeps IDLE (no AUTO);')
+    print('      LOCALIZATION_OK then AUTO_REQUEST; check off / reactive driver = unchanged. cpu %.0f ms (pass), %.0f ms (refusal + wide)'
+          % (r['cpu_ms'], far['cpu_ms']))
+    print('      LocCheck (node side, %s): OccupancyGrid / LaserScan / PoseWithCovarianceStamped -> OK / MISMATCH printed,'
+          % kind)
+    print('      missing inputs, stale scan; the map is prepared once and again only when its cells change.')
+
+
+def self_test_21dec_stop():
+    """21 Dec (G): the mux snapshot next to the latch name (161827's real snapshot, trimmed)"""
+    snap = {"recorded_unix_s": 1797772744.471, "stop_reason": "LATCH_STOP_FRONT_SCAN_NOT_CLEAR",
+            "mode_before_tick": "AUTO_ACTIVE", "proposed_speed_mps": 2.3751, "proposed_steer_rad": -0.0262,
+            "scan_fresh": True, "scan_reason": "OBSTACLE_NEAR", "nearest_front_m": 0.74,
+            "path_reason": "MEASURED_OBSTACLE_IN_SWEPT_PATH", "nearest_path_obstacle_m": 1.365,
+            "blocking_return_count": 10, "closest_blocking_returns": [
+                {"distance_m": 1.39, "angle_deg": 2.25}, {"distance_m": 1.365, "angle_deg": 2.5}],
+            "swept_known_fraction": 0.9957}
+    mux = dict(mode='STOP', last_stop_reason='LATCH_STOP_FRONT_SCAN_NOT_CLEAR', last_stop_snapshot=snap)
+    t = stop_snapshot_text(mux, 1797772744.6)
+    want = ('path MEASURED_OBSTACLE_IN_SWEPT_PATH, nearest obstacle 1.36 m at +2.5 deg, 10 blocking returns, front '
+            '0.74 m (OBSTACLE_NEAR), proposed 2.38 m/s / -0.026 rad, swept known 99.6 %, mode before AUTO_ACTIVE')
+    assert t == want, t
+    assert stop_snapshot_text(mux, 1797772750.0).endswith('snapshot 5.5 s old')
+    assert stop_snapshot_text(dict(mux, last_stop_reason='AUTO_HOLD_RELEASED_OR_STALE'), 0) == ''   # other latch
+    assert stop_snapshot_text(dict(mode='STOP', last_stop_reason='X'), 0) == '' and stop_snapshot_text(None) == ''
+    m = AutoHold()
+    m.step(0.0, None, False, 'n', dict(mode='STOP'))
+    m.step(0.1, None, False, None, dict(mode='AUTO_READY'))
+    m.step(0.2, None, True, None, dict(mode='AUTO_ACTIVE'))
+    assert m.step(0.3, None, True, None, mux) == (False, None) and m.state == 'IDLE'
+    e = m.events[-1]
+    assert e['event'] == 'MUX_STOP' and e['detail'].startswith('LATCH_STOP_FRONT_SCAN_NOT_CLEAR | path MEASURED_'), e
+    assert e['detail'].split(' | ')[0] == 'LATCH_STOP_FRONT_SCAN_NOT_CLEAR'
+    assert m.message.startswith('MUX STOP: LATCH_STOP_FRONT_SCAN_NOT_CLEAR (path MEASURED_OBSTACLE_IN_SWEPT_PATH, '
+                                'nearest obstacle 1.36 m at +2.5 deg')
+    m2 = AutoHold()                                   # no snapshot: the 2 Dec text and detail, unchanged
+    m2.step(0.0, None, False, 'n', dict(mode='STOP'))
+    m2.step(0.1, None, False, None, dict(mode='AUTO_READY'))
+    m2.step(0.2, None, False, None, dict(mode='STOP', last_stop_reason='AUTO_HOLD_RELEASED_OR_STALE'))
+    assert m2.events[-1]['detail'] == 'AUTO_HOLD_RELEASED_OR_STALE' and \
+        m2.message == 'MUX STOP: AUTO_HOLD_RELEASED_OR_STALE. Release R1, options = re-arm'
+    print('PASS: 21 Dec G: MUX_STOP detail = latch | mux snapshot (161827: %s); another latch\'s snapshot not used, '
+          'older than 2 s marked; no snapshot = the old text.' % t)
 
 
 def self_test():
@@ -649,6 +1187,8 @@ def self_test():
         assert len(gate_files(rct, 15.0)[0]) == 2                               # root and root.parent both searched
     self_test_13dec()
     self_test_14dec_link()
+    self_test_21dec_loc()
+    self_test_21dec_stop()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -907,6 +1447,28 @@ def main_run(args):
                     self.create_subscription(String, rt.PS4_LINK_TOPIC, self.on_link, 10)
                 self.ekf = EkfRate()                        # 13 Dec EKF watchdog (used with odom_source ekf)
                 self.create_subscription(Odometry, EKF_TOPIC, self.on_ekf, 10)
+                self.loc = LocCheck(args.arm_scan_check_m, args.arm_scan_check_deg, (
+                    float(vp.get(p, 'lidar.x_m')), float(vp.get(p, 'lidar.y_m')), float(vp.get(p, 'lidar.yaw_rad'))),
+                    rt.say)
+                if loc_check_on(args.driver, args.arm_scan_check_m):     # 21 Dec (B1) pre-arm localization check
+                    from geometry_msgs.msg import PoseWithCovarianceStamped
+                    from nav_msgs.msg import OccupancyGrid
+                    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+                    from sensor_msgs.msg import LaserScan
+                    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                         reliability=ReliabilityPolicy.RELIABLE)   # amcl pose / map_republisher
+                    self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
+                    self.create_subscription(PoseWithCovarianceStamped, AMCL_TOPIC, self.on_amcl, latched)
+                    self.create_subscription(OccupancyGrid, '/map', self.on_map, latched)
+
+            def on_scan(self, msg):
+                self.loc.on_scan(msg, time.monotonic())
+
+            def on_amcl(self, msg):
+                self.loc.on_amcl(msg)
+
+            def on_map(self, msg):
+                self.loc.on_map(msg)
 
             def on_ekf(self, _msg):
                 with self.lock:
@@ -986,6 +1548,21 @@ def main_run(args):
                                                                    EKF_AUTO_MIN_HZ, EKF_LOW_FOR_S, EKF_GAP_S,
                                                                    ', '.join(ekf_in) or 'no EKF inputs (none published)')
                                      if ekf_run else 'off (no /ekf/odom publisher: odom_source rf2o)'))
+        # 21 Dec (B1): pre-arm localization check (pure_pursuit + arm_scan_check_m > 0)
+        loc_on = loc_check_on(args.driver, args.arm_scan_check_m)
+        if loc_on:
+            t_map = time.monotonic() + 3.0
+            while time.monotonic() < t_map and not node.loc.has_map():
+                time.sleep(0.05)
+            node.loc.fitmap()
+        rt.say('pre-arm localization check: %s' % (
+            'ON: at every options press the newest /scan is fitted to /map around %s (+-%.1f m along, +-%.1f m '
+            'across, +-%.0f deg); arming refused (LOCALIZATION_MISMATCH) when the fit is > %.2f m or > %.1f deg from '
+            'AMCL or an input is missing (--arm-scan-check-m / SESSION_ARM_SCAN_CHECK_M 0 = off)%s'
+            % (AMCL_TOPIC, ARM_FIT_ALONG_M, ARM_FIT_ACROSS_M, ARM_FIT_YAW_DEG, args.arm_scan_check_m,
+               args.arm_scan_check_deg, '' if node.loc.has_map() else '. NO /map YET (map_republisher?)')
+            if loc_on else 'off (%s)' % ('driver %s: no AMCL' % args.driver if args.driver != 'pure_pursuit'
+                                        else 'arm_scan_check_m 0')))
         bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate, args.driver)
         if bad:
             raise SystemExit('auto_supervisor REFUSED:\n  ' + '\n  '.join(bad))
@@ -1020,7 +1597,10 @@ def main_run(args):
                     bag_topics=rt.BAG_TOPICS + EXTRA_BAG_TOPICS + dv['bag'] + ekf_in,
                     clock=rt.clock_info(),
                     ekf_watchdog=dict(on=ekf_run, rate_at_start_hz=round(ekf_now[0], 1), arm_min_hz=EKF_ARM_MIN_HZ,
-                                      auto_min_hz=EKF_AUTO_MIN_HZ, low_for_s=EKF_LOW_FOR_S, gap_s=EKF_GAP_S))
+                                      auto_min_hz=EKF_AUTO_MIN_HZ, low_for_s=EKF_LOW_FOR_S, gap_s=EKF_GAP_S),
+                    arm_scan_check=dict(on=loc_on, max_m=args.arm_scan_check_m, max_deg=args.arm_scan_check_deg,
+                                        amcl_topic=AMCL_TOPIC, along_m=ARM_FIT_ALONG_M, across_m=ARM_FIT_ACROSS_M,
+                                        yaw_deg=ARM_FIT_YAW_DEG, laser=node.loc.laser))
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
         (out / 'README.md').write_text('# ' + dv['tag'] + ' (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
                                        '%.3f rad, %s, git %s\n- Note: %s\n\n## Operator notes\n\n(fill in)\n' % (
@@ -1079,7 +1659,11 @@ def main_run(args):
                         (mux or {}).get('mode'), (mux or {}).get('reason'),
                         ((mux or {}).get('swept_path') or {}).get('reason'), dst.get('steer'), dst.get('selection'),
                         dst.get('stop')))
-                hold, req = m.step(now, node.pad.problem(now), node.pad.held(now), key, mux, ekf)
+                problem, r1 = node.pad.problem(now), node.pad.held(now)
+                loc = None                       # 21 Dec (B1): the check for this options press (IDLE, R1 off, pad ok)
+                if loc_on and key == 'n' and m.state == 'IDLE' and not problem and not r1:
+                    loc = node.loc.check(now)
+                hold, req = m.step(now, problem, r1, key, mux, ekf, loc)
                 node.hold_pub.publish(Bool(data=bool(hold)))
                 if req:
                     node.req_pub.publish(String(data=req))
@@ -1142,6 +1726,15 @@ def main():
     ap.add_argument('--gate', nargs='+', type=float, metavar=('SPEED', 'BRAKE_A'),
                     help='17 Dec: print the floor brake gate verdict for SPEED at BRAKE_A (default 15 from 2.0 m/s, '
                          'else 5) on --out-root (default params.evidence_root()); exit 0 pass / 1 refused; no ROS')
+    ap.add_argument('--arm-scan-check-m', type=float,
+                    default=float(os.environ.get('SESSION_ARM_SCAN_CHECK_M', ARM_SCAN_CHECK_M)),
+                    help='21 Dec: pre-arm localization check (--driver pure_pursuit): refuse arming when the scan fit '
+                         'is farther than this from AMCL (default env SESSION_ARM_SCAN_CHECK_M or %.2f; 0 = off)'
+                         % ARM_SCAN_CHECK_M)
+    ap.add_argument('--arm-scan-check-deg', type=float,
+                    default=float(os.environ.get('SESSION_ARM_SCAN_CHECK_DEG', ARM_SCAN_CHECK_DEG)),
+                    help='21 Dec: ... or turned more than this (default env SESSION_ARM_SCAN_CHECK_DEG or %.1f)'
+                         % ARM_SCAN_CHECK_DEG)
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:

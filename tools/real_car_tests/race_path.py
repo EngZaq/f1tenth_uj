@@ -54,6 +54,7 @@ import csv
 import json
 import math
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -75,6 +76,20 @@ FIT_W_SMOOTH = 3.0                            # weight of D2 n / ds^2 (offset sm
 FIT_W_KAPPA = 30.0                            # weight of the curvature rows (1/m) vs the move rows (m)
 FIT_W_CLEAR = 3.0                             # weight of the pull into the corridor where a point is < clear-m
 WALL_RAY_MAX_M = 10.0                         # wall_left/right_m when no occupied cell within this distance
+# 21 Dec (A1): the bounded least squares inside fit_path. bvls (11 Dec) = dense active set, exact, but one dense
+# lstsq per active-set change: on the narrow 20 Dec track (many points on the corridor bounds) one build ran > 25 min.
+# bvls_sparse = the same bvls algorithm (scipy 1.8 lsq_linear(method='bvls'): unconstrained start, init loop, loops
+# A / B, tol 1e-10, max_iter n) with every dense lstsq(A_free, b_free) replaced by a sparse solve of the normal
+# equations A_free' A_free z = A_free' b_free (banded, n ~ 600: ~1 ms instead of 0.05-0.3 s): same active-set path.
+# trf = dense trust-region reflective with the exact (SVD) inner solve; trf_lsmr = the same on the sparse matrix with
+# LSMR inner solves and tight tolerances. Same convex problem (identity rows: unique minimiser).
+FIT_SOLVERS = ('bvls', 'bvls_sparse', 'trf', 'trf_lsmr')
+FIT_SOLVER_DEFAULT = 'bvls_sparse'   # 21 Dec A2: = bvls (< 1 cm, same feasibility) on the 12 / 16 / 17k / 20 Dec maps
+# 21 Dec (A3): time budget of the line step (build_path in run()); env SESSION_LINE_TIMEOUT_S, 0 = no limit. A step
+# stopped by it is printed in capitals and the line falls back to --method fit from the driven lap (own budget).
+LINE_TIMEOUT_DEFAULT_S = 180.0
+FIT_TRF_MAX_ITER = 200
+FIT_LSMR_MAX_ITER = 2000
 
 
 # ---------------------------------------------------------------- map
@@ -407,7 +422,7 @@ def _d2(n):
 
 
 def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, max_shift_m=0.3, max_iter=500,
-               widen=True, widen_max_m=0.6, method='push'):
+               widen=True, widen_max_m=0.6, method='push', fit_solver=FIT_SOLVER_DEFAULT, centerline_corridor_m=None):
     """Lap poses -> closed smooth path: periodic smoothing spline, min |p - t|^2 + lam |D2 p|^2, lam = (smooth_m/ds)^4,
     of the resampled lap (closure gap spread). With gm: the target t of every point closer than clear_des to an
     occupied cell is moved 2 cm per iteration down the distance gradient (at most max_shift_m from the lap), and
@@ -417,11 +432,13 @@ def build_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45,
     (stiffening instead shrinks a hairpin and tightens it). feasible = the limit is met in the end.
     -> dict(x, y, yaw, s, kappa, gap, iters, feasible, kappa limits, length, max_dev_from_lap_m)
     11 Dec: method 'fit' = fit_path() (minimal move inside the corridor, curvature constrained; widen_max_m = the
-    largest move from the lap); 'push' (default here, the self-tests' and the 6 Dec behaviour) = the loop below."""
+    largest move from the lap); 'push' (default here, the self-tests' and the 6 Dec behaviour) = the loop below.
+    21 Dec: fit_solver (A1, FIT_SOLVERS) for every fit_path; centerline_corridor_m (A4, None / 0 = off = 17 Dec)."""
     if method == 'centerline':
-        return centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m)
+        return centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m,
+                               solver=fit_solver, corridor_m=centerline_corridor_m)
     if method == 'fit':
-        return fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m)
+        return fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m, solver=fit_solver)
     if method != 'push':
         raise ValueError('method must be centerline, fit or push, got %r' % method)
     from scipy.sparse import diags
@@ -524,8 +541,133 @@ def corridor(gm, x, y, nx, ny, lap_tree, clear_des, max_move, step=0.01):
     return lo, hi, want, ~ok.any(axis=1)
 
 
+def bvls_sparse(A, b, lb, ub, tol=1e-10, max_iter=None):
+    """21 Dec (A1): scipy 1.8 lsq_linear(A, b, (lb, ub), method='bvls') step by step (same start, init loop, loops A
+    and B, termination tests and max_iter = n default), for a sparse A with full column rank (fit_path: the
+    identity rows): each lstsq(A[:, F], b - A x_B) = the sparse solve of N_FF z = c_F - (N x_B)_F with N = A'A,
+    c = A'b. -> (x, status) with scipy's status (0 = max_iter reached, 1 = KKT within tol, 2 = cost change < tol,
+    3 = the unconstrained solution is inside the bounds)"""
+    from scipy.sparse.linalg import spsolve
+    A = A.tocsr()
+    N = (A.T @ A).tocsc()
+    c = A.T @ b
+    n = A.shape[1]
+
+    def solve(free, x_act):
+        rhs = c[free] - (N @ x_act)[free]
+        sub = N[free][:, free]
+        return np.atleast_1d(spsolve(sub.tocsc(), rhs))
+
+    x = np.atleast_1d(spsolve(N, c))                                    # x_lsq (lsq_linear: lstsq / lsmr)
+    if np.all((x >= lb) & (x <= ub)):
+        return x, 3
+    x = x.copy()
+    on_bound = np.zeros(n)
+    mask = x <= lb
+    x[mask] = lb[mask]
+    on_bound[mask] = -1
+    mask = x >= ub
+    x[mask] = ub[mask]
+    on_bound[mask] = 1
+    free_set = on_bound == 0
+    active_set = ~free_set
+    free_set, = np.nonzero(free_set)
+    r = A @ x - b
+    cost = 0.5 * np.dot(r, r)
+    g = A.T @ r
+    iteration = 0
+    while free_set.size > 0:                                            # initialisation loop
+        iteration += 1
+        z = solve(free_set, x * active_set)
+        lbv = z < lb[free_set]
+        ubv = z > ub[free_set]
+        v = lbv | ubv
+        if np.any(lbv):
+            ind = free_set[lbv]
+            x[ind] = lb[ind]
+            active_set[ind] = True
+            on_bound[ind] = -1
+        if np.any(ubv):
+            ind = free_set[ubv]
+            x[ind] = ub[ind]
+            active_set[ind] = True
+            on_bound[ind] = 1
+        ind = free_set[~v]
+        x[ind] = z[~v]
+        r = A @ x - b
+        cost = 0.5 * np.dot(r, r)
+        g = A.T @ r
+        if np.any(v):
+            free_set = free_set[~v]
+        else:
+            break
+    max_iter = (n if max_iter is None else max_iter) + iteration
+    status = None
+
+    def kkt(g, on_bound):
+        gk = g * on_bound
+        f = on_bound == 0
+        gk[f] = np.abs(g[f])
+        return np.max(gk)
+    optimality = kkt(g, on_bound)
+    for iteration in range(iteration, max_iter):                       # loop A
+        if optimality < tol:
+            status = 1
+        if status is not None:
+            break
+        on_bound[np.argmax(g * on_bound)] = 0
+        while True:                                                     # loop B
+            free_set = on_bound == 0
+            active_set = ~free_set
+            free_set, = np.nonzero(free_set)
+            x_free = x[free_set]
+            lb_free, ub_free = lb[free_set], ub[free_set]
+            z = solve(free_set, x * active_set)
+            lbv, = np.nonzero(z < lb_free)
+            ubv, = np.nonzero(z > ub_free)
+            v = np.hstack((lbv, ubv))
+            if v.size > 0:
+                alphas = np.hstack((lb_free[lbv] - x_free[lbv], ub_free[ubv] - x_free[ubv])) / (z[v] - x_free[v])
+                i = np.argmin(alphas)
+                i_free = v[i]
+                alpha = alphas[i]
+                x_free *= 1 - alpha
+                x_free += alpha * z
+                x[free_set] = x_free
+                on_bound[free_set[i_free]] = -1 if i < lbv.size else 1
+            else:
+                x[free_set] = z
+                break
+        r = A @ x - b
+        cost_new = 0.5 * np.dot(r, r)
+        if cost - cost_new < tol * cost:
+            status = 2
+        cost = cost_new
+        g = A.T @ r
+        optimality = kkt(g, on_bound)
+    return x, (0 if status is None else status)
+
+
+def bounded_lsq(A, b, lo, hi, solver=FIT_SOLVER_DEFAULT):
+    """21 Dec (A1): min |A x - b|^2 with lo <= x <= hi (A sparse) by one of FIT_SOLVERS -> (x, converged)"""
+    from scipy.optimize import lsq_linear
+    if solver == 'bvls_sparse':
+        x, status = bvls_sparse(A, b, lo, hi)
+        return x, bool(status > 0)
+    if solver == 'bvls':
+        res = lsq_linear(A.toarray(), b, bounds=(lo, hi), method='bvls')
+    elif solver == 'trf':
+        res = lsq_linear(A.toarray(), b, bounds=(lo, hi), method='trf', lsq_solver='exact', max_iter=FIT_TRF_MAX_ITER)
+    elif solver == 'trf_lsmr':
+        res = lsq_linear(A.tocsr(), b, bounds=(lo, hi), method='trf', lsq_solver='lsmr', tol=1e-12, lsmr_tol=1e-12,
+                         max_iter=FIT_LSMR_MAX_ITER)
+    else:
+        raise ValueError('fit solver must be one of %s, got %r' % ('/'.join(FIT_SOLVERS), solver))
+    return res.x, bool(res.status > 0)
+
+
 def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, max_move=0.6, outer=FIT_OUTER,
-             target=KAPPA_TARGET):
+             target=KAPPA_TARGET, solver=FIT_SOLVER_DEFAULT):
     """11 Dec --method fit: the smallest move of the smoothed lap that keeps |kappa| <= margin x the per-side limit,
     every point >= clear_des from an occupied cell of gm (pass a despecked map) and <= max_move from the driven lap.
     Each outer step: offsets n along the normal = bounded sparse least squares (scipy lsq_linear) of
@@ -535,10 +677,14 @@ def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, m
                      ever exceeded target x its side's limit (active set, kept)
       pull rows      FIT_W_CLEAR x (n_i - want_i) where the point is closer than clear_des to a wall (corridor())
     with bounds = corridor(); then the path is moved, resampled and re-linearised. Stops early once feasible with no
-    new point over the target for 5 steps. -> the build_path dict (+ kappa_lap = the smoothed lap's curvature)"""
+    new point over the target for 5 steps. -> the build_path dict (+ kappa_lap = the smoothed lap's curvature)
+    21 Dec (A1): solver = the bounded least squares (bounded_lsq, FIT_SOLVERS; default bvls = the 11 Dec solve);
+    fit_solver / fit_unconverged (solves that stopped at their iteration cap) in the dict."""
     from scipy import sparse
-    from scipy.optimize import lsq_linear
     from scipy.spatial import cKDTree
+    if solver not in FIT_SOLVERS:
+        raise ValueError('fit solver must be one of %s, got %r' % ('/'.join(FIT_SOLVERS), solver))
+    unconverged = 0
     x0, y0, gap, x, y = _smooth_closed(px, py, ds, smooth_m)
     kap_lap = geometry(x, y)[2]
     kl, kr = kappa_limits(wheelbase, margin)
@@ -575,11 +721,12 @@ def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, m
             rows.append(K * FIT_W_KAPPA)
             rhs.append((np.array([active[k] for k in idx]) - kap[idx]) * FIT_W_KAPPA)
         lo_b = np.minimum(lo, hi - 1e-6)
-        # dense + bvls (exact): the sparse trf / LSMR solve stopped at its iteration cap on these stiff rows (weights
-        # 1 .. 1.2e4) and returned kinks; n ~ 500 points -> ~1500 x 500, a few ms
-        res = lsq_linear(sparse.vstack(rows).toarray(), np.concatenate(rhs), bounds=(lo_b, np.maximum(hi, lo_b + 1e-6)),
-                         method='bvls')
-        x, y = x + res.x * nx, y + res.x * ny
+        # 11 Dec: dense + bvls (exact): the sparse trf / LSMR solve stopped at its iteration cap on these stiff rows
+        # (weights 1 .. 1.2e4) and returned kinks; n ~ 500 points -> ~1500 x 500, a few ms (21 Dec: minutes to hours
+        # on the 20 Dec map, see FIT_SOLVERS)
+        sol, ok = bounded_lsq(sparse.vstack(rows), np.concatenate(rhs), lo_b, np.maximum(hi, lo_b + 1e-6), solver)
+        unconverged += 0 if ok else 1
+        x, y = x + sol * nx, y + sol * ny
     x, y, _ = resample_closed(np.append(x, x[0]), np.append(y, y[0]), ds)
     yaw, s, kap = geometry(x, y)
     return dict(x=x, y=y, yaw=yaw, s=s, kappa=kap, gap=gap, iters=it, kappa_left_max=kl, kappa_right_max=kr,
@@ -587,7 +734,7 @@ def fit_path(px, py, ds, smooth_m, wheelbase, margin, gm=None, clear_des=0.45, m
                 length=float(s[-1] + math.hypot(x[0] - x[-1], y[0] - y[-1])),
                 max_dev_from_lap_m=float(np.max(np.hypot(*(np.array(_nearest(x, y, x0, y0)))))),
                 kappa_lap=dict(left=float(kap_lap.max()), right=float(-kap_lap.min())), method='fit',
-                blocked_points=int(blocked.sum()))
+                blocked_points=int(blocked.sum()), fit_solver=solver, fit_unconverged=unconverged)
 
 
 # ---------------------------------------------------------------- 17 Dec (R): centre line of the free space
@@ -605,6 +752,9 @@ CL_REFINE_SMOOTH_M = 0.30  # at most this far, each pass followed by a light smo
 
 class CenterlineError(Exception):
     pass
+
+
+LINE_STEP = None           # 21 Dec (A3): the line step running now (printed when SESSION_LINE_TIMEOUT_S stops it)
 
 
 def zhang_suen(mask):
@@ -650,9 +800,23 @@ def prune_spurs(sk, max_pass=100000):
     return sk
 
 
-def free_region(gm, lap_xy):
+def lap_distance_grid(gm, lap_xy, step=None):
+    """21 Dec (A4): per map cell the distance (m) to the driven lap polyline (densified to res / 2)"""
+    from scipy import ndimage
+    step = step or gm.res / 2.0
+    x, y, _ = resample_closed(np.asarray(lap_xy[:, 0], float), np.asarray(lap_xy[:, 1], float), step)
+    i = np.clip(np.floor((x - gm.ox) / gm.res).astype(int), 0, gm.w - 1)
+    j = np.clip(np.floor((y - gm.oy) / gm.res).astype(int), 0, gm.h - 1)
+    on = np.zeros((gm.h, gm.w), bool)
+    on[j, i] = True
+    return ndimage.distance_transform_edt(~on) * gm.res
+
+
+def free_region(gm, lap_xy, corridor_m=None):
     """cells the centre line may use: seen free, not occupied, + unknown pockets enclosed by free cells with no
-    occupied cell in them (scan shadows), the 4-connected component holding the driven lap -> (mask, filled cells)"""
+    occupied cell in them (scan shadows), the 4-connected component holding the driven lap -> (mask, filled cells)
+    21 Dec (A4): corridor_m > 0 -> only cells within corridor_m of the driven lap (after the pocket fill, before the
+    component): an open room next to the track the car never drove no longer bends the skeleton. None / 0 = off."""
     from scipy import ndimage
     passable = gm.free & ~gm.occ
     lab, n = ndimage.label(~passable)
@@ -660,6 +824,8 @@ def free_region(gm, lap_xy):
     has_occ = set(np.unique(lab[gm.occ]))
     pocket = np.isin(lab, [k for k in range(1, n + 1) if k not in border and k not in has_occ])
     passable = passable | pocket
+    if corridor_m:
+        passable = passable & (lap_distance_grid(gm, lap_xy) <= float(corridor_m))
     lab, n = ndimage.label(passable)
     i = np.clip(((lap_xy[:, 0] - gm.ox) / gm.res).astype(int), 0, gm.w - 1)
     j = np.clip(((lap_xy[:, 1] - gm.oy) / gm.res).astype(int), 0, gm.h - 1)
@@ -670,7 +836,7 @@ def free_region(gm, lap_xy):
     return lab == np.bincount(ids).argmax(), int(pocket.sum())
 
 
-def skeleton_loop(gm, lap_xy, ds=0.05):
+def skeleton_loop(gm, lap_xy, ds=0.05, corridor_m=None):
     """the free space's skeleton loop along the driven lap (lap_xy, driving order) -> (x, y, info). Skeleton =
     zhang_suen of free_region, spurs pruned; graph of 8-neighbour cells, edge = step length x (1 + (d_lap /
     CL_LAP_PULL_M)^2); the loop = Dijkstra shortest paths between anchors spaced CL_ANCHOR_M along the lap, in
@@ -678,7 +844,7 @@ def skeleton_loop(gm, lap_xy, ds=0.05):
     from scipy import sparse
     from scipy.sparse.csgraph import dijkstra
     from scipy.spatial import cKDTree
-    region, pockets = free_region(gm, lap_xy)
+    region, pockets = free_region(gm, lap_xy, corridor_m)
     rows = np.nonzero(region.any(axis=1))[0]
     cols = np.nonzero(region.any(axis=0))[0]
     r0, r1, c0, c1 = max(rows[0] - 1, 0), rows[-1] + 2, max(cols[0] - 1, 0), cols[-1] + 2
@@ -742,7 +908,8 @@ def skeleton_loop(gm, lap_xy, ds=0.05):
                 pruned_cells=int(sk_full.sum() - sk.sum()), loop_cells=int(loop.size), cells_used_twice=int(repeated),
                 excursion_cells_erased=int(n_raw - loop.size),
                 anchors=int(na), anchor_snap_max_m=round(float(dsnap.max()), 3), loop_length_m=round(length, 3),
-                lap_length_m=round(lap_len, 3), skeleton_max_dev_from_lap_m=round(float(d_lap[loop].max()), 3))
+                lap_length_m=round(lap_len, 3), skeleton_max_dev_from_lap_m=round(float(d_lap[loop].max()), 3),
+                corridor_m=float(corridor_m) if corridor_m else None)
     return px, py, info
 
 
@@ -786,19 +953,25 @@ def narrow_lanes(path, clear, clear_des):
     return out
 
 
-def centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des=0.45, max_move=0.6):
+def centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des=0.45, max_move=0.6,
+                    solver=FIT_SOLVER_DEFAULT, corridor_m=None):
     """17 Dec --method centerline (DEFAULT): the skeleton loop of the free space (skeleton_loop), started at the
     point nearest the driven lap's first pose and running the way the car drove, smoothed (periodic spline,
     smooth_m) and resampled every ds. Feasible (|kappa| <= margin x the per-side limit) -> this line. Infeasible ->
     fit_path() started FROM the centre line (moves of at most max_move from it, clearance clear_des). No loop
     (CenterlineError) -> fit_path() from the driven lap as before, with the reason (centerline_failed).
-    -> the build_path dict + method ('centerline' / 'centerline+fit' / 'fit (centerline failed)'), centerline info"""
+    -> the build_path dict + method ('centerline' / 'centerline+fit' / 'fit (centerline failed)'), centerline info
+    21 Dec: solver -> fit_path (A1); corridor_m -> free_region (A4, None = off). The step running is kept in
+    LINE_STEP (A3: named when the time budget stops it)."""
+    global LINE_STEP
     lap = np.c_[np.asarray(px, float), np.asarray(py, float)]
     x0, y0, _ = resample_closed(lap[:, 0], lap[:, 1], ds)
     try:
-        cx, cy, info = skeleton_loop(gm, lap, ds)
+        LINE_STEP = 'centerline skeleton'
+        cx, cy, info = skeleton_loop(gm, lap, ds, corridor_m)
     except CenterlineError as e:
-        p = fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, max_move)
+        LINE_STEP = 'fit from the driven lap (centerline failed)'
+        p = fit_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, max_move, solver=solver)
         p.update(method='fit (centerline failed)', centerline_failed=str(e), centerline=None)
         return p
     k = int(np.argmin(np.hypot(cx - lap[0, 0], cy - lap[0, 1])))
@@ -827,7 +1000,8 @@ def centerline_path(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des=0.45,
               kappa_pct_of_lock_before_fit=dict(left=round(100 * float(kap.max()) / kappa_limits(wheelbase, 1.0)[0], 1),
                                                 right=round(100 * float(-kap.min()) / kappa_limits(wheelbase, 1.0)[1], 1)))
     if not feasible:
-        p = fit_path(x, y, ds, ds, wheelbase, margin, gm, clear_des, max_move)
+        LINE_STEP = 'centerline+fit (fit_path from the centre line)'
+        p = fit_path(x, y, ds, ds, wheelbase, margin, gm, clear_des, max_move, solver=solver)
         p.update(method='centerline+fit', centerline=cl, kappa_lap=dict(left=float(kap_lap.max()),
                                                                         right=float(-kap_lap.min())))
     else:
@@ -974,8 +1148,68 @@ def write_outputs(out, tag, gm, tr, lap, path, clear, summary):
         pass
 
 
+class LineTimeout(Exception):
+    pass
+
+
+def line_timeout_s(value=None):
+    """21 Dec (A3): the line time budget: value (CLI) or env SESSION_LINE_TIMEOUT_S or LINE_TIMEOUT_DEFAULT_S; <= 0 = off"""
+    if value is None:
+        value = os.environ.get('SESSION_LINE_TIMEOUT_S', LINE_TIMEOUT_DEFAULT_S)
+    return float(value)
+
+
+def build_path_budget(timeout_s, *args, **kw):
+    """21 Dec (A3): build_path(*args, **kw) stopped after timeout_s (SIGALRM, main thread; <= 0 = no limit) ->
+    path dict, LineTimeout(step) when stopped. LINE_STEP names the step running (centerline_path sets it)."""
+    global LINE_STEP
+    LINE_STEP = dict(fit='fit from the driven lap').get(kw.get('method', 'push'), kw.get('method', 'push'))
+    if not timeout_s or timeout_s <= 0:
+        return build_path(*args, **kw)
+
+    def on_alarm(_signum, _frame):
+        raise LineTimeout(LINE_STEP)
+    old = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, float(timeout_s))
+    try:
+        return build_path(*args, **kw)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def build_line(px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, max_move, method, fit_solver,
+               corridor_m, timeout_s, say=print):
+    """21 Dec (A3): the line with its time budget: method as asked; a step that runs longer than timeout_s is printed
+    in capitals and the line falls back to method fit from the driven lap (same solver, its own budget); a fallback
+    that times out too -> SystemExit. -> (path dict, timeout record or None)"""
+    import time as _t
+    t0 = _t.monotonic()
+    try:
+        p = build_path_budget(timeout_s, px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m=max_move,
+                              method=method, fit_solver=fit_solver, centerline_corridor_m=corridor_m)
+        return p, None
+    except LineTimeout as e:
+        step = str(e)
+    say('LINE TIMEOUT: STEP %r (METHOD %s, FIT SOLVER %s) RAN LONGER THAN %.0f S (SESSION_LINE_TIMEOUT_S): STOPPED.'
+        % (step, method.upper(), fit_solver, timeout_s))
+    say('LINE FALLBACK: METHOD FIT FROM THE DRIVEN LAP (fit solver %s, budget %.0f s)' % (fit_solver, timeout_s))
+    rec = dict(step=step, method=method, timeout_s=timeout_s, after_s=round(_t.monotonic() - t0, 1))
+    try:
+        p = build_path_budget(timeout_s, px, py, ds, smooth_m, wheelbase, margin, gm, clear_des, widen_max_m=max_move,
+                              method='fit', fit_solver=fit_solver)
+    except LineTimeout as e2:
+        raise SystemExit('LINE TIMEOUT: THE FALLBACK (METHOD FIT FROM THE DRIVEN LAP, STEP %r) ALSO RAN LONGER THAN '
+                         '%.0f S: NO RACING LINE. Try --fit-solver bvls_sparse or a longer SESSION_LINE_TIMEOUT_S.'
+                         % (str(e2), timeout_s))
+    p['method'] = 'fit (fallback: %s timed out after %.0f s)' % (step, timeout_s)
+    rec['fallback'] = 'fit from the driven lap'
+    return p, rec
+
+
 def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0.35, clear_des=0.45, start=None,
-        method='centerline', max_move=0.6, speck_cells=SPECK_CELLS):
+        method='centerline', max_move=0.6, speck_cells=SPECK_CELLS, fit_solver=FIT_SOLVER_DEFAULT,
+        corridor_m=None, timeout_s=None):
     gm = GridMap(map_yaml)
     gm_line, specks = despeck(gm, speck_cells)     # 11 Dec: specks ignored for the line, clearance and wall room
     scans, core, imu, lx = load_run(folder)
@@ -991,8 +1225,9 @@ def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0
     if lap is None:
         raise SystemExit('no full lap closing within %.1f m found after the car started driving' % LAP_CLOSE_M)
     i0, i1 = lap
-    path = build_path(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m, wheelbase, margin, gm_line, clear_des,
-                      widen_max_m=max_move, method=method)
+    timeout_s = line_timeout_s(timeout_s)
+    path, timed_out = build_line(tr[i0:i1, 1], tr[i0:i1, 2], ds, smooth_m, wheelbase, margin, gm_line, clear_des,
+                                 max_move, method, fit_solver, corridor_m, timeout_s)
     clear = clearance(gm_line, path['x'], path['y'])
     path['wall_left'], path['wall_right'] = wall_room(gm_line, path['x'], path['y'], path['yaw'])
     lap_kappa = path.get('kappa_lap') or (lambda k: dict(left=float(k.max()), right=float(-k.min())))(
@@ -1017,6 +1252,9 @@ def run(map_yaml, folder, out, tag, ds=0.05, smooth_m=0.6, margin=0.85, flag_m=0
                    max_deviation_from_lap_m=round(path['max_dev_from_lap_m'], 3),
                    # 11 Dec
                    method=path.get('method', method), method_requested=method, max_move_m=max_move,
+                   # 21 Dec: fit solver (A1), time budget + what it stopped (A3), centre line corridor (A4)
+                   fit_solver=fit_solver, fit_unconverged=path.get('fit_unconverged'), line_timeout_s=timeout_s,
+                   line_timeout=timed_out, centerline_corridor_m=corridor_m,
                    kappa_target=KAPPA_TARGET if 'fit' in path.get('method', method) else None,
                    # 17 Dec (R): centre line details, why it fell back to fit, lanes narrower than --clear-m
                    centerline=path.get('centerline'), centerline_failed=path.get('centerline_failed'),
@@ -1093,6 +1331,114 @@ def _raycast(gm, pose, laser_x, n=1440, rmax=12.0):
     return r
 
 
+def self_test_21dec(wheelbase):
+    """21 Dec: A1 bvls_sparse = scipy bvls (random fit-like problems and the 11 Dec tight-corner fit), A3 the line time
+    budget (stopped step named, fallback fit from the lap; fallback timing out too = SystemExit; env), A4 corridor"""
+    import time as _t
+    from scipy import sparse
+    from scipy.optimize import lsq_linear
+    rng = np.random.default_rng(7)
+    # A1: fit_path-shaped problems (identity + stiff D2 + curvature rows), many points on the bounds
+    worst, n_bound, statuses = 0.0, 0, set()
+    for trial in range(12):
+        n = 120
+        D2 = _d2(n)
+        idx = rng.choice(n, 25, replace=False)
+        rows = [sparse.identity(n, format='csr'), D2 * 1200.0, (D2[idx] * 400.0 + sparse.csr_matrix(
+            (np.full(25, 0.5), (np.arange(25), idx)), shape=(25, n))) * 30.0]
+        A = sparse.vstack(rows).tocsr()
+        b = np.concatenate([rng.normal(0, 0.3, n), np.zeros(n), rng.normal(0, 30.0, 25)])
+        half = 0.02 if trial % 3 else 5.0                            # tight corridor / bounds never active
+        lo, hi = -half - rng.uniform(0, 0.05, n), half + rng.uniform(0, 0.05, n)
+        ref = lsq_linear(A.toarray(), b, bounds=(lo, hi), method='bvls')
+        x, st = bvls_sparse(A, b, lo, hi)
+        statuses.add(st)
+        worst = max(worst, float(np.abs(x - ref.x).max()))
+        n_bound += int(np.sum((x <= lo + 1e-12) | (x >= hi - 1e-12)))
+        assert (ref.status > 0) == (st > 0), (ref.status, st)
+    assert worst < 1e-8 and n_bound > 20 and 3 in statuses, (worst, n_bound, statuses)
+    gm, _ = despeck(_synthetic_track())
+    lap = _rounded_lap()
+    t = {}
+    for sv in ('bvls', 'bvls_sparse'):
+        t0 = _t.process_time()
+        t[sv] = build_path(lap[:, 0], lap[:, 1], 0.05, 0.4, wheelbase, 0.85, gm, 0.45, widen_max_m=0.6, method='fit',
+                           fit_solver=sv)
+        t[sv]['cpu'] = _t.process_time() - t0
+    a, b2 = t['bvls'], t['bvls_sparse']
+    assert a['feasible'] and b2['feasible'] and a['x'].size == b2['x'].size and b2['fit_solver'] == 'bvls_sparse'
+    dpt = float(np.max(np.hypot(a['x'] - b2['x'], a['y'] - b2['y'])))
+    assert dpt < 1e-3 and b2['fit_unconverged'] == 0, dpt
+    try:
+        bounded_lsq(sparse.identity(3, format='csr'), np.zeros(3), -np.ones(3), np.ones(3), 'nope')
+        raise AssertionError('unknown solver accepted')
+    except ValueError:
+        pass
+    assert FIT_SOLVER_DEFAULT == 'bvls_sparse' and 'bvls' in FIT_SOLVERS
+    # A3: time budget. env / CLI value; a slow centre line step is stopped, named, and the line falls back to fit
+    old_env = os.environ.pop('SESSION_LINE_TIMEOUT_S', None)
+    try:
+        assert line_timeout_s() == LINE_TIMEOUT_DEFAULT_S == 180.0 and line_timeout_s(5) == 5.0
+        os.environ['SESSION_LINE_TIMEOUT_S'] = '42'
+        assert line_timeout_s() == 42.0 and line_timeout_s(0) == 0.0
+    finally:
+        os.environ.pop('SESSION_LINE_TIMEOUT_S', None)
+        if old_env is not None:
+            os.environ['SESSION_LINE_TIMEOUT_S'] = old_env
+    g3 = _stadium_grid(2.0, 2.0, 0.5)
+    lap3 = _stadium_lap(2.0, 1.25)
+    real_sk = globals()['skeleton_loop']
+    said = []
+
+    def slow_skeleton(*a, **k):
+        _t.sleep(5.0)
+        return real_sk(*a, **k)
+    globals()['skeleton_loop'] = slow_skeleton
+    try:
+        p, rec = build_line(lap3[:, 0], lap3[:, 1], 0.05, 0.6, wheelbase, 0.85, g3, 0.45, 0.6, 'centerline',
+                            'bvls_sparse', None, 2.0, say=said.append)
+    finally:
+        globals()['skeleton_loop'] = real_sk
+    assert rec['step'] == 'centerline skeleton' and rec['fallback'] == 'fit from the driven lap', rec
+    assert p['method'].startswith('fit (fallback: centerline skeleton timed out') and p['feasible'], p['method']
+    assert said[0].startswith('LINE TIMEOUT: STEP ') and 'CENTERLINE' in said[0] and 'LINE FALLBACK' in said[1], said
+    try:
+        build_line(lap3[:, 0], lap3[:, 1], 0.05, 0.6, wheelbase, 0.85, g3, 0.45, 0.6, 'centerline', 'bvls_sparse',
+                   None, 1e-3, say=said.append)
+        raise AssertionError('fallback timeout not raised')
+    except SystemExit as e:
+        assert 'ALSO RAN LONGER' in str(e), e
+    p0, rec0 = build_line(lap3[:, 0], lap3[:, 1], 0.05, 0.6, wheelbase, 0.85, g3, 0.45, 0.6, 'centerline',
+                          'bvls_sparse', None, 0.0)
+    assert rec0 is None and p0['method'] == 'centerline'                       # 0 = no limit, no SIGALRM left
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0.0
+    # A4: corridor. Off (None / 0) = the 17 Dec region; 1.0 m keeps the open room next to the track out of it
+    g4 = _stadium_grid(2.0, 2.0, 0.5, cut=lambda X, Y: (Y > 1.9) & (np.abs(X) < 1.5))
+    lap4 = _stadium_lap(2.0, 1.25)
+    r_off = free_region(g4, lap4)[0].sum()
+    r_zero = free_region(g4, lap4, 0)[0].sum()
+    r_one = free_region(g4, lap4, 1.0)[0].sum()
+    assert r_off == r_zero and r_one < r_off, (r_off, r_zero, r_one)
+    dl = lap_distance_grid(g4, lap4)
+    reg = free_region(g4, lap4, 1.0)[0]
+    assert dl[reg].max() <= 1.0 + 1e-9 and abs(dl[g4.h // 2, g4.w // 2] - 1.25) < 0.06, dl[g4.h // 2, g4.w // 2]
+    pa = build_path(lap4[:, 0], lap4[:, 1], 0.05, 0.6, wheelbase, 0.85, g4, 0.45, widen_max_m=0.6, method='centerline')
+    pb = build_path(lap4[:, 0], lap4[:, 1], 0.05, 0.6, wheelbase, 0.85, g4, 0.45, widen_max_m=0.6, method='centerline',
+                    centerline_corridor_m=1.0)
+    assert pa['centerline']['corridor_m'] is None and pb['centerline']['corridor_m'] == 1.0
+    assert pb['centerline']['region_cells'] < pa['centerline']['region_cells']
+    print('PASS: race_path 21 Dec A1: bvls_sparse = scipy bvls on 12 fit-shaped problems (max |dx| %.1e m, %d values on '
+          'bounds, status 3 when the bounds never bind) and on the 11 Dec tight-corner fit (max point difference %.1e m;'
+          ' cpu bvls %.2f s / sparse %.2f s); default fit solver bvls_sparse; unknown solver refused.'
+          % (worst, n_bound, dpt, a['cpu'], b2['cpu']))
+    print('PASS: race_path 21 Dec A3: SESSION_LINE_TIMEOUT_S (default 180 s, env, CLI, 0 = off); a centre line step over '
+          'its budget is stopped and printed in capitals (step named), the line falls back to fit from the driven lap '
+          '(feasible); a fallback over budget too = SystemExit; no timer left behind.')
+    print('PASS: race_path 21 Dec A4: centerline_corridor_m off (None / 0) = the 17 Dec free region (%d cells); 1.0 m '
+          'keeps only cells within 1.0 m of the driven lap (%d cells; an open room beside the track left out).'
+          % (r_off, r_one))
+
+
 def self_test():
     rng = np.random.default_rng(1)
     wheelbase = float(vp.get(vp.load(), 'vehicle.wheelbase_m'))
@@ -1159,6 +1505,7 @@ def self_test():
     self_test_11dec(wheelbase)
     self_test_lap()
     self_test_centerline(wheelbase)
+    self_test_21dec(wheelbase)
     print('PASS: race_path: closed path resampled at 0.05 m, closure gap spread, |kappa| checked against %.0f %% '
           'of the steering limits (left %.3f / right %.3f 1/m at 0.349 / 0.315 rad, wheelbase %.3f m), sharp corners '
           'reported not feasible, clearance push keeps > 0.4 m, straights ~0 and bends ~1/R; scan-to-map global search and tracking (2 %% odometry scale error) '
@@ -1434,13 +1781,24 @@ def main():
                     help='largest move of the line from the driven lap (centerline: from the centre line, if fit runs)')
     ap.add_argument('--speck-cells', type=int, default=SPECK_CELLS,
                     help='ignore occupied blobs of <= this many cells (0 = keep every cell)')
+    ap.add_argument('--fit-solver', choices=FIT_SOLVERS, default=FIT_SOLVER_DEFAULT,
+                    help='21 Dec: bounded least squares inside fit_path (default %s = the bvls algorithm on the '
+                         'sparse normal equations; bvls = the 11 Dec dense solve, > 25 min on the 20 Dec map)'
+                         % FIT_SOLVER_DEFAULT)
+    ap.add_argument('--line-timeout-s', type=float, default=None,
+                    help='21 Dec: stop the line step after this many seconds and fall back to --method fit from the '
+                         'driven lap (default: env SESSION_LINE_TIMEOUT_S, else %.0f; 0 = no limit)'
+                         % LINE_TIMEOUT_DEFAULT_S)
+    ap.add_argument('--centerline-corridor-m', type=float, default=None,
+                    help='21 Dec: centre line only through free cells within this distance of the driven lap '
+                         '(default off = 17 Dec: the whole free component)')
     ap.add_argument('--start-pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
                     help='known pose of the car (map frame, rad) when it starts driving: skips the global search '
                          '(e.g. 0 0 0 on a map built from this run, whose origin is the start)')
     a = ap.parse_args()
     tag = a.tag or Path(a.run).expanduser().resolve().name[:8]
     s = run(a.map_yaml, a.run, a.out, tag, a.ds, a.smooth_m, a.steer_margin, a.flag_m, a.clear_m, a.start_pose,
-            a.method, a.max_move_m, a.speck_cells)
+            a.method, a.max_move_m, a.speck_cells, a.fit_solver, a.centerline_corridor_m, a.line_timeout_s)
     print(json.dumps({k: v for k, v in s.items() if k not in ('flagged', 'specks')}, indent=1))
     print('specks ignored (<= %d cells): %d %s' % (a.speck_cells, s['specks_removed'],
                                                    ' '.join('(%.2f, %.2f)' % (q['x'], q['y']) for q in s['specks'])))
@@ -1449,8 +1807,12 @@ def main():
         print('INFEASIBLE: the line needs %.0f %% of the %s steering lock at s = %.2f m (limit %.0f %%)'
               % (w['pct_of_lock'], w['side'], w['s'], 100 * a.steer_margin))
     print('flagged points (clearance < %.2f m): %d' % (a.flag_m, len(s['flagged'])))
-    print('line method: %s%s' % (s['method'], ' (centre line failed: %s)' % s['centerline_failed']
-                                  if s.get('centerline_failed') else ''))
+    print('line method: %s%s, fit solver %s, line time budget %s' % (
+        s['method'], ' (centre line failed: %s)' % s['centerline_failed'] if s.get('centerline_failed') else '',
+        s['fit_solver'], ('%.0f s' % s['line_timeout_s']) if s['line_timeout_s'] > 0 else 'off'))
+    if s.get('line_timeout'):
+        print('LINE TIMEOUT: STEP %r STOPPED AFTER %.0f S; LINE = METHOD FIT FROM THE DRIVEN LAP'
+              % (s['line_timeout']['step'], s['line_timeout']['timeout_s']))
     for q in s.get('narrow_lanes') or []:
         print('NARROW LANE: s %.2f-%.2f m, clearance min %.3f m < %.2f m, lane width min %s m'
               % (q['s_from'], q['s_to'], q['clearance_min_m'], a.clear_m, q['lane_width_min_m']))

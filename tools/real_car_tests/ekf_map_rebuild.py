@@ -20,6 +20,12 @@ Reads bags only; publishes only in its own isolated ROS domain; refuses while a 
                                            message of the replay x K (default 1.0 = unchanged); vehicle_params.yaml
                                            and the car EKF config are not touched
   ekf_map_rebuild.py --self-test
+21 Dec (F3): CYCLONEDDS_URI set (the laptop shell: ~/cyclonedds_laptop.xml = peers toward the Jetson) -> the local DDS
+environment of tools/real_car_tests/local_env.sh is applied to this process and its children (CYCLONEDDS_URI removed,
+ROS_LOCALHOST_ONLY=1, RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; the domain stays --domain), printed; another RMW
+implementation set = refused with the `source tools/real_car_tests/local_env.sh` line. An EKF replay with 0 outputs
+writes nothing (20 Dec: a stale empty bag_ekf was written, then reused), and an existing bag_ekf with 0 EKF
+odom -> base_link transforms is refused (remove it, run again) instead of reused.
 """
 import argparse
 import csv
@@ -34,6 +40,58 @@ import hall_loop_map as hlm  # noqa: E402
 
 EKF_NODE = 'ekf_real_shadow_c1'
 DROP = (('odom', 'base_link'), ('map', 'odom'))      # recorded RF2O odom TF and the live SLAM correction
+
+
+LOCAL_ENV_LINE = 'source tools/real_car_tests/local_env.sh'
+
+
+def local_dds_env(environ):
+    """21 Dec (F3): environ (os.environ or a dict, changed in place) -> list of the changes made (empty = nothing to
+    do: CYCLONEDDS_URI unset). SystemExit (with LOCAL_ENV_LINE) when RMW_IMPLEMENTATION names another RMW."""
+    if not environ.get('CYCLONEDDS_URI'):
+        return []
+    rmw = environ.get('RMW_IMPLEMENTATION', '')
+    if rmw and rmw != 'rmw_cyclonedds_cpp':
+        raise SystemExit('REFUSED: CYCLONEDDS_URI=%s with RMW_IMPLEMENTATION=%s: run `%s` in this terminal first '
+                         '(local DDS on the loopback), then this command again' % (environ['CYCLONEDDS_URI'], rmw,
+                                                                                  LOCAL_ENV_LINE))
+    changes = ['CYCLONEDDS_URI unset (was %s)' % environ.pop('CYCLONEDDS_URI')]
+    if environ.get('ROS_LOCALHOST_ONLY') != '1':
+        changes.append('ROS_LOCALHOST_ONLY=1 (was %s)' % environ.get('ROS_LOCALHOST_ONLY', '<unset>'))
+        environ['ROS_LOCALHOST_ONLY'] = '1'
+    if rmw != 'rmw_cyclonedds_cpp':
+        changes.append('RMW_IMPLEMENTATION=rmw_cyclonedds_cpp (was <unset>)')
+        environ['RMW_IMPLEMENTATION'] = 'rmw_cyclonedds_cpp'
+    return changes
+
+
+def ekf_tf_count(bag_dir):
+    """21 Dec (F3): number of odom -> base_link transforms in /tf of a bag_ekf (the EKF output) -> int"""
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from tf2_msgs.msg import TFMessage
+    r = rosbag2_py.SequentialReader()
+    r.open(rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id='sqlite3'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    r.set_filter(rosbag2_py.StorageFilter(topics=['/tf']))
+    n = 0
+    try:
+        while r.has_next():
+            _, raw, _ = r.read_next()
+            n += sum(1 for tr in deserialize_message(raw, TFMessage).transforms
+                     if (tr.header.frame_id.lstrip('/'), tr.child_frame_id.lstrip('/')) == ('odom', 'base_link'))
+    finally:
+        del r
+    return n
+
+
+def bag_ekf_reuse_problem(bag_dir):
+    """21 Dec (F3): an existing bag_ekf -> None (reuse it) or the refusal text (no EKF transform in it)"""
+    n = ekf_tf_count(bag_dir)
+    if n == 0:
+        return ('REFUSED: %s exists but holds 0 EKF odom -> base_link transforms (left by a replay whose EKF produced '
+                'nothing, e.g. DDS discovery with CYCLONEDDS_URI set): remove it (rm -rf %s) and run again'
+                % (bag_dir, bag_dir))
+    return None
 
 
 def keep_transform(parent, child):
@@ -170,6 +228,8 @@ def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, sl
         print('REFUSED: a car stack / SLAM / EKF runs on this machine; offline maps only with the stack down:')
         print('\n'.join('  ' + b for b in busy))
         return 2
+    for c in local_dds_env(os.environ):                     # 21 Dec (F3): local DDS like local_env.sh
+        print('local DDS (%s): %s' % (LOCAL_ENV_LINE, c))
     os.environ['ROS_DOMAIN_ID'] = str(domain)
     env = dict(os.environ)
     run_dir = Path(folder).expanduser().resolve()
@@ -181,18 +241,29 @@ def run(folder, rf2o_dir, out, domain, variants, rate, degeneracy_mode=False, sl
     for need in ('/scan', '/tf', '/odom_rf2o', '/sensors/core', '/imu/data_raw'):
         if not data.get(need):
             raise SystemExit('bag has no %s' % need)
+    bag_ekf = ekf_dir / 'bag_ekf'
+    if bag_ekf.exists():                                    # 21 Dec (F3): never reuse an empty bag_ekf
+        why = bag_ekf_reuse_problem(bag_ekf)
+        if why:
+            print(why)
+            return 2
     samples, info = ekf_track(data, work, env, degeneracy_mode, gyro_scale)
+    if not samples:
+        print('REFUSED: the EKF replay produced 0 outputs (see %s; DDS environment?): no bag_ekf written'
+              % (work / 'ekf_node.log'))
+        return 2
     rf = sorted(((m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, m.pose.pose.position.x,
                   m.pose.pose.position.y, hlm.yaw_of(m.pose.pose.orientation)) for _, m in data['/odom_rf2o']))
     bounds = hlm.still_bounds(rf)
     ekf_odom = [s[:4] for s in samples]
     info.update(closure_ekf_odom=hlm.closure(ekf_odom, bounds), closure_rf2o_odom=hlm.closure(rf, bounds),
                 path_ekf=hlm.path_stats(ekf_odom, bounds) if bounds else None)
-    bag_ekf = ekf_dir / 'bag_ekf'
     if not bag_ekf.exists():
         dropped, added = write_ekf_bag(data, samples, bag_ekf)
         print('bag_ekf: %d recorded TFs dropped (RF2O odom -> base_link, SLAM map -> odom), %d EKF TFs added'
               % (dropped, added))
+    else:
+        print('bag_ekf reused: %s (%d EKF transforms)' % (bag_ekf, ekf_tf_count(bag_ekf)))
     del data
     rc = hlm.build(bag_ekf, ekf_dir, variants, rate, domain, slam_yaml)
     if rc:
@@ -267,6 +338,36 @@ def self_test():
         assert len(pans) == 1 and 'closure 0.05 m / +1.7 deg, jumps>5cm 1' in pans[0]['title'], pans
         mr.render_panels(d / 'p.png', pans * 5, 'self-test')
         assert (d / 'p.png').stat().st_size > 1000
+        # 21 Dec (F3): bag_ekf with 0 EKF transforms refused, with 3 reused
+        from geometry_msgs.msg import TransformStamped
+        from nav_msgs.msg import Odometry
+        from sensor_msgs.msg import LaserScan
+        from tf2_msgs.msg import TFMessage
+        rec = TransformStamped()
+        rec.header.frame_id, rec.child_frame_id = 'odom', 'base_link'       # the recorded RF2O TF: dropped
+        las = TransformStamped()
+        las.header.frame_id, las.child_frame_id = 'base_link', 'laser'
+        fake = {'/scan': [(1.0, LaserScan())], '/odom_rf2o': [(1.0, Odometry())],
+                '/tf': [(1.0, TFMessage(transforms=[rec, las]))], '/tf_static': []}
+        write_ekf_bag(fake, [], d / 'empty_bag')
+        assert ekf_tf_count(d / 'empty_bag') == 0 and 'holds 0 EKF' in bag_ekf_reuse_problem(d / 'empty_bag')
+        fake['/tf'] = [(1.0, TFMessage(transforms=[rec, las]))]
+        write_ekf_bag(fake, [(1.0 + 0.1 * i, 0.1 * i, 0.0, 0.0) for i in range(3)], d / 'good_bag')
+        assert ekf_tf_count(d / 'good_bag') == 3 and bag_ekf_reuse_problem(d / 'good_bag') is None
+    # 21 Dec (F3): local DDS environment
+    e = dict(CYCLONEDDS_URI='/home/x/cyclonedds_laptop.xml', ROS_LOCALHOST_ONLY='0', ROS_DOMAIN_ID='42')
+    ch = local_dds_env(e)
+    assert 'CYCLONEDDS_URI' not in e and e['ROS_LOCALHOST_ONLY'] == '1' and e['RMW_IMPLEMENTATION'] == 'rmw_cyclonedds_cpp'
+    assert len(ch) == 3 and e['ROS_DOMAIN_ID'] == '42'
+    assert local_dds_env(dict(ROS_LOCALHOST_ONLY='1')) == []                          # URI unset: untouched
+    try:
+        local_dds_env(dict(CYCLONEDDS_URI='/x.xml', RMW_IMPLEMENTATION='rmw_fastrtps_cpp'))
+        raise AssertionError('other RMW accepted')
+    except SystemExit as ex:
+        assert LOCAL_ENV_LINE in str(ex)
+    print('PASS: 21 Dec F3: CYCLONEDDS_URI set -> local DDS applied (URI unset, ROS_LOCALHOST_ONLY=1, cyclonedds; '
+          'domain kept), another RMW refused with `%s`; a bag_ekf with 0 EKF odom -> base_link transforms refused '
+          '(rm -rf it), 3 transforms reused.' % LOCAL_ENV_LINE)
     print('PASS: ' + gyro_ok + 'TF filter (recorded odom -> base_link and map -> odom dropped, static / imu kept), trajectory CSV, '
           'panel titles with closure + jumps, 5-panel PNG renders. No ROS node started.')
 
