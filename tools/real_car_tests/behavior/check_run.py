@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""check_run.py (22 Dec): pass / fail numbers of one behaviour-driver run, read from its bag on the Jetson.
+
+    python3 tools/real_car_tests/behavior/check_run.py <run folder or .db3> [--gate s1|lap|box] [--v <race speed>]
+
+Reads the behaviour status topic (/behavior_driver/status, or /behavior_shadow/status for S1) and prints:
+  states while moving, pose age p95, tick gap max, top speed, NO_POSE / DEAD_END / FALLBACK counts, and for box runs
+  the distance at which the box was first seen, the speed at 1 m from it, the closest passing gap and the order of
+  states (FOLLOW -> AVOID -> RETURN -> FOLLOW). Ends with PASS or FAIL per line of the gate.
+Standard library + numpy only; no ROS needed.
+"""
+import argparse
+import glob
+import json
+import os
+import sqlite3
+import struct
+import sys
+from collections import Counter
+
+import numpy as np
+
+
+def rows(path):
+    files = [path] if path.endswith('.db3') else sorted(glob.glob(os.path.join(path, '**', '*.db3'), recursive=True))
+    if not files:
+        sys.exit('no .db3 under %s' % path)
+    out, topic = [], None
+    for f in files:
+        db = sqlite3.connect(f)
+        names = [n for (n,) in db.execute('select name from topics')]
+        cand = [n for n in names if n in ('/behavior_driver/status', '/behavior_shadow/status')]
+        if not cand:
+            continue
+        topic = cand[0]
+        tid = db.execute('select id from topics where name=?', (topic,)).fetchone()[0]
+        for t, b in db.execute('select timestamp, data from messages where topic_id=? order by timestamp', (tid,)):
+            n = struct.unpack('<I', b[4:8])[0]
+            try:
+                d = json.loads(b[8:8 + n - 1].decode())
+            except ValueError:
+                continue
+            d['_t'] = t * 1e-9
+            out.append(d)
+    if not out:
+        sys.exit('no behaviour status topic in %s' % path)
+    return topic, files, out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('run')
+    ap.add_argument('--gate', choices=('s1', 'lap', 'box'), default='lap')
+    ap.add_argument('--v', type=float, default=None, help='race speed of the run (lap/box: top speed shown against it)')
+    a = ap.parse_args()
+    topic, files, S = rows(a.run)
+    mv = [d for d in S if (d.get('v_meas') or 0) > 0.3]
+    print('bag %s (%d file(s)), topic %s, %d status rows, %d while moving' % (a.run, len(files), topic, len(S), len(mv)))
+    if not mv:
+        print('FAIL: the car never moved above 0.3 m/s')
+        return 1
+    c = Counter(d.get('state') for d in mv)
+    print('states while moving: %s' % ', '.join('%s %.1f %%' % (k, 100.0 * v / len(mv)) for k, v in c.most_common()))
+    age = np.array([d['pose_age_s'] for d in mv if d.get('pose_age_s') is not None])
+    gap = np.array([d['tick_gap_s'] for d in S if d.get('tick_gap_s') is not None])
+    vmax = max(d.get('v_meas') or 0 for d in S)
+    no_pose = sum(1 for d in mv if 'NO_POSE' in str(d.get('reason')) or 'POSE_STALE' in str(d.get('reason')))
+    dead = sum(1 for d in mv if 'DEAD_END' in str(d.get('reason')) or d.get('state') == 'DEAD_END')
+    fb = c.get('FALLBACK', 0)
+    print('pose age p95 %s s, max %s s' % (('%.3f' % np.percentile(age, 95)) if age.size else '-',
+                                           ('%.3f' % age.max()) if age.size else '-'))
+    print('tick gap max %s s' % (('%.3f' % gap.max()) if gap.size else '-'))
+    print('top speed %.2f m/s; NO_POSE/POSE_STALE while moving %d, DEAD_END %d, FALLBACK %d' % (vmax, no_pose, dead, fb))
+    checks = []
+    if a.gate == 's1':
+        checks += [('FOLLOW >= 95 %', 100.0 * c.get('FOLLOW', 0) / len(mv) >= 95.0)]
+    else:
+        checks += [('no FALLBACK while moving', fb == 0)]
+    checks += [('pose age p95 <= 0.10 s', age.size > 0 and np.percentile(age, 95) <= 0.10),
+               ('tick gap max < 0.20 s', gap.size > 0 and gap.max() < 0.20),
+               ('no NO_POSE / POSE_STALE while moving', no_pose == 0), ('no DEAD_END', dead == 0)]
+    if a.v and a.gate != 's1':      # information only: short straights cap the profile below the race speed
+        print('top speed %.2f m/s = %.0f %% of the race speed %.1f m/s (compare with the team PP lap at %.1f)' % (
+            vmax, 100.0 * vmax / a.v, a.v, a.v))
+    if a.gate == 'box':
+        seen = [d for d in S if d.get('box_gap_m') is not None]
+        order = []
+        for d in S:
+            st = d.get('state')
+            if st and (not order or order[-1] != st):
+                order.append(st)
+        print('state order: %s' % ' -> '.join(order[:12]))
+        if seen:
+            first = seen[0]
+            near = [d for d in seen if d['box_gap_m'] <= 1.0]
+            v_near = min((d.get('v_meas') or 0) for d in near) if near else None
+            v_at_1 = near[0].get('v_meas') if near else None
+            print('box first seen at %.2f m (speed then %.2f m/s); speed at 1 m from it %s m/s; lowest cap %.2f m/s' % (
+                first['box_gap_m'], first.get('v_meas') or 0, '%.2f' % v_at_1 if v_at_1 is not None else '-',
+                min(d.get('box_cap_mps') or 9 for d in seen)))
+            went_around = 'AVOID' in order and order[-1] == 'FOLLOW' and 'RETURN' in order
+            stopped = any(d.get('state') == 'STOP' for d in S)
+            print('went around: %s; stopped before the box: %s' % (went_around, stopped))
+            checks += [('box seen', True), ('slowed to <= 1.0 m/s within 1 m of the box',
+                                             v_at_1 is not None and v_at_1 <= 1.0 + 1e-6),
+                       ('went around and back to FOLLOW, or stopped', went_around or stopped)]
+        else:
+            checks.append(('box seen (box_gap_m in the status)', False))
+    print()
+    for name, ok in checks:
+        print('%s  %s' % ('PASS' if ok else 'FAIL', name))
+    allok = all(ok for _, ok in checks)
+    print('\n%s: %s gate' % ('PASS' if allok else 'FAIL', a.gate))
+    return 0 if allok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

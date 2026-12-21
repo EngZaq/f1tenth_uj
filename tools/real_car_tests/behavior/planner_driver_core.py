@@ -57,6 +57,15 @@ class PlanDriverParams:
     room_ahead_m: float = 5.0       # m of path ahead whose smallest room limits the offsets (longest shift + hold)
     wall_map: object = None         # map_core.OccGrid; None = no map filter
     map_tol: float = 0.10           # m, a box within its radius + map_tol of a map wall is that wall
+    # 22 Dec (opt-in; defaults = the old constant speed_mps): race speed + reactive box speed.
+    v_profile: tuple = None         # (s, v) arrays along the path: speed on the line = min(speed_mps, v(s)); None = flat
+    box_a_brake: float = 0.0        # m/s^2; > 0: a box on the line ahead caps the speed so that the car is down to
+                                    # v_avoid box_d_res m before it: sqrt(v_avoid^2 + 2 a (gap - d_res - v t_react))
+    box_d_res: float = 1.0          # m before the box (bumper to box) at which the car must be at v_avoid
+    box_corridor: float = 0.30      # m, a box counts when |d| - r < this (it is on the car's line)
+    box_front: float = 0.35         # m, rear axle -> front bumper (the guard's 0.305 + reserve)
+    box_t_react: float = 0.30       # s (sim fit: 0.27 s from command to braking)
+    accel_up: float = 0.0           # m/s^2; > 0: the speed command rises at most this fast (after AVOID, after a cap)
 
     @property
     def max_offset(self):
@@ -110,6 +119,8 @@ class PlanDriver:
         self.n_on_wall = 0            # boxes dropped by the map filter in the last scan
         self.last_dets = np.zeros((0, 2))   # 16 Dec: this scan's boxes (map frame, after the map filter) for the tracker
         self.ignore = None                  # 16 Dec: (K, 2) moving-track positions + tol: not boxes for the planner
+        self.v_prev = None                  # 22 Dec: (t, last speed command) for accel_up
+        self.box_info = {}
 
     # -------------------------------------------------------------- boxes
     def update_boxes(self, scan, pose_at_scan, now):
@@ -163,7 +174,13 @@ class PlanDriver:
         self.last_offset = res.offset
         self.prev_plan = (res.s, res.d)
         avoiding = abs(res.offset) > 1e-6 or abs(d0) > 0.25
-        self.tracker.p.speed_mps = speed_command(None, p.speed_mps, avoiding, min(p.v_avoid, p.speed_mps))
+        v_line = self.line_speed(s0, os_, od, orr, v_meas)          # 22 Dec; = speed_mps with the defaults
+        v_cmd = speed_command(None, v_line, avoiding, min(p.v_avoid, p.speed_mps))
+        if p.accel_up > 0:
+            if self.v_prev is not None and active:
+                v_cmd = min(v_cmd, self.v_prev[1] + p.accel_up * max(0.0, now - self.v_prev[0]))
+            self.v_prev = (now, v_cmd if active else 0.0)
+        self.tracker.p.speed_mps = v_cmd
         self.tracker.path = self.make_path(res.x, res.y, closed=False)
         self.tracker.idx = None
         out = self.tracker.step(pose, v_meas, now, pose_age=pose_age, std_xy=std_xy, std_yaw_deg=std_yaw_deg,
@@ -182,4 +199,33 @@ class PlanDriver:
         speed = 0.0 if (self.latch or not active) else out['speed']
         return dict(publish=True, speed=speed, steer=float(steer), latch=self.latch, selection=sel,
                     guard=g.get('reason'), state='STOP' if self.latch else state, reason=self.latch,
-                    offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'])
+                    offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'],
+                    **self.box_info)
+
+    # -------------------------------------------------------------- 22 Dec: race speed + reactive box speed
+    def line_speed(self, s0, os_, od, orr, v_meas):
+        """speed allowed on the line at s0: speed_mps, the profile, and the box cap (defaults: speed_mps)"""
+        p = self.p
+        v = p.speed_mps
+        if p.v_profile is not None:
+            ps, pv = p.v_profile
+            L = self.path.length
+            v = min(v, float(np.interp(s0 % L if self.path.closed else s0, ps, pv,
+                                       period=L if self.path.closed else None)))
+        self.box_info = {}
+        if p.box_a_brake > 0 and np.size(os_):
+            ahead = np.asarray(os_, float) - s0
+            if self.path.closed:
+                ahead = np.mod(ahead, self.path.length)
+            on = (np.abs(np.asarray(od, float)) - np.asarray(orr, float) < p.box_corridor) & (ahead > 0) & \
+                 (ahead <= p.detector.max_detect_range + 0.5)
+            if on.any():
+                j = np.flatnonzero(on)[np.argmin(ahead[on])]
+                gap = float(ahead[j] - orr[j] - p.box_front)
+                va = min(p.v_avoid, p.speed_mps)
+                room = gap - p.box_d_res - max(0.0, v_meas or 0.0) * p.box_t_react
+                cap = math.sqrt(va * va + 2.0 * p.box_a_brake * max(0.0, room))
+                v = min(v, cap)
+                self.box_info = dict(box_gap_m=round(gap, 3), box_cap_mps=round(cap, 3))
+        self.box_info['v_line'] = round(v, 3)
+        return v

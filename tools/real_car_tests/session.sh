@@ -251,8 +251,17 @@ ftg_cap() {   # speed -> ftg_unknown_speed_mps: 0.2 at 0.3 m/s; from 0.5 m/s = t
 # + FTG fallback + behaviour FSM; boxes; moving objects only with SESSION_BEHAVIOR_ARGS="-p moving:=true") instead of
 # Pure Pursuit, at 0.3 / 0.5 / 0.7 / 1.0 m/s only (no --profile). Default pure_pursuit = today's race line unchanged.
 SESSION_RACE_DRIVER="${SESSION_RACE_DRIVER:-pure_pursuit}"   # pure_pursuit | behavior
-behavior_cmd() {   # path_csv map_yaml speed -> the behaviour driver (v_avoid 0.3 at most; FTG crawl = ftg_cap)
+behavior_cmd() {   # path_csv map_yaml speed [profile] -> the behaviour driver (v_avoid 0.3 at most; FTG crawl = ftg_cap)
     local cap
+    if [ -n "${4:-}" ]; then
+        # 22 Dec (Ahmad): race speed with boxes. Speed profile up to <speed> (<= 3.0), the box cap (brakes to v_avoid
+        # 0.5 m/s 1.0 m before a box on the line: 2.0 m/s^2 with the 15 A brake at 2.0 / 2.5 / 3.0, 1.0 at 5 A), goes
+        # around, back up at 0.5 m/s^2; FTG never drives (fallback_action stop); look-ahead = the PP race defaults
+        local a=1.0
+        [ "$(auto_brake_a "$3")" = 15 ] && a=2.0
+        echo "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=$1 -p map_yaml:=$2 -p speed_mps:=$3 -p speed_profile:=true -p v_avoid_mps:=0.5 -p box_a_brake_mps2:=$a -p box_d_res_m:=1.0 -p accel_up_mps2:=0.5 -p fallback_action:=stop -p ftg_unknown_speed_mps:=0.5 -p blocked_action:=stop $PP_RACE_DEFAULTS${SESSION_BEHAVIOR_ARGS:+ $SESSION_BEHAVIOR_ARGS}"
+        return 0
+    fi
     cap=$(ftg_cap "$3") || return 1
     echo "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=$1 -p map_yaml:=$2 -p speed_mps:=$3 -p v_avoid_mps:=0.3 -p ftg_unknown_speed_mps:=$cap -p blocked_action:=stop${SESSION_BEHAVIOR_ARGS:+ $SESSION_BEHAVIOR_ARGS}"
 }
@@ -597,7 +606,7 @@ phase_race() {
     auto_vesc "$v" "race${prof:+_profile}" >/dev/null || die "race speed $v: only 0.3 / 0.5 / 0.7 / 1.0 / 1.5, and 2.0 / 2.5 / 3.0 with --profile (nothing above 3.0)"
     case "$SESSION_RACE_DRIVER" in
         pure_pursuit) ;;
-        behavior) [ -z "$prof" ] && ftg_cap "$v" >/dev/null || die "SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0 only, no --profile" ;;
+        behavior) [ -n "$prof" ] || ftg_cap "$v" >/dev/null || die "SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0, or any race speed with --profile (22 Dec: race speed + box speed)" ;;
         *) die "SESSION_RACE_DRIVER must be pure_pursuit or behavior, got $SESSION_RACE_DRIVER" ;;
     esac
     if [ -z "$md" ]; then md=$(newest_map_dir) || die "no single newest $EVID/maps_<date>*/final with clean/map_clean.yaml + path/path_*.csv (see above): give the map folder"; fi
@@ -632,7 +641,7 @@ phase_race() {
     start odom_monitor "$(odom_monitor_cmd)"
     start amcl "$(amcl_cmd "$map")"
     if [ "$SESSION_RACE_DRIVER" = behavior ]; then
-        start behavior "$(behavior_cmd "$path" "$map" "$v")"
+        start behavior "$(behavior_cmd "$path" "$map" "$v" $prof)"
     else
         start pp "$(pp_cmd "$path" "$v" $prof)"
     fi
@@ -943,9 +952,14 @@ self_test() {
     [ "$(behavior_cmd /x.csv /m.yaml 0.5)" = "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=/x.csv -p map_yaml:=/m.yaml -p speed_mps:=0.5 -p v_avoid_mps:=0.3 -p ftg_unknown_speed_mps:=0.5 -p blocked_action:=stop" ] || { echo "FAIL behavior_cmd: $(behavior_cmd /x.csv /m.yaml 0.5)"; fail=1; }
     [[ "$(behavior_cmd /x.csv /m.yaml 0.3)" == *"ftg_unknown_speed_mps:=0.2 "* ]] || { echo "FAIL behavior_cmd 0.3 crawl"; fail=1; }
     behavior_cmd /x.csv /m.yaml 1.5 >/dev/null 2>&1 && { echo "FAIL behavior_cmd 1.5 accepted"; fail=1; }
-    for a in "1.5 /nonexistent" "0.5 /nonexistent --profile" "2.0 --profile /nonexistent"; do
-        out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race $a 2>&1 ); [[ "$out" == *"SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0 only"* ]] || { echo "FAIL behaviour race $a not refused: $out"; fail=1; }
+    for a in "1.5 /nonexistent"; do      # 22 Dec: above 1.0 only with --profile
+        out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race $a 2>&1 ); [[ "$out" == *"SESSION_RACE_DRIVER=behavior: race 0.3 / 0.5 / 0.7 / 1.0, or any race speed with --profile"* ]] || { echo "FAIL behaviour race $a not refused: $out"; fail=1; }
     done
+    for a in "1.5 /nonexistent --profile" "3.0 --profile /nonexistent"; do      # 22 Dec: allowed, fails on the map only
+        out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race $a 2>&1 ); [[ "$out" == *"/nonexistent: needs clean/map_clean.yaml"* ]] || { echo "FAIL behaviour race $a (profile) refused on speed: $out"; fail=1; }
+    done
+    [ "$(behavior_cmd /x.csv /m.yaml 3.0 1)" = "python3 tools/real_car_tests/behavior_driver.py --ros-args -p path_csv:=/x.csv -p map_yaml:=/m.yaml -p speed_mps:=3.0 -p speed_profile:=true -p v_avoid_mps:=0.5 -p box_a_brake_mps2:=2.0 -p box_d_res_m:=1.0 -p accel_up_mps2:=0.5 -p fallback_action:=stop -p ftg_unknown_speed_mps:=0.5 -p blocked_action:=stop $PP_RACE_DEFAULTS" ] || { echo "FAIL behavior_cmd 3.0 profile: $(behavior_cmd /x.csv /m.yaml 3.0 1)"; fail=1; }
+    [[ "$(behavior_cmd /x.csv /m.yaml 1.5 1)" == *"box_a_brake_mps2:=1.0 "* ]] || { echo "FAIL behavior_cmd 1.5 profile brake 1.0"; fail=1; }
     out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=behavior; phase_race 0.5 /nonexistent 2>&1 ); [[ "$out" == *"/nonexistent: needs clean/map_clean.yaml"* ]] || { echo "FAIL behaviour race 0.5 refused on speed: $out"; fail=1; }
     out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=wall; phase_race 0.5 /nonexistent 2>&1 ); [[ "$out" == *"must be pure_pursuit or behavior"* ]] || { echo "FAIL unknown race driver accepted: $out"; fail=1; }
     [[ "$(SESSION_BEHAVIOR_ARGS='-p moving:=true'; behavior_cmd /x.csv /m.yaml 0.5)" == *"blocked_action:=stop -p moving:=true" ]] || { echo "FAIL SESSION_BEHAVIOR_ARGS"; fail=1; }

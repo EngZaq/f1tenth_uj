@@ -65,17 +65,19 @@ from motion_core import MovingParams  # noqa: E402  (vendored)
 # and by f1tenth_uj_sim tests/behavior/test_car_contract.py). Change them there first, copy, update these lines.
 BEHAVIOR_SOURCES = {
     'behavior_core.py': '16954fa5cfb6',
-    'behavior_driver_core.py': 'ac940f016d29',
+    'behavior_driver_core.py': 'b19674714096',
     'follow_core.py': '4af4ea0af463',
     'frenet_core.py': '2f279695f792',
     'map_core.py': '3833ab61b11f',
     'local_planner_core.py': '1f30514ad3b0',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '04a166012bef',
+    'planner_driver_core.py': '317dedc10522',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
 }
 SPEED_CEILING = 1.5      # = reactive_driver's ceiling (the FTG fallback refuses more); the mux cap is the real limit
+RACE_CEILING = 3.0       # 22 Dec: speed_mps above 1.0 (up to 3.0) only with speed_profile + box speed + fallback stop
+FTG_MAX_MPS = 1.0        # 22 Dec: the FTG fallback never above this, whatever the race speed
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 # 16 Dec: the FTG fallback takes reactive_driver's ftg_* parameters (same names, same defaults), so the fallback can
 # run the 15 Dec car setup (-p ftg_pursuit_max_dist_m:=0.6 -p ftg_wall_push_m:=1.0 ...).
@@ -94,6 +96,11 @@ DEFAULTS = dict(
     # 16 Dec: who drives for a box (decision 012: planner), moving objects (default OFF)
     obstacle_action='planner', fallback_action='ftg', moving=False, moving_corridor_half_m=0.40, moving_gap_min_m=1.0,
     moving_time_gap_s=1.0, moving_clear_s=0.5,
+    # 22 Dec (opt-in; defaults = the old constant speed): race on the speed profile up to speed_mps (<= 3.0), slow
+    # down for a box on the line (box_a_brake_mps2 > 0: down to v_avoid_mps box_d_res_m before it), go around it,
+    # speed back up at accel_up_mps2. Above 1.0 m/s it needs speed_profile, box_a_brake_mps2 > 0, fallback_action stop.
+    speed_profile=False, a_lat_mps2=1.5, a_accel_mps2=0.5, a_brake_mps2=1.0,
+    box_a_brake_mps2=0.0, box_d_res_m=1.0, accel_up_mps2=0.0,
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
 TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_right_rad', 'lookahead_base_m',
@@ -163,7 +170,25 @@ def validate(p):
             q['moving'] = str(q['moving']).lower() == 'true'
         else:
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
-    for k, lo, hi in (('speed_mps', 0.0, SPEED_CEILING), ('v_avoid_mps', 0.0, SPEED_CEILING),
+    if not isinstance(q['speed_profile'], bool):
+        if str(q['speed_profile']).lower() in ('true', 'false'):
+            q['speed_profile'] = str(q['speed_profile']).lower() == 'true'
+        else:
+            raise ValueError('speed_profile must be true or false, got %r' % (q['speed_profile'],))
+    for k, lo, hi in (('box_a_brake_mps2', 0.0, 4.0), ('box_d_res_m', 0.3, 3.0), ('accel_up_mps2', 0.0, 3.0),
+                      ('a_lat_mps2', 0.1, 10.0), ('a_accel_mps2', 0.1, 5.0), ('a_brake_mps2', 0.1, 5.0)):
+        v = float(q[k])
+        if not (math.isfinite(v) and lo <= v <= hi):
+            raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
+        q[k] = v
+    v = float(q['speed_mps'])                                              # 22 Dec: race speeds
+    if v > FTG_MAX_MPS:
+        if v > RACE_CEILING:
+            raise ValueError('speed_mps %r above %g' % (v, RACE_CEILING))
+        if not (q['speed_profile'] and q['box_a_brake_mps2'] > 0 and q['fallback_action'] == 'stop'):
+            raise ValueError('speed_mps %g > %g needs speed_profile true, box_a_brake_mps2 > 0 and fallback_action '
+                             'stop (the FTG fallback never races)' % (v, FTG_MAX_MPS))
+    for k, lo, hi in (('speed_mps', 0.0, RACE_CEILING), ('v_avoid_mps', 0.0, FTG_MAX_MPS),
                       ('lane_width_m', 0.6, 4.0), ('scan_ttl_s', 0.05, 1.0), ('map_tol_m', 0.0, 0.5),
                       ('steer_fraction', 0.5, 1.0), ('moving_corridor_half_m', 0.2, 1.0),
                       ('moving_gap_min_m', 0.8, 5.0), ('moving_time_gap_s', 0.0, 3.0)):
@@ -186,7 +211,7 @@ def validate(p):
 
 def ftg_dict(q):
     """reactive_driver parameters of the FTG fallback"""
-    return dict(mode='ftg', speed_mps=q['speed_mps'], accel_mps2=q['accel_mps2'],
+    return dict(mode='ftg', speed_mps=min(q['speed_mps'], FTG_MAX_MPS), accel_mps2=q['accel_mps2'],
                 max_steer_left_rad=q['max_steer_left_rad'], max_steer_right_rad=q['max_steer_right_rad'],
                 ftg_unknown_speed_mps=q['ftg_unknown_speed_mps'], **{k: q[k] for k in FTG_KEYS})
 
@@ -205,7 +230,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     path = _build(path_x, path_y, np.full(len(path_x), np.nan), closed)
     trk = ppd.Tracker(ppd.make_path(path_x, path_y, closed=closed), {k: q[k] for k in TRACKER_KEYS},
                       wheelbase=wheelbase)
-    rdp = rd.validate(dict(speed_mps=q['speed_mps'], max_steer_left_rad=q['max_steer_left_rad'],
+    rdp = rd.validate(dict(speed_mps=min(q['speed_mps'], FTG_MAX_MPS), max_steer_left_rad=q['max_steer_left_rad'],
                            max_steer_right_rad=q['max_steer_right_rad']))
     grid = load_map(Path(q['map_yaml']).expanduser()) if q['map_yaml'] else None
     f = q['steer_fraction']
@@ -215,7 +240,9 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           kappa_left=f * math.tan(q['max_steer_left_rad']) / trk.L,
                           kappa_right=f * math.tan(q['max_steer_right_rad']) / trk.L, feas_margin=0.0,
                           room=None if grid is None else lane_room(grid, path), wall_map=grid,
-                          map_tol=q['map_tol_m'])
+                          map_tol=q['map_tol_m'],
+                          v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
+                          box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp))
     ftg = rd.Driver(ftg_dict(q))
     lim = PoseLimits(q['max_xy_std_m'], q['max_yaw_std_deg'], q['max_amcl_age_s'], q['max_pose_age_s'])
@@ -224,6 +251,14 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                                                              obstacle_action=q['obstacle_action'],
                                                              fallback_action=q['fallback_action'],
                                                              moving=moving_params(q)))
+
+
+def race_profile(trk, q):
+    """22 Dec: (s, v) of pure_pursuit_driver's speed profile on the path (v_max = speed_mps), or None (flat)"""
+    if not q['speed_profile']:
+        return None
+    v, _ = ppd.speed_profile(trk.path, q['speed_mps'], q['a_lat_mps2'], q['a_accel_mps2'], q['a_brake_mps2'])
+    return np.asarray(trk.path['s'], float), np.asarray(v, float)
 
 
 def supervisor_fields(q):
@@ -247,9 +282,43 @@ def _corridor(lane, length=12.0, box=None):
     return np.array(segs)
 
 
+def self_test_22dec_race():
+    """22 Dec race speed + box speed: defaults = constant speed_mps (no profile, no cap, no ramp); above 1.0 m/s only
+    with profile + box cap + fallback stop; the cap brakes to v_avoid box_d_res m before a box on the line and ignores
+    a box beside it; the FTG fallback never above 1.0 m/s"""
+    xs = np.arange(0.0, 30.0, 0.05)
+    b0 = build(validate(dict(speed_mps=0.5)), xs, np.zeros_like(xs), closed=False, wheelbase=0.26)
+    assert b0.planner.p.v_profile is None and b0.planner.p.box_a_brake == 0.0 and b0.planner.p.accel_up == 0.0
+    assert b0.planner.line_speed(1.0, np.array([3.0]), np.array([0.0]), np.array([0.2]), 0.5) == 0.5
+    q = validate(dict(speed_mps=3.0, speed_profile=True, v_avoid_mps=0.5, box_a_brake_mps2=2.0, accel_up_mps2=0.5,
+                      fallback_action='stop'))
+    assert ftg_dict(q)['speed_mps'] == FTG_MAX_MPS
+    b = build(q, xs, np.zeros_like(xs), closed=False, wheelbase=0.26)
+    pl = b.planner
+    assert abs(pl.line_speed(5.0, np.zeros(0), np.zeros(0), np.zeros(0), 3.0) - 3.0) < 1e-6      # straight: v_max
+    caps = []
+    for gap in (4.0, 2.0, 1.0):
+        v = pl.line_speed(5.0, np.array([5.0 + gap + 0.2 + 0.35]), np.array([0.0]), np.array([0.2]), 3.0)
+        caps.append(v)
+    assert caps[0] > caps[1] > caps[2] and abs(caps[2] - 0.5) < 1e-6, caps    # v_avoid at box_d_res
+    assert pl.line_speed(5.0, np.array([7.0]), np.array([0.9]), np.array([0.2]), 3.0) == 3.0      # beside the line
+    for bad in (dict(speed_mps=2.0), dict(speed_mps=2.0, speed_profile=True, box_a_brake_mps2=2.0),
+                dict(speed_mps=3.5, speed_profile=True, box_a_brake_mps2=2.0, fallback_action='stop'),
+                dict(v_avoid_mps=1.5)):
+        try:
+            validate(bad)
+            raise AssertionError('accepted %r' % bad)
+        except ValueError:
+            pass
+    print('PASS 22 Dec race speed: defaults unchanged; 3.0 m/s needs profile + box cap + fallback stop; cap %s m/s '
+          'at 4 / 2 / 1 m from a box on the line (v_avoid 0.5 at 1.0 m), none for a box beside it; FTG <= 1.0 m/s'
+          % ' / '.join('%.2f' % c for c in caps))
+
+
 def self_test():
     probs = sources_problems()
     assert not probs, 'vendored behaviour files differ from BEHAVIOR_SOURCES: %s' % probs
+    self_test_22dec_race()
     q = validate(dict(speed_mps=0.3))
     assert supervisor_fields(q) == dict(mode='behavior', speed_param=0.3, limits=[0.349, -0.315])
     assert q['moving'] is False and q['obstacle_action'] == 'planner', 'moving off / planner for boxes by default'

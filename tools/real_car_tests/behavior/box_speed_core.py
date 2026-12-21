@@ -35,7 +35,7 @@ MODES = ('off', 'shadow', 'on')
 class BoxSpeedParams:
     mode: str = 'off'              # off | shadow (compute + status only) | on (cap the published speed)
     a_brake: float = 2.0           # m/s^2 used for the cap (below the car's measured braking)
-    t_react: float = 0.15          # s, scan age + command delay
+    t_react: float = 0.30          # s, scan age + command delay (sim fit: 0.27 s command -> braking)
     d_stop: float = 0.60           # m, gap left at rest (> the guard's brake-table length at low speed)
     v_min: float = 0.10            # m/s, a cap below this is 0
     corridor_m: float = 0.30       # m, box counts when |d| - r < this

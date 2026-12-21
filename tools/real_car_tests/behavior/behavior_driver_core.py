@@ -152,4 +152,7 @@ class BehaviorDriver:
         out.update(state=state, source=source, used=source_used, bridged=bridged, pose_ok=ok, obstacle=obstacle,
                    pose_reason=why or (pl.get('reason') if track_fail else None), planner_reason=pl.get('reason'),
                    planner=pl.get('state'), ftg=None if fg is None else fg.get('selection'))
+        for k in ('v_line', 'box_gap_m', 'box_cap_mps'):          # 22 Dec: race speed + box speed, in the status
+            if k in pl:
+                out[k] = pl[k]
         return out

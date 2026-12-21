@@ -92,7 +92,7 @@ DEFAULTS = dict(
     controller='pp', mpc_delay_s=0.10, mpc_tau_s=0.12, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08, mpc_r_du=30.0,
     yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0,
     box_speed='off', box_a_brake_mps2=2.0, box_d_stop_m=0.7, box_range_m=4.0, box_corridor_m=0.30,
-    box_t_react_s=0.15, box_map_yaml='', scan_topic='/scan',
+    box_t_react_s=0.30, box_map_yaml='', scan_topic='/scan',
 )
 # 21 Dec (opt-in, default box_speed off = today's driver, unchanged): reactive box speed (behavior/box_speed_core.py).
 #   The LiDAR box detector + map filter of the behaviour planner; a box ON the line (|lateral| - r < box_corridor_m)
