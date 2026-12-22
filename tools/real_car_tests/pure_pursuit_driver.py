@@ -90,7 +90,7 @@ DEFAULTS = dict(
     amcl_age_from_motion_start=True, steer_delay_s=0.0,
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
     controller='pp', mpc_delay_s=0.10, mpc_tau_s=0.12, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08, mpc_r_du=30.0,
-    yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0,
+    yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0, mpc_steer_gain=1.0,
     box_speed='off', box_a_brake_mps2=2.0, box_d_stop_m=0.7, box_range_m=4.0, box_corridor_m=0.30,
     box_t_react_s=0.30, box_map_yaml='', scan_topic='/scan',
 )
@@ -101,6 +101,14 @@ DEFAULTS = dict(
 #   box_speed shadow = computed and in the status (box_cap_mps, box_gap_m), not applied. box_a_brake_mps2 must be
 #   at or below the car's measured braking at that speed (box_speed_core self-test: 3 m/s with the car braking
 #   1.5 m/s^2 against a cap of 2.0 reaches the box). box_map_yaml: the race map (map filter); '' = no filter.
+# 23 Dec (opt-in, default 1.0 = today's MPC exactly): mpc_steer_gain = road-wheel angle the car really gets per radian
+#   commanded, used inside the MPC's model only (Zaid, from the 22 Dec bags GA-1b / GA-3 / GA-5: gyro yaw rate vs
+#   v tan(steer)/L gives 1.10-1.14; the gyro itself agrees with the map, slope 0.985; commanded curvature is 0.85 of
+#   the line's). The MPC plans the angle the car gets; the command sent = that / gain, still clamped to the car's
+#   lock; its limits are the lock x gain. simulate() with steer_gain 1.10 and delay 0.18 + lag 0.12 s (the chain
+#   fitted to the same bags) reproduces GA-5 (XTE RMS / p95 / max 0.065 / 0.115 / 0.158 vs car 0.071 / 0.130 / 0.201);
+#   there mpc_steer_gain 1.10 gives 0.049 / 0.086 / 0.120, and it stays at or below gain 1.0 for chains 0.10-0.22 s.
+#   PP, the speed profile, the guard plan and every stop check are untouched.
 # 16 Dec: yaw_rate_topic = speed_topic -> the yaw rate is that Odometry's twist angular z (the Gym: /ego_racecar/odom;
 #   no Imu topic there); else an Imu topic. mpc_ref_x_m: where the pose is, metres ahead of the centre of mass; -1 =
 #   the car's own value -wheelbase / 2 (base_link = rear axle); the Gym's pose is its centre of mass: 0.
@@ -167,7 +175,7 @@ def validate(p):
         raise ValueError('controller %r: pp, mpc or mpc_shadow' % (q['controller'],))
     for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
                       ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5),
-                      ('mpc_r_du', 1.0, 200.0)):
+                      ('mpc_r_du', 1.0, 200.0), ('mpc_steer_gain', 0.8, 1.3)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
@@ -334,8 +342,8 @@ class Tracker:
                 kap = np.convolve(dyaw / np.maximum(path['seg'], 1e-6), np.ones(5) / 5, mode='same')
             self.mpc = mpc_core.MPC(mpc_core.Path(path['x'], path['y'], path['yaw'], kap, v),
                                     p=model, delay=p.mpc_delay_s, dt=dt, N=int(round(p.mpc_horizon_s / dt)),
-                                    tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad,
-                                    steer_right=p.max_steer_right_rad, xte_stop=1e9, herr_stop=1e9,
+                                    tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad * p.mpc_steer_gain,
+                                    steer_right=p.max_steer_right_rad * p.mpc_steer_gain, xte_stop=1e9, herr_stop=1e9,
                                     bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s,
                                     **dict(mpc_core.CAR_TUNING, r_du=p.mpc_r_du))
 
@@ -474,11 +482,12 @@ class Tracker:
             if active and reason is None:
                 out, _, _ = self.mpc(pose_meas[0], pose_meas[1], pose_meas[2], v, vy=None, r=yaw_rate,
                                      age=max(0.0, pose_age or 0.0))
-                steer_mpc = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, float(out[0])))
+                # 23 Dec: the MPC's angle is what the car gets; the command = that / mpc_steer_gain (1.0: unchanged)
+                steer_mpc = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, float(out[0]) / p.mpc_steer_gain))
                 if p.controller == 'mpc':
                     steer = steer_mpc
                 else:                               # mpc_shadow: PP drives, the MPC is told what was really sent
-                    self.mpc.correct_last(steer)
+                    self.mpc.correct_last(steer * p.mpc_steer_gain)
             else:
                 self.mpc.reset()                    # its delay pipe only knows commands the car really got
             self.last_steer = steer
@@ -518,7 +527,7 @@ class Tracker:
 # ---------------------------------------------------------------- kinematic bicycle simulation
 
 def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_delay_s=0.1, steer_tau_s=0.08,
-             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0, steer_offset=0.0):
+             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0, steer_offset=0.0, steer_gain=1.0):
     """Kinematic bicycle (rear axle), integration 5 ms, control every dt_ctrl, steering: transport delay
     steer_delay_s + first-order lag steer_tau_s; speed: first-order lag speed_tau_s.
     start = (along m, left m, yaw deg) offset from path point 0. noise = (xy_std m, yaw_std deg, corr s): Gauss-Markov
@@ -560,7 +569,8 @@ def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_dela
         elif t - last_pub > 0.22:                       # the mux's command TTL: stop (and latch) without commands
             cmd_speed = 0.0
         qdelay.append(cmd_steer)
-        target_delta = qdelay.pop(0) + steer_offset          # 16 Dec: a steering offset (the car's drift)
+        target_delta = steer_gain * qdelay.pop(0) + steer_offset   # 16 Dec: a steering offset (the car's drift); 23 Dec:
+        #   steer_gain = road-wheel angle per radian commanded (22 Dec bags: about 1.10)
         for _ in range(nsub):
             delta += (target_delta - delta) * dt / steer_tau_s
             v += (cmd_speed - v) * dt / speed_tau_s
@@ -988,6 +998,48 @@ def self_test_20dec_mpc(wheelbase):
     print('PASS 20 Dec MPC defaults (0.10 / 0.12, r_du 30) on the real 20 Dec line, XTE RMS / max m: ' + '; '.join(out))
 
 
+def self_test_23dec_gain(wheelbase):
+    """23 Dec mpc_steer_gain: default 1.0 sends exactly what the MPC sent before; on the 22 Dec GA line
+    (testdata/path_20261222_ga.csv) with GA-5's settings (3.0 m/s profile, a_lat 2.0, accel 1.5, lookahead 0.8 / 2.2)
+    and the steering fitted to the 22 Dec bags (delay 0.18 s + lag 0.12 s, the car gets 1.10 x the command),
+    mpc_steer_gain 1.10 has a lower XTE RMS and max than 1.0; on the chain the MPC assumes (0.10 + 0.12 s, gain 1.00)
+    it still stays within 0.12 m."""
+    assert validate({}).mpc_steer_gain == 1.0
+    for bad in (dict(mpc_steer_gain=0.5), dict(mpc_steer_gain=1.5)):
+        try:
+            validate(bad)
+            raise AssertionError('%r accepted' % bad)
+        except ValueError:
+            pass
+    path = load_path(HERE / 'testdata/path_20261222_ga.csv')
+    q0 = dict(controller='mpc', speed_mps=3.0, accel_mps2=1.5, speed_profile=True, v_max_mps=3.0, a_lat_mps2=2.0,
+              a_accel_mps2=1.5, lookahead_gain_s=0.8, lookahead_max_m=2.2, max_xte_m=0.6, max_heading_err_deg=45.0)
+
+    def run(gain, chain, laps=3.0, **kw):
+        q = dict(q0, **kw)
+        if gain is not None:
+            q['mpc_steer_gain'] = gain
+        o, _ = simulate(path, q, wheelbase, laps=laps, steer_delay_s=chain[0], steer_tau_s=chain[1],
+                        steer_gain=chain[2], noise=(0.015, 0.3, 0.3), seed=0)
+        m = metrics(o, dict(DEFAULTS, **{k: x for k, x in q.items() if k in DEFAULTS}), settle_m=0.3 * path['length'])
+        m['done'] = bool(o['s'][-1] >= (laps - 0.01) * path['length'])
+        return o, m
+
+    o_def, _ = run(None, (0.18, 0.12, 1.10), laps=1.0)
+    o_one, _ = run(1.0, (0.18, 0.12, 1.10), laps=1.0)
+    assert np.array_equal(o_def['cmd_steer'], o_one['cmd_steer'])           # 1.0 = today's MPC, bit for bit
+    _, today = run(1.0, (0.18, 0.12, 1.10))
+    _, fixed = run(1.10, (0.18, 0.12, 1.10))
+    _, other = run(1.10, (0.10, 0.12, 1.00))
+    assert today['done'] and fixed['done'] and other['done'], (today, fixed, other)
+    assert fixed['xte_rms'] < today['xte_rms'] and fixed['xte_max'] < today['xte_max'], (today, fixed)
+    assert other['xte_max'] <= 0.12, other
+    print('PASS 23 Dec mpc_steer_gain (default 1.0 = the 22 Dec MPC exactly; GA line, GA-5 settings, measured chain '
+          '0.18 + 0.12 s gain 1.10: XTE RMS / max %.3f / %.3f m at 1.0 -> %.3f / %.3f m at 1.10; chain 0.10 + 0.12 s '
+          'gain 1.00: %.3f / %.3f m)' % (today['xte_rms'], today['xte_max'], fixed['xte_rms'], fixed['xte_max'],
+                                          other['xte_rms'], other['xte_max']))
+
+
 def self_test_21dec_box(wheelbase, verbose=True):
     """21 Dec box_speed: oval (straights 12 m), box (0.30 m) on the line at x 8; car already at race speed at x 0.
     on: PP and MPC at 1.0 / 2.0 / 3.0 m/s brake to rest before the box (range 6 m above 2 m/s); steering unchanged;
@@ -1059,6 +1111,7 @@ def self_test():
     self_test_16dec_mpc(wheelbase)
     self_test_20dec_mpc(wheelbase)
     self_test_21dec_box(wheelbase)
+    self_test_23dec_gain(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))
@@ -1340,10 +1393,10 @@ def main_node():
                     p.amcl_pose_topic, p.odom_frame, p.base_frame,
                     '' if p.controller == 'pp' else
                     ' STEERING = %s (16 Dec, %s): delay %.2f s, servo lag %.2f s, horizon %.1f s, offset estimate '
-                    'from %s (max %.3f rad); status: steer_pp, steer_mpc, mpc_offset_rad.' % (
+                    'from %s (max %.3f rad), steering gain %.2f; status: steer_pp, steer_mpc, mpc_offset_rad.' % (
                         'MPC' if p.controller == 'mpc' else 'PP, MPC IN SHADOW (computed, not sent)',
                         MPC_CORE_SOURCE, p.mpc_delay_s, p.mpc_tau_s, p.mpc_horizon_s, p.yaw_rate_topic,
-                        p.mpc_offset_max_rad)))
+                        p.mpc_offset_max_rad, p.mpc_steer_gain)))
 
         def on_scan(self, msg):                     # 21 Dec: newest scan only; the work is done in tick()
             self.scan = msg
