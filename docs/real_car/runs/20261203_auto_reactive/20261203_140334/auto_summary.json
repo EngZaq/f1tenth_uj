@@ -1,0 +1,142 @@
+{
+ "bag_s": 74.6,
+ "lowvis_enabled": true,
+ "active_intervals_rel": [
+  [
+   25.65,
+   56.16
+  ]
+ ],
+ "active_s": 30.5,
+ "distance_m": {
+  "/odom_rf2o": 7.878,
+  "/ekf/odom": 0,
+  "/odom_vesc_observe": 8.934
+ },
+ "net_displacement_m": {
+  "/odom_rf2o": 6.932,
+  "/ekf/odom": 0.0,
+  "/odom_vesc_observe": 7.563
+ },
+ "mux_cmd_speed": {
+  "max": 0.3,
+  "median_nonzero": 0.3,
+  "ticks_at_0p3": 596,
+  "ticks": 610
+ },
+ "vesc_speed_active": {
+  "median": 0.3,
+  "p95": 0.309,
+  "max": 0.317
+ },
+ "rf2o_speed_active": {
+  "median": 0.241,
+  "p95": 0.466
+ },
+ "mux_steer_active": {
+  "min": -0.254,
+  "max": 0.314
+ },
+ "centring": {
+  "driver_reasons_while_moving": {
+   "WALL_BOTH": 333,
+   "WALL_LEFT": 26,
+   "WALL_RIGHT": 248
+  },
+  "abs_target_y_all": {
+   "median": 0.096,
+   "p95": 0.397,
+   "max": 0.813,
+   "mean_signed": 0.057
+  },
+  "per_reason": {
+   "WALL_BOTH": {
+    "n": 333,
+    "median_abs": 0.148,
+    "p95_abs": 0.344,
+    "mean_signed": 0.078
+   },
+   "WALL_LEFT": {
+    "n": 26,
+    "median_abs": 0.752,
+    "p95_abs": 0.81,
+    "mean_signed": 0.731
+   },
+   "WALL_RIGHT": {
+    "n": 248,
+    "median_abs": 0.044,
+    "p95_abs": 0.327,
+    "mean_signed": -0.043
+   }
+  },
+  "lane_width_at_0p8_both_walls": {
+   "n": 333,
+   "median": 1.783,
+   "min": 1.307,
+   "max": 2.847
+  },
+  "selection_while_moving": {
+   "GUARD_PASS_SHIFTED": 19,
+   "UNKNOWN_ONLY": 382,
+   "GUARD_PASS": 206
+  },
+  "latch_while_active": {
+   "None": 611
+  }
+ },
+ "stops": [
+  {
+   "t_rel": 56.16,
+   "from_mode": "AUTO_ACTIVE",
+   "reason": "LATCH_STOP_FRONT_SCAN_NOT_CLEAR",
+   "path_reason": "MEASURED_OBSTACLE_IN_SWEPT_PATH",
+   "auto_path_gate": "MEASURED_OBSTACLE_IN_SWEPT_PATH",
+   "proposed_speed_mps": 0.3,
+   "proposed_steer_rad": -0.0471,
+   "nearest_path_obstacle_m": 0.967,
+   "blocking_return_count": 4,
+   "closest_blocking_returns": [
+    {
+     "distance_m": 0.967,
+     "angle_deg": -17.25,
+     "rear_axle_frame_x_m": 1.1385,
+     "rear_axle_frame_y_m": -0.2868,
+     "inside_uninflated_body_rectangle": false,
+     "inside_vehicle_body_plus_2cm": false
+    },
+    {
+     "distance_m": 0.967,
+     "angle_deg": -17.0,
+     "rear_axle_frame_x_m": 1.1397,
+     "rear_axle_frame_y_m": -0.2827,
+     "inside_uninflated_body_rectangle": false,
+     "inside_vehicle_body_plus_2cm": false
+    },
+    {
+     "distance_m": 0.97,
+     "angle_deg": -16.75,
+     "rear_axle_frame_x_m": 1.1438,
+     "rear_axle_frame_y_m": -0.2796,
+     "inside_uninflated_body_rectangle": false,
+     "inside_vehicle_body_plus_2cm": false
+    }
+   ],
+   "swept_known_fraction": 0.9623,
+   "nearest_front_m": 0.959,
+   "scan_reason": "FRONT_MEASURED",
+   "rf2o_m_after_stop_3s": 0.092,
+   "vesc_speed_at_stop": 0.292
+  }
+ ],
+ "waived_ticks_total": 483,
+ "waived_ticks_active": 393,
+ "active_ticks": 610,
+ "waived_by_reason_active": {
+  "SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE": 393
+ },
+ "path_gate_active": {
+  "AUTO_LOW_VISIBILITY_WAIVED_SWEEP_UNKNOWN_CORRIDOR_TOO_WIDE": 393,
+  "SWEEP_PRECONDITION_PASS_NOT_SAFETY_CERTIFIED": 217
+ },
+ "waived_spells_active": 9
+}

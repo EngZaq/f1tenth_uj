@@ -1,0 +1,18 @@
+# DualShock 4 (Sony 054C:09CC) on Bluetooth: /dev/hidrawN READ-ONLY for the ftenth user (28 Nov).
+# Used by tools/real_car_tests/run_test.py --test teleop_ps4 as the Bluetooth link heartbeat when the kernel has no
+# hid_sony / hid_playstation (the Jetson: hid-generic, no "Motion Sensors" input device).
+#
+# READ-ONLY ON PURPOSE (mode 0640, group ftenth = group read, no write):
+#   SDL 2.0.20 inside joy_node opens hidraw READ-WRITE for its HIDAPI driver. If that open succeeds SDL takes the
+#   controller over: other button / axis order and possibly a switch out of reduced report mode 0x01. A read-only
+#   node makes that open fail, so joy_node stays on evdev (js0). The runner refuses a hidraw the user can write.
+#   Never change this to 0660 / 0666 or add a write ACL.
+#
+# KERNELS matches the parent HID device, named <bus>:<vendor>:<product>.<n>; 0005 = Bluetooth.
+#
+# Install (sudo, once):
+#   sudo install -m 0644 config/real_car/udev/99-ds4-hidraw.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --action=add --subsystem-match=hidraw     (or disconnect + reconnect the controller)
+# Check:  ls -l /dev/hidraw*   ->  crw-r----- 1 root ftenth ...
+SUBSYSTEM=="hidraw", KERNELS=="0005:054C:09CC.*", OWNER="root", GROUP="ftenth", MODE="0640"

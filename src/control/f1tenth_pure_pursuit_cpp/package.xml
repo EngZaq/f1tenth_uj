@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>f1tenth_pure_pursuit_cpp</name>
+  <version>0.1.0</version>
+  <description>C++ port of tools/real_car_tests/pure_pursuit_driver.py (17 Dec, item P): node pure_pursuit_driver
+    (same name, parameters, topics and status keys; /exploration/drive only) + /pure_pursuit/plan (P3), on a
+    ROS-free core (pp_core) that gives the Python Tracker's commands exactly. The Python driver stays the default
+    and the fallback (session.sh SESSION_PP_IMPL).</description>
+  <maintainer email="f1tenthju@gmail.com">Moatasem</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>ackermann_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+  <depend>ament_index_cpp</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
