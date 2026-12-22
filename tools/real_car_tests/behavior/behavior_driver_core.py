@@ -93,13 +93,13 @@ class BehaviorDriver:
         self.last_steer = 0.0
 
     def step(self, scan, scan_t, pose_at_scan, pose, v_meas, now, mux_mode='AUTO_ACTIVE', mux_fresh=True,
-             pose_age=0.0, std_xy=None, std_yaw_deg=None, amcl_age=None):
+             pose_age=0.0, std_xy=None, std_yaw_deg=None, amcl_age=None, yaw_rate=None):
         ok, why = pose_ok(pose, pose_age, std_xy, std_yaw_deg, amcl_age, v_meas, self.p.pose)
         scan_ok = scan is not None and scan_t is not None and now - scan_t <= self.p.scan_timeout
         if self.moving is not None:
             self.planner.ignore = (self.moving.moving_xy(), self.moving.p.ignore_tol)
         pl = self.planner.step(scan, pose_at_scan if ok else None, pose if ok else None, v_meas, now, mux_mode,
-                               mux_fresh) if scan is not None else dict(publish=False, reason='NO_SCAN', speed=0.0,
+                               mux_fresh, **({} if yaw_rate is None else dict(yaw_rate=yaw_rate))) if scan is not None else dict(publish=False, reason='NO_SCAN', speed=0.0,
                                                                         steer=0.0, latch=None, state='STOP')
         fg = self.ftg.decide(scan, now, mux_mode, mux_fresh) if scan is not None else None
         plan_ok = pl.get('publish', False) and pl.get('state') in ('FOLLOW', 'AVOID')

@@ -65,13 +65,13 @@ from motion_core import MovingParams  # noqa: E402  (vendored)
 # and by f1tenth_uj_sim tests/behavior/test_car_contract.py). Change them there first, copy, update these lines.
 BEHAVIOR_SOURCES = {
     'behavior_core.py': '16954fa5cfb6',
-    'behavior_driver_core.py': 'b19674714096',
+    'behavior_driver_core.py': '895abd362df2',
     'follow_core.py': '4af4ea0af463',
     'frenet_core.py': '2f279695f792',
     'map_core.py': '3833ab61b11f',
     'local_planner_core.py': '1f30514ad3b0',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '317dedc10522',
+    'planner_driver_core.py': 'ba487b1b6c39',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
 }
@@ -82,6 +82,8 @@ STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 # 16 Dec: the FTG fallback takes reactive_driver's ftg_* parameters (same names, same defaults), so the fallback can
 # run the 15 Dec car setup (-p ftg_pursuit_max_dist_m:=0.6 -p ftg_wall_push_m:=1.0 ...).
 FTG_KEYS = tuple(k for k in rd.DEFAULTS if k.startswith('ftg_') and k != 'ftg_unknown_speed_mps')
+MPC_KEYS = ('controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
+            'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s')
 DEFAULTS = dict(
     path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
     amcl_pose_topic='/amcl_shadow/pose', speed_topic='/odom_vesc_observe', scan_topic='/scan',
@@ -101,12 +103,19 @@ DEFAULTS = dict(
     # speed back up at accel_up_mps2. Above 1.0 m/s it needs speed_profile, box_a_brake_mps2 > 0, fallback_action stop.
     speed_profile=False, a_lat_mps2=1.5, a_accel_mps2=0.5, a_brake_mps2=1.0,
     box_a_brake_mps2=0.0, box_d_res_m=1.0, accel_up_mps2=0.0,
+    # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
+    # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
+    # its steering-offset estimate, as in pure_pursuit_driver.
+    **{k: ppd.DEFAULTS[k] for k in MPC_KEYS},
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
 TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_right_rad', 'lookahead_base_m',
                 'lookahead_gain_s', 'lookahead_min_m', 'lookahead_max_m', 'max_pose_age_s', 'max_xte_m',
                 'max_heading_err_deg', 'max_xy_std_m', 'max_yaw_std_deg', 'max_amcl_age_s', 'publish_hz',
-                'status_ttl_s', 'speed_ttl_s')
+                'status_ttl_s', 'speed_ttl_s',
+                # 22 Dec: MPC steering on the planned path (controller mpc); the MPC options are pure_pursuit_driver's
+                'controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
+                'mpc_ref_x_m')
 
 
 class AmclAge:
@@ -170,6 +179,8 @@ def validate(p):
             q['moving'] = str(q['moving']).lower() == 'true'
         else:
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
+    if q['controller'] not in ('pp', 'mpc'):                               # 22 Dec
+        raise ValueError('controller must be pp or mpc, got %r' % (q['controller'],))
     if not isinstance(q['speed_profile'], bool):
         if str(q['speed_profile']).lower() in ('true', 'false'):
             q['speed_profile'] = str(q['speed_profile']).lower() == 'true'
@@ -257,8 +268,20 @@ def race_profile(trk, q):
     """22 Dec: (s, v) of pure_pursuit_driver's speed profile on the path (v_max = speed_mps), or None (flat)"""
     if not q['speed_profile']:
         return None
-    v, _ = ppd.speed_profile(trk.path, q['speed_mps'], q['a_lat_mps2'], q['a_accel_mps2'], q['a_brake_mps2'])
-    return np.asarray(trk.path['s'], float), np.asarray(v, float)
+    P = dict(trk.path)
+    kap = np.asarray(P['kappa'], float)
+    if not np.any(kap):     # 22 Dec: make_path from x, y has no curvature -> the profile was flat (bends at v_max)
+        kap = path_kappa(P)
+    P['kappa'] = kap
+    v, _ = ppd.speed_profile(P, q['speed_mps'], q['a_lat_mps2'], q['a_accel_mps2'], q['a_brake_mps2'])
+    return np.asarray(P['s'], float), np.asarray(v, float)
+
+
+def path_kappa(P):
+    """curvature from the heading along a closed path (5-point mean), as pure_pursuit_driver's MPC set-up does"""
+    dyaw = np.diff(np.unwrap(np.append(P['yaw'], P['yaw'][0])))
+    k = dyaw / np.maximum(np.asarray(P['seg'], float), 1e-6)
+    return np.convolve(np.concatenate([k[-2:], k, k[:2]]), np.ones(5) / 5, mode='valid')
 
 
 def supervisor_fields(q):
@@ -641,8 +664,8 @@ def main_node():
             self.bd = build(q, P['x'], P['y'], closed=True)
             self.map_sha = map_sha12(q['map_yaml'])
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
-            # 21 Dec S1: TF on its own thread. With the TF callbacks on the node's own executor, a slow tick (planner
-            # + FTG, the node started with nice 10 beside AMCL and MPC) left the TF buffer behind: odom->base_link up
+            # 21 Dec S1: TF on its own thread. With the TF callbacks on the node's own executor, slow ticks (planner
+            # + FTG beside AMCL and MPC; the S1 shadow ran without nice) left the TF buffer behind: odom->base_link up
             # to 3.4 s old in the node while the bag shows it at 30 Hz, 11 ms late (PP's pose age p95 0.037 s).
             self.tfl = TransformListener(self.tfb, self, spin_thread=True)
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
@@ -659,6 +682,10 @@ def main_node():
             self.create_subscription(Odometry, q['speed_topic'], self.on_speed, 20)
             self.create_subscription(String, '/control/status', self.on_status, 10)
             self.create_subscription(LaserScan, q['scan_topic'], self.on_scan, 10)
+            self.wz, self.wz_at, self.wz_sum, self.wz_n = None, None, 0.0, 0
+            if q['controller'] == 'mpc' and q['yaw_rate_topic'] != q['speed_topic']:   # 22 Dec: gyro for the MPC
+                from sensor_msgs.msg import Imu
+                self.create_subscription(Imu, q['yaw_rate_topic'], self.on_imu, 50)
             self.create_timer(1.0 / float(q['publish_hz']), self.tick)
             self.get_logger().warn(
                 'behavior_driver -> /exploration/drive at %.0f Hz, path %s (%d points, %.2f m), %.2f m/s (%.2f off '
@@ -711,6 +738,11 @@ def main_node():
         def on_speed(self, msg):
             self.v, self.v_at = msg.twist.twist.linear.x, time.monotonic()
 
+        def on_imu(self, msg):                      # 22 Dec: as pure_pursuit_driver (mean of the samples per tick)
+            self.wz, self.wz_at = msg.angular_velocity.z, time.monotonic()
+            self.wz_sum += msg.angular_velocity.z
+            self.wz_n += 1
+
         def on_status(self, msg):
             try:
                 self.mux = json.loads(msg.data)
@@ -758,8 +790,12 @@ def main_node():
             amcl_age = self.amcl_age_of(self.amcl_stamp if src == 'amcl+odom' else None, v, now_s)
             if self.scan is None:
                 return
+            wz = self.wz if self.wz_at is not None and mono - self.wz_at < q['yaw_rate_ttl_s'] else None
+            if wz is not None and self.wz_n > 0:
+                wz = self.wz_sum / self.wz_n
+            self.wz_sum, self.wz_n = 0.0, 0
             r = self.bd.step(self.scan, self.scan_t, self.scan_pose, pose, v, now_s, mux_mode, fresh,
-                             pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age)
+                             pose_age=age, std_xy=std_xy, std_yaw_deg=std_yaw, amcl_age=amcl_age, yaw_rate=wz)
             if r['state'] != self.state:
                 self.get_logger().warn('state %s -> %s (source %s, planner %s / %s, pose %s)' % (
                     self.state, r['state'], r['source'], r['planner'], r.get('planner_reason'),

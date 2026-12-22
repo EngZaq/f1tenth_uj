@@ -120,6 +120,8 @@ class PlanDriver:
         self.last_dets = np.zeros((0, 2))   # 16 Dec: this scan's boxes (map frame, after the map filter) for the tracker
         self.ignore = None                  # 16 Dec: (K, 2) moving-track positions + tol: not boxes for the planner
         self.v_prev = None                  # 22 Dec: (t, last speed command) for accel_up
+        self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
+        self.mpc_offset_max = 0.0
         self.box_info = {}
 
     # -------------------------------------------------------------- boxes
@@ -146,7 +148,7 @@ class PlanDriver:
 
     # -------------------------------------------------------------- tick
     def step(self, scan, pose_at_scan, pose, v_meas, now, mux_mode='AUTO_ACTIVE', mux_fresh=True,
-             std_xy=None, std_yaw_deg=None, pose_age=0.0):
+             std_xy=None, std_yaw_deg=None, pose_age=0.0, yaw_rate=None):
         p = self.p
         active = mux_fresh and mux_mode == 'AUTO_ACTIVE'
         if not active:
@@ -183,8 +185,11 @@ class PlanDriver:
         self.tracker.p.speed_mps = v_cmd
         self.tracker.path = self.make_path(res.x, res.y, closed=False)
         self.tracker.idx = None
+        if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
+            self.tracker.mpc.ln = self.mpc_reference(res.s, res.d, v_cmd, v_meas)
         out = self.tracker.step(pose, v_meas, now, pose_age=pose_age, std_xy=std_xy, std_yaw_deg=std_yaw_deg,
-                                mux_mode=mux_mode, mux_fresh=mux_fresh)
+                                mux_mode=mux_mode, mux_fresh=mux_fresh,
+                                **({} if yaw_rate is None else dict(yaw_rate=yaw_rate)))
         state = 'AVOID' if avoiding else 'FOLLOW'
         if not out['publish']:
             return dict(stop, publish=False, state='STOP', reason=out['reason'], s=s0, d=d0)
@@ -201,6 +206,53 @@ class PlanDriver:
                     guard=g.get('reason'), state='STOP' if self.latch else state, reason=self.latch,
                     offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'],
                     **self.box_info)
+
+    # -------------------------------------------------------------- 22 Dec: MPC on the planned path
+    def mpc_reference(self, s_plan, d_plan, v_cmd, v_meas=None):
+        """The MPC's reference for this tick: its own race line (same points, same indices, so its warm start and
+        its index stay valid) shifted sideways by the planned offset d(s) (0 outside the plan), with heading and
+        curvature taken from the shifted points themselves (exact, no small-offset formula), and the speed preview =
+        the race profile, inside the plan capped at the speed the car will really have: braking from the measured
+        speed at box_a_brake (2.0 m/s^2 when 0) down to the commanded speed (not the commanded speed at once). The offset is limited so that
+        1 - kappa d >= 0.25 (a shift towards the centre of a bend must stay well inside its radius)."""
+        m = self.tracker.mpc
+        if self.mpc_base is None:
+            self.mpc_base = m.ln
+        B = self.mpc_base
+        n, L = B.n, B.L
+        s_plan, d_plan = np.asarray(s_plan, float), np.asarray(d_plan, float)
+        if self.p.v_profile is not None:
+            ps, pv = self.p.v_profile
+            v = np.minimum(self.p.speed_mps, np.interp(B.s, ps, pv, period=L))
+        else:
+            v = np.full(n, float(self.p.speed_mps))
+        d = np.zeros(n)
+        self.mpc_offset_max = 0.0
+        if s_plan.size >= 2:
+            ds = np.mod(B.s - s_plan[0], L)
+            span = s_plan[-1] - s_plan[0]
+            inside = ds <= span
+            d[inside] = np.interp(ds[inside], s_plan - s_plan[0], d_plan)
+            vc = max(float(v_cmd), 0.3)
+            vm = max(vc, float(v_meas or 0.0))
+            a = self.p.box_a_brake if self.p.box_a_brake > 0 else 2.0
+            v[inside] = np.minimum(v[inside], np.sqrt(np.maximum(vc * vc, vm * vm - 2.0 * a * ds[inside])))
+        if not np.any(np.abs(d) > 1e-4):
+            return type(B)(B.x, B.y, B.yaw, B.kappa, v)
+        k = np.asarray(B.kappa, float)
+        lim = 0.75 / np.maximum(np.abs(k), 1e-6)                      # 1 - kappa d >= 0.25
+        d = np.where(k * d > 0, np.minimum(np.abs(d), lim) * np.sign(d), d)
+        self.mpc_offset_max = float(np.max(np.abs(d)))
+        x = B.x - d * np.sin(B.yaw)
+        y = B.y + d * np.cos(B.yaw)
+        dx = np.roll(x, -1) - np.roll(x, 1)
+        dy = np.roll(y, -1) - np.roll(y, 1)
+        yaw = np.arctan2(dy, dx)
+        seg = np.hypot(np.roll(x, -1) - x, np.roll(y, -1) - y)
+        dyaw = np.mod(np.roll(yaw, -1) - yaw + math.pi, 2 * math.pi) - math.pi
+        kap = dyaw / np.maximum(seg, 1e-6)
+        kap = np.convolve(np.concatenate([kap[-2:], kap, kap[:2]]), np.ones(5) / 5, mode='valid')
+        return type(B)(x, y, yaw, kap, v)
 
     # -------------------------------------------------------------- 22 Dec: race speed + reactive box speed
     def line_speed(self, s0, os_, od, orr, v_meas):
