@@ -101,6 +101,21 @@ AUTO_RESUME_LATCH = 'LATCH_STOP_FRONT_SCAN_NOT_CLEAR'   # 23 Dec: the only stop 
 AUTO_RESUME_MIN_S = 2.5              # 23 Dec: standing time first (the converter's brake hold is 2.0 s)
 AUTO_RESUME_CLEAR_S = 1.0            # 23 Dec: the line ahead clear this long, continuously
 AUTO_RESUME_SCAN_TTL_S = 0.3
+# 23 Dec automatic start (--start-locate PATH_CSV): one scan searched along the whole race line. Tuned / checked on
+# 1,395 scans of the 22 Dec GA runs (AMCL pose of the same scan stamp as the reference): in the bends every
+# accepted scan within 0.30 m of AMCL (7 above 0.20 m, AMCL's own noise at 3 m/s: there the search fits the map
+# better than AMCL every time); on the straights the scan cannot fix the place along the lane (the start straight:
+# confident answers 0.3-0.6 m from AMCL, even the standing start on the tape fits best 0.25 m ahead) -> refused.
+LOCATE_STEP_M, LOCATE_LAT_M, LOCATE_LAT_STEP_M = 0.10, 0.50, 0.10     # coarse grid along / across the line
+LOCATE_YAW_DEG, LOCATE_YAW_STEP_DEG, LOCATE_COARSE_BEAMS = 12.0, 3.0, 120
+LOCATE_NMS_M, LOCATE_TOP, LOCATE_SEP_M = 0.15, 14, 0.25   # candidates refined; a competitor = a fit >= 0.25 m along away
+LOCATE_MIN_MARGIN = 0.005    # the best competitor's fit (mean |signed distance|, m) must be this much worse
+LOCATE_MAX_SCORE = 0.035     # the fit itself (22 Dec: median 0.017, p99 0.027)
+LOCATE_MAX_LAT_M, LOCATE_MAX_DYAW_DEG = 0.50, 15.0     # the car must stand on the line, pointing along it
+LOCATE_BEND_K, LOCATE_BEND_WIN_M = 0.35, 1.0           # accepted only where |curvature| >= 0.35 within +-1.0 m
+LOCATE_SEED_STD_M, LOCATE_SEED_STD_DEG = 0.15, 8.0
+LOCATE_AGREE_M, LOCATE_AGREE_DEG, LOCATE_SEED_TTL_S = 0.30, 10.0, 120.0   # 2nd options press: AMCL took the seed
+LOCATE_SEED_TOPIC, LOCATE_FRAME = '/amcl_shadow/initialpose', 'amcl_map'   # = amcl_shadow.launch.py
 DRIVER_STATUS_TTL_S = 1.0
 EXTRA_BAG_TOPICS = ['/exploration/drive', '/control/auto_hold', '/reactive_driver/status', '/ekf/odom']
 # 13 Dec: the EKF inputs (ekf_shadow_inputs.py, odom_source ekf only), recorded when they exist at start
@@ -752,6 +767,154 @@ def scan_fit(fm, bx, by, pose, along_m=ARM_FIT_ALONG_M, across_m=ARM_FIT_ACROSS_
     return best
 
 
+def load_line(csv_path):
+    """23 Dec: race line CSV (x, y[, curvature]) -> dict(x, y, th, s, L, k) closed; th = heading to the next point"""
+    import csv
+    import numpy as np
+    rows = list(csv.DictReader(open(csv_path)))
+    x = np.array([float(r['x']) for r in rows])
+    y = np.array([float(r['y']) for r in rows])
+    d = np.hypot(np.diff(np.r_[x, x[0]]), np.diff(np.r_[y, y[0]]))
+    th = np.arctan2(np.roll(y, -1) - y, np.roll(x, -1) - x)
+    if rows and 'curvature' in rows[0]:
+        k = np.array([float(r['curvature']) for r in rows])
+    else:
+        k = np.array([_wrap(a) for a in np.diff(np.r_[th, th[0]])]) / np.maximum(d, 1e-6)
+    return dict(x=x, y=y, th=th, s=np.r_[0.0, np.cumsum(d)[:-1]], L=float(d.sum()), k=np.abs(k))
+
+
+def line_bend(line, s0, win=LOCATE_BEND_WIN_M):
+    """max |curvature| of the line within +-win of s0 (closed)"""
+    import numpy as np
+    dd = np.abs(line['s'] - s0)
+    return float(line['k'][np.minimum(dd, line['L'] - dd) <= win].max())
+
+
+def _on_line(line, pose):
+    """pose -> (s, lateral m (+ left), heading - line heading deg) of the nearest line point"""
+    import numpy as np
+    i = int(np.argmin(np.hypot(line['x'] - pose[0], line['y'] - pose[1])))
+    c, sn = math.cos(line['th'][i]), math.sin(line['th'][i])
+    dx, dy = pose[0] - line['x'][i], pose[1] - line['y'][i]
+    return (float(line['s'][i]) + dx * c + dy * sn) % line['L'], -dx * sn + dy * c, \
+        math.degrees(_wrap(pose[2] - line['th'][i]))
+
+
+def line_locate(fm, scan, line, laser=(0.0, 0.0, 0.0)):
+    """23 Dec automatic start: where on the race line is the car? scan = (ranges, angle_min, angle_increment).
+    Coarse grid over the whole line (every LOCATE_STEP_M, +-LOCATE_LAT_M across, +-LOCATE_YAW_DEG), the
+    LOCATE_TOP best distinct candidates refined (scan_fit), then: ok = fit <= LOCATE_MAX_SCORE, the best competitor
+    >= LOCATE_SEP_M along away worse by >= LOCATE_MIN_MARGIN, on the line (|lateral| <= LOCATE_MAX_LAT_M, |heading|
+    <= LOCATE_MAX_DYAW_DEG) and in a bend (line_bend >= LOCATE_BEND_K). -> dict(ok, why, text, detail, pose, s,
+    lat, dyaw, score, margin, second_s, bend, cpu_ms)"""
+    import numpy as np
+    t0 = time.process_time()
+    if fm is None or scan is None:
+        why = 'no %s' % ('/map' if fm is None else '/scan')
+        return dict(ok=False, why=why, text='AUTO START refused: ' + why, detail=why)
+    bx, by = scan_points(scan[0], scan[1], scan[2], laser)
+    if bx.size < 30:
+        why = 'only %d usable /scan beams' % bx.size
+        return dict(ok=False, why=why, text='AUTO START refused: ' + why, detail=why)
+    s_all, L = line['s'], line['L']
+    keep = [0]
+    for i in range(1, len(s_all)):
+        if s_all[i] - s_all[keep[-1]] >= LOCATE_STEP_M - 1e-9:
+            keep.append(i)
+    k = np.array(keep)
+    X0, Y0, T0, S0 = line['x'][k], line['y'][k], line['th'][k], s_all[k]
+    lats = np.arange(-LOCATE_LAT_M, LOCATE_LAT_M + 1e-9, LOCATE_LAT_STEP_M)
+    yaws = np.radians(np.arange(-LOCATE_YAW_DEG, LOCATE_YAW_DEG + 1e-9, LOCATE_YAW_STEP_DEG))
+    sub = np.linspace(0, bx.size - 1, min(LOCATE_COARSE_BEAMS, bx.size)).round().astype(int)
+    cx, cy = bx[sub], by[sub]
+    P, SC = [], []
+    for dl in lats:
+        px, py = X0 - dl * np.sin(T0), Y0 + dl * np.cos(T0)
+        for dth in yaws:
+            th = T0 + dth
+            c, sn = np.cos(th), np.sin(th)
+            SC.append(fm.score(px[:, None] + c[:, None] * cx[None] - sn[:, None] * cy[None],
+                               py[:, None] + sn[:, None] * cx[None] + c[:, None] * cy[None], False))
+            P.append(np.c_[px, py, th, S0])
+    SC, P = np.concatenate(SC), np.concatenate(P)
+    cands = []
+    for j in np.argsort(SC, kind='stable'):
+        if all(min(abs(P[j, 3] - q[3]), L - abs(P[j, 3] - q[3])) > LOCATE_NMS_M for q in cands):
+            cands.append(P[j])
+        if len(cands) >= LOCATE_TOP:
+            break
+    out = []
+    for q in cands:
+        sc, pose = scan_fit(fm, bx, by, (q[0], q[1], q[2]), 0.10, 0.10, 3.0, 0.05, 1.0)
+        out.append((sc, pose) + _on_line(line, pose))
+    out.sort(key=lambda r: r[0])
+    sc, pose, s0, lat, dyaw = out[0]
+    sec = next((r for r in out[1:] if min(abs(r[2] - s0), L - abs(r[2] - s0)) > LOCATE_SEP_M), None)
+    margin = (sec[0] - sc) if sec else float('inf')
+    bend = line_bend(line, s0)
+    why = None
+    if sc > LOCATE_MAX_SCORE:
+        why = 'the scan does not fit the map anywhere on the line (best %.4f > %.3f): is this the right map?' % (
+            sc, LOCATE_MAX_SCORE)
+    elif abs(lat) > LOCATE_MAX_LAT_M or abs(dyaw) > LOCATE_MAX_DYAW_DEG:
+        why = 'not on the race line (%.2f m across, %.1f deg): put it on the line, pointing along it' % (lat, dyaw)
+    elif margin < LOCATE_MIN_MARGIN:
+        why = 'ambiguous: s %.2f and s %.2f fit almost the same (margin %.4f < %.3f)' % (s0, sec[2], margin,
+                                                                                      LOCATE_MIN_MARGIN)
+    elif bend < LOCATE_BEND_K:
+        why = 'on a straight (s %.2f, |curvature| %.2f < %.2f within %.1f m): the scan cannot fix the place along ' \
+              'the lane there' % (s0, bend, LOCATE_BEND_K, LOCATE_BEND_WIN_M)
+    r = dict(ok=why is None, why=why, pose=[round(v, 4) for v in pose], s=round(s0, 3), lat=round(lat, 3),
+             dyaw=round(dyaw, 2), score=round(sc, 4), margin=round(margin, 4) if sec else None,
+             second_s=round(sec[2], 2) if sec else None, bend=round(bend, 3),
+             cpu_ms=round(1000.0 * (time.process_time() - t0), 1))
+    r['detail'] = ('s %.2f m (x %.3f y %.3f yaw %.1f deg) lateral %+.2f m heading %+.1f deg fit %.4f margin %s '
+                   '(competitor s %s) bend %.2f' % (s0, pose[0], pose[1], math.degrees(pose[2]), lat, dyaw, sc,
+                                                    r['margin'], r['second_s'], bend))
+    r['text'] = ('AUTO START: car found at ' + r['detail'] if why is None else
+                 'AUTO START refused: %s. Move the car to a bend of the line (or use the tape / SESSION_START_S), '
+                 'then options again. [%s]' % (why, r['detail']))
+    return r
+
+
+class AutoStart:
+    """23 Dec automatic start, the options presses while IDLE. 1st press: line_locate; found -> seed AMCL there
+    (AUTO_START_LOCATED), no arming; refused -> AUTO_START_REFUSED, no arming. 2nd press: AMCL within
+    LOCATE_AGREE_M / LOCATE_AGREE_DEG of the seed (and the seed younger than LOCATE_SEED_TTL_S) -> AUTO_START_AMCL_OK
+    and the press arms as usual; else it searches again. After that, every later press arms as usual (AMCL keeps
+    track while the stack runs). press() -> (arm this press, seed pose or None, event or None, detail)"""
+
+    def __init__(self, line, laser=(0.0, 0.0, 0.0), say=print):
+        self.line, self.laser, self.say = line, tuple(laser), say
+        self.seed = None
+        self.done = False
+
+    def press(self, now, fm, scan, scan_age, amcl):
+        if self.done:
+            return True, None, None, ''
+        if self.seed is not None and now - self.seed[1] <= LOCATE_SEED_TTL_S and amcl is not None:
+            sx, sy, st = self.seed[0]
+            d, dy = math.hypot(amcl[0] - sx, amcl[1] - sy), math.degrees(abs(_wrap(amcl[2] - st)))
+            det = 'AMCL (%.3f, %.3f, %.1f deg) vs seed (%.3f, %.3f, %.1f deg): %.3f m / %.1f deg' % (
+                amcl[0], amcl[1], math.degrees(amcl[2]), sx, sy, math.degrees(st), d, dy)
+            if d <= LOCATE_AGREE_M and dy <= LOCATE_AGREE_DEG:
+                self.done = True
+                self.say('AUTO START: %s -> arming' % det)
+                return True, None, 'AUTO_START_AMCL_OK', det
+            self.say('AUTO START: AMCL not at the seed (%s): searching again' % det)
+        if scan is not None and (scan_age is None or scan_age > ARM_FIT_SCAN_TTL_S):
+            scan = None
+        r = line_locate(fm, scan, self.line, self.laser)
+        self.say(('\a\n' if not r['ok'] else '') + '%s (%.0f ms)' % (r['text'], r.get('cpu_ms', 0.0)))
+        if not r['ok']:
+            self.seed = None
+            return False, None, 'AUTO_START_REFUSED', r['detail']
+        self.seed = (tuple(r['pose']), now)
+        self.say('AUTO START: AMCL seeded there (std %.2f m / %.0f deg). Check the PP status line, then options '
+                 'again to arm.' % (LOCATE_SEED_STD_M, LOCATE_SEED_STD_DEG))
+        return False, tuple(r['pose']), 'AUTO_START_LOCATED', r['detail']
+
+
 def loc_check_on(driver, max_m):
     """21 Dec (B1): the check runs with --driver pure_pursuit (AMCL) and arm_scan_check_m > 0"""
     return driver == 'pure_pursuit' and float(max_m) > 0.0
@@ -1177,6 +1340,77 @@ def self_test_23dec():
           % (AUTO_RESUME_LATCH, AUTO_RESUME_MIN_S, AUTO_RESUME_CLEAR_S, rc.length))
 
 
+def self_test_23dec_autostart():
+    """23 Dec automatic start on the synthetic room: a race line around the island (straights y = +-1.55, bends of
+    radius 1.55 m at x = +-2.2); in a bend -> found within 0.1 m / 2 deg (also 0.35 m beside the line); on a
+    straight -> refused; 0.7 m off the line -> refused; another map -> refused; AutoStart: press 1 seeds (no arming), press 2 with AMCL at the seed
+    arms, with AMCL elsewhere searches again; later presses arm"""
+    import os as _os
+    import tempfile
+    import numpy as np
+    laser = (0.215, 0.0, 0.0)
+    fm = _synthetic_fit_map()
+    rows = []
+    for x in np.arange(-2.2, 2.2, 0.05):                      # south straight, heading east
+        rows.append((x, -1.55, 0.0))
+    for a in np.arange(-math.pi / 2, math.pi / 2, 0.05 / 1.55):   # east bend (left turn)
+        rows.append((2.2 + 1.55 * math.cos(a), 1.55 * math.sin(a), 1 / 1.55))
+    for x in np.arange(2.2, -2.2, -0.05):                     # north straight, heading west
+        rows.append((x, 1.55, 0.0))
+    for a in np.arange(math.pi / 2, 3 * math.pi / 2, 0.05 / 1.55):  # west bend
+        rows.append((-2.2 + 1.55 * math.cos(a), 1.55 * math.sin(a), 1 / 1.55))
+    fd, csvp = tempfile.mkstemp(suffix='.csv')
+    with _os.fdopen(fd, 'w') as fh:
+        fh.write('x,y,curvature\n' + ''.join('%.4f,%.4f,%.4f\n' % r for r in rows))
+    line = load_line(csvp)
+    _os.unlink(csvp)
+    assert abs(line['L'] - (2 * 4.4 + 2 * math.pi * 1.55)) < 0.15, line['L']
+    bend = (2.2 + 1.55 * math.cos(math.radians(30)), 1.55 * math.sin(math.radians(30)), math.radians(120))
+    r = line_locate(fm, _synthetic_scan(fm, bend, laser), line, laser)
+    assert r['ok'] and math.hypot(r['pose'][0] - bend[0], r['pose'][1] - bend[1]) < 0.10 and \
+        abs(_wrap(r['pose'][2] - bend[2])) < math.radians(2.0), r['text']
+    west = (-2.2 + 1.55 * math.cos(math.radians(200)), 1.55 * math.sin(math.radians(200)), math.radians(290))
+    w = line_locate(fm, _synthetic_scan(fm, west, laser, seed=5), line, laser)
+    assert w['ok'] and math.hypot(w['pose'][0] - west[0], w['pose'][1] - west[1]) < 0.10, w['text']
+    st = line_locate(fm, _synthetic_scan(fm, (-0.5, -1.55, 0.0), laser), line, laser)
+    assert not st['ok'] and ('straight' in st['why'] or 'ambiguous' in st['why']), st['text']
+    near = (bend[0] - 0.35 * math.cos(math.radians(30)), bend[1] - 0.35 * math.sin(math.radians(30)), bend[2])
+    n_ = line_locate(fm, _synthetic_scan(fm, near, laser), line, laser)      # 0.35 m inside the line: found
+    assert n_['ok'] and math.hypot(n_['pose'][0] - near[0], n_['pose'][1] - near[1]) < 0.10, n_['text']
+    off = (bend[0] - 0.7 * math.cos(math.radians(30)), bend[1] - 0.7 * math.sin(math.radians(30)), bend[2])
+    o = line_locate(fm, _synthetic_scan(fm, off, laser), line, laser)      # 0.7 m off: refused
+    assert not o['ok'], o['text']
+    other = _synthetic_fit_map()
+    other.sd = np.full_like(other.sd, ARM_FIT_TRUNC_M)            # an empty map: nothing fits
+    other._sd = np.pad(other.sd, 1, constant_values=ARM_FIT_TRUNC_M)
+    assert not line_locate(other, _synthetic_scan(fm, bend, laser), line, laser)['ok']
+    assert not line_locate(None, _synthetic_scan(fm, bend, laser), line, laser)['ok']
+    assert not line_locate(fm, None, line, laser)['ok']
+    said = []
+    a = AutoStart(line, laser, said.append)
+    sc = _synthetic_scan(fm, bend, laser)
+    arm, seed, ev, _ = a.press(0.0, fm, sc, 0.05, (0.0, 0.0, 0.0))
+    assert not arm and seed is not None and ev == 'AUTO_START_LOCATED' and 'options again' in said[-1]
+    arm, seed2, ev, _ = a.press(5.0, fm, sc, 0.05, (seed[0] + 0.05, seed[1], seed[2] + 0.02))   # AMCL took it
+    assert arm and seed2 is None and ev == 'AUTO_START_AMCL_OK'
+    assert a.press(9.0, fm, None, None, None)[:3] == (True, None, None)    # done: later presses arm as usual
+    b = AutoStart(line, laser, said.append)
+    b.press(0.0, fm, sc, 0.05, None)
+    arm, seed, ev, _ = b.press(3.0, fm, sc, 0.05, (0.0, 0.0, 0.0))          # AMCL elsewhere -> searches again
+    assert not arm and ev == 'AUTO_START_LOCATED' and 'searching again' in ' '.join(said[-3:])
+    arm, seed, ev, _ = b.press(4.0, fm, sc, 1.0, (0.0, 0.0, 0.0))           # stale scan -> refused
+    assert not arm and seed is None and ev == 'AUTO_START_REFUSED'
+    c = AutoStart(line, laser, said.append)
+    arm, seed, ev, _ = c.press(0.0, fm, _synthetic_scan(fm, (-0.5, -1.55, 0.0), laser), 0.05, None)
+    assert not arm and seed is None and ev == 'AUTO_START_REFUSED' and 'Move the car to a bend' in said[-1]
+    print('PASS: 23 Dec automatic start: race line around the synthetic island; bends found within 0.1 m / 2 deg '
+          '(east %.3f m, west %.3f m; %.0f ms); 0.35 m beside the line found; straight refused (%s); 0.7 m off the line, an empty map, no map / scan '
+          'refused; AutoStart: press 1 seeds without arming, press 2 arms only with AMCL at the seed (else searches '
+          'again), stale scan refused, later presses arm as usual'
+          % (math.hypot(r['pose'][0] - bend[0], r['pose'][1] - bend[1]),
+             math.hypot(w['pose'][0] - west[0], w['pose'][1] - west[1]), r['cpu_ms'], st['why'].split(':')[0]))
+
+
 def self_test():
     m = AutoHold()
     mux = dict(mode='STOP')
@@ -1439,6 +1673,7 @@ def self_test():
     self_test_21dec_loc()
     self_test_21dec_stop()
     self_test_23dec()
+    self_test_23dec_autostart()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -1706,7 +1941,8 @@ def main_run(args):
                     from nav_msgs.msg import Path as _Path
                     self.create_subscription(_Scan, '/scan', self.on_rs_scan, qos_profile_sensor_data)
                     self.create_subscription(_Path, '/pure_pursuit/plan', self.on_rs_plan, 10)
-                if loc_check_on(args.driver, args.arm_scan_check_m):     # 21 Dec (B1) pre-arm localization check
+                self.seed_pub = None
+                if loc_check_on(args.driver, args.arm_scan_check_m) or args.start_locate:   # 21 Dec (B1) / 23 Dec
                     from geometry_msgs.msg import PoseWithCovarianceStamped
                     from nav_msgs.msg import OccupancyGrid
                     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -1716,6 +1952,22 @@ def main_run(args):
                     self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
                     self.create_subscription(PoseWithCovarianceStamped, AMCL_TOPIC, self.on_amcl, latched)
                     self.create_subscription(OccupancyGrid, '/map', self.on_map, latched)
+                    if args.start_locate:                   # 23 Dec automatic start: seeds AMCL
+                        self.seed_pub = self.create_publisher(PoseWithCovarianceStamped, LOCATE_SEED_TOPIC, 10)
+                        self._Pwcs = PoseWithCovarianceStamped
+
+            def publish_seed(self, pose):                   # 23 Dec automatic start
+                m = self._Pwcs()
+                m.header.frame_id = LOCATE_FRAME
+                m.header.stamp = self.get_clock().now().to_msg()
+                m.pose.pose.position.x, m.pose.pose.position.y = float(pose[0]), float(pose[1])
+                m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(pose[2] / 2), math.cos(pose[2] / 2)
+                cov = [0.0] * 36
+                cov[0] = cov[7] = LOCATE_SEED_STD_M ** 2
+                cov[35] = math.radians(LOCATE_SEED_STD_DEG) ** 2
+                m.pose.covariance = cov
+                for _ in range(3):
+                    self.seed_pub.publish(m)
 
             def on_scan(self, msg):
                 self.loc.on_scan(msg, time.monotonic())
@@ -1868,6 +2120,12 @@ def main_run(args):
                     arm_scan_check=dict(on=loc_on, max_m=args.arm_scan_check_m, max_deg=args.arm_scan_check_deg,
                                         amcl_topic=AMCL_TOPIC, along_m=ARM_FIT_ALONG_M, across_m=ARM_FIT_ACROSS_M,
                                         yaw_deg=ARM_FIT_YAW_DEG, laser=node.loc.laser))
+        astart = None                                   # 23 Dec automatic start
+        if args.start_locate:
+            astart = AutoStart(load_line(args.start_locate), node.loc.laser, rt.say)
+            rt.say('AUTO START on (%s, %.2f m): options = find the car on the line (in a bend) and seed AMCL; options '
+                   'again = arm' % (os.path.basename(args.start_locate), astart.line['L']))
+        info['auto_start'] = args.start_locate or None
         rcheck = None                                   # 23 Dec auto-resume
         if args.auto_resume:
             rcheck = ResumeCheck(ppg.load_brake_table(str(Path(vp.REPO) / 'config' / 'real_car' / 'brake_table.yaml')),
@@ -1943,6 +2201,19 @@ def main_run(args):
                         ((mux or {}).get('swept_path') or {}).get('reason'), dst.get('steer'), dst.get('selection'),
                         dst.get('stop')))
                 problem, r1 = node.pad.problem(now), node.pad.held(now)
+                if astart is not None and key == 'n' and m.state == 'IDLE' and not problem and not r1:   # 23 Dec
+                    with node.loc.lock:
+                        sc, sc_at, am = node.loc.scan, node.loc.scan_at, node.loc.amcl
+                    arm, seed, ev, det = astart.press(
+                        now, node.loc.fitmap(), None if sc is None else (sc.ranges, float(sc.angle_min),
+                                                                         float(sc.angle_increment)),
+                        None if sc_at is None else now - sc_at, am)
+                    if ev:
+                        m.log(now, ev, det)
+                    if seed is not None:
+                        node.publish_seed(seed)
+                    if not arm:
+                        key = None
                 loc = None                       # 21 Dec (B1): the check for this options press (IDLE, R1 off, pad ok)
                 if loc_on and key == 'n' and m.state == 'IDLE' and not problem and not r1:
                     loc = node.loc.check(now)
@@ -2040,6 +2311,9 @@ def main():
                     default=int(os.environ.get('SESSION_AUTO_RESUME', '0') or 0),
                     help='23 Dec: 1 = drive on after a guard stop once the line ahead is clear (default 0 = off; env '
                          'SESSION_AUTO_RESUME)')
+    ap.add_argument('--start-locate', default='',
+                    help='23 Dec: race line CSV = automatic start (options: find the car on the line, seed AMCL; '
+                         'options again: arm); empty = off')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -2055,6 +2329,10 @@ def main():
         return 0 if ok else 1
     if a.check_bags:
         return check_bags(a.check_bags)
+    if a.start_locate and (a.driver != 'pure_pursuit' or not os.path.isfile(os.path.expanduser(a.start_locate))):
+        print('--start-locate needs --driver pure_pursuit (AMCL) and an existing race line CSV, got %s / %s'
+              % (a.driver, a.start_locate))
+        return 2
     main_run(a)
     return 0
 
