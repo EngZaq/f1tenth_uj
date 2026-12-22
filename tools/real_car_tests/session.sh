@@ -159,16 +159,19 @@ SESSION_MUX_FORWARD="${SESSION_MUX_FORWARD:-0}"        # 0 (20 Hz mux timer) | 1
 # 22 Dec: default SESSION_GUARD_LENGTH brake_table (was fixed; the car ran brake_table since 17 Dec only through the
 # Jetson's ~/.bashrc export). SESSION_GUARD_LENGTH=fixed = the mux's fixed 0.80 m / speed-dependent guard (nothing passed).
 SESSION_GUARD_LENGTH="${SESSION_GUARD_LENGTH:-brake_table}"   # brake_table (default, 22 Dec) | fixed (0.80 m / speed-dependent)
-SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-arc}"         # arc (commanded steer) | plan (/pure_pursuit/plan; brake_table)
+# 23 Dec (Moatasem): default plan (the race line); it applies only in race with Pure Pursuit / MPC (the only driver
+# that publishes /pure_pursuit/plan), every other phase / driver stays arc. arc = the commanded-steer arc (22 Dec).
+SESSION_GUARD_PATH_USER="${SESSION_GUARD_PATH:-}"
+SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-plan}"        # plan (default, 23 Dec) | arc (commanded steer)
 guard_switches() {   # speed phase(map|race) -> the launch arguments of SESSION_GUARD_LENGTH / SESSION_GUARD_PATH
     local sw=""
     [ "$SESSION_GUARD_LENGTH" = brake_table ] || { echo ""; return 0; }
     sw=" guard_length_mode:=brake_table guard_brake_current_a:=$(auto_brake_a "$1")"
-    [ "$SESSION_GUARD_PATH" = plan ] && [ "${2:-}" = race ] && sw+=" guard_path_source:=plan"
+    [ "$SESSION_GUARD_PATH" = plan ] && [ "${2:-}" = race ] && [ "${SESSION_RACE_DRIVER:-pure_pursuit}" = pure_pursuit ] && sw+=" guard_path_source:=plan"
     echo "$sw"
 }
 guard_say() {   # speed phase -> one printed line
-    say "[guard] SESSION_GUARD_LENGTH=$SESSION_GUARD_LENGTH SESSION_GUARD_PATH=$SESSION_GUARD_PATH -> mux:$(guard_switches "$1" "$2")$( [ "$SESSION_GUARD_LENGTH" = fixed ] && echo ' (none: fixed 0.80 m / speed-dependent, arc = today)')$( [ "$SESSION_GUARD_PATH" = plan ] && [ "$2" != race ] && echo ' (map phase: no PP plan, arc)')"
+    say "[guard] SESSION_GUARD_LENGTH=$SESSION_GUARD_LENGTH SESSION_GUARD_PATH=$SESSION_GUARD_PATH -> mux:$(guard_switches "$1" "$2")$( [ "$SESSION_GUARD_LENGTH" = fixed ] && echo ' (none: fixed 0.80 m / speed-dependent, arc = today)')$( [ "$SESSION_GUARD_PATH" = plan ] && { [ "$2" != race ] || [ "${SESSION_RACE_DRIVER:-pure_pursuit}" != pure_pursuit ]; } && echo ' (no PP plan here: arc)')"
 }
 # 22 Dec (C): RUNNING banner, one bold line right before the stack starts (map / race / brake), then "set: SESSION_X=..."
 # for every SESSION_* of the environment. The guard length comes from the mux's own functions (physical_path_guard:
@@ -223,6 +226,7 @@ running_banner() {   # phase speed [profile] [map_dir] [path_csv] -> the RUNNING
     else
         local src="$SESSION_GUARD_PATH"
         [ "$src" = plan ] && { [ "$ph" != race ] || [ "$rd" != pure_pursuit ]; } && src="arc (plan: Pure Pursuit race only)"
+        [ "$SESSION_GUARD_LENGTH" = fixed ] && src="arc"
         guard="$SESSION_GUARD_LENGTH / $src ($v m/s -> $(guard_len "$v") m)"
     fi
     say "RUNNING: $ph $v${prof:+ --profile} | driver $drv | steering $steer | guard $guard | map $mapl | line $line | host ${SESSION_HOSTNAME:-$(hostname 2>/dev/null)}"
@@ -239,7 +243,10 @@ check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "$SESSION_PP_IMPL" in python|cpp) ;; *) die "SESSION_PP_IMPL must be python or cpp, got '$SESSION_PP_IMPL'" ;; esac
     case "$SESSION_PP_HZ" in '') ;; *[!0-9]*) die "SESSION_PP_HZ must be an integer 20..50 Hz (or empty), got '$SESSION_PP_HZ'" ;;
         *) [ "$SESSION_PP_HZ" -ge 20 ] && [ "$SESSION_PP_HZ" -le 50 ] || die "SESSION_PP_HZ must be 20..50 Hz, got '$SESSION_PP_HZ'" ;; esac
-    [ "$SESSION_GUARD_PATH" = arc ] || [ "$SESSION_GUARD_LENGTH" = brake_table ] || die "SESSION_GUARD_PATH=plan needs SESSION_GUARD_LENGTH=brake_table"
+    [ "$SESSION_GUARD_PATH_USER" != plan ] || [ "$SESSION_GUARD_LENGTH" = brake_table ] || die "SESSION_GUARD_PATH=plan needs SESSION_GUARD_LENGTH=brake_table"
+    case "$SESSION_R1" in toggle|hold) ;; *) die "SESSION_R1 must be toggle or hold, got '$SESSION_R1'" ;; esac
+    case "$SESSION_AUTO_RESUME" in 0|1) ;; *) die "SESSION_AUTO_RESUME must be 0 or 1, got '$SESSION_AUTO_RESUME'" ;; esac
+    case "$SESSION_LINE" in ga|centre) ;; *) die "SESSION_LINE must be ga or centre, got '$SESSION_LINE'" ;; esac
     # 20 Dec: the MPC (controller:=mpc / mpc_shadow) lives only in the Python driver; the C++ port has no such parameter
     case "${SESSION_PP_ARGS:-}" in *controller:=mpc*) [ "$SESSION_PP_IMPL" = python ] || die "controller:=mpc / mpc_shadow needs SESSION_PP_IMPL=python (the C++ port has no MPC)" ;; esac
     # 21 Dec: the reactive box speed (box_speed:=shadow / on) lives only in the Python driver too
@@ -279,8 +286,47 @@ odom_monitor_cmd() { echo "mkdir -p $EVID/odom_consistency && python3 tools/real
 wall_driver_cmd() {   # speed -> the 6 Dec wall driver (153820 / 154502 driver_params)
     echo "python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=wall -p speed_mps:=$1 -p lookahead_m:=0.8 -p lane_width_m:=1.7 -p wall_distance_m:=1.0 -p side_wall_max_angle_deg:=75.0${SESSION_DRIVER_ARGS:+ $SESSION_DRIVER_ARGS}"
 }
-amcl_cmd() {   # map_yaml -> AMCL shadow (tuned, seed 0,0,0, std 0.10 m / 5 deg, recorded)
+amcl_cmd() {   # map_yaml [x y yaw_rad] -> AMCL shadow (tuned, seed 0,0,0 = the tape, std 0.10 m / 5 deg, recorded);
+               # 23 Dec: with a start pose (SESSION_START_S / SESSION_START_POSE) the seed is that pose, std 0.15 m / 8 deg
+    if [ -n "${2:-}" ]; then
+        echo "ros2 launch $REPO/tools/real_car_tests/amcl_shadow.launch.py config:=tuned_20261205 map_yaml:=$1 init_x:=$2 init_y:=$3 init_yaw:=$4 init_xy_std:=0.15 init_yaw_std_deg:=8.0 record:=$EVID/real_car_tests/\$(date +%Y%m%d_%H%M%S)_amcl_shadow"
+        return 0
+    fi
     echo "ros2 launch $REPO/tools/real_car_tests/amcl_shadow.launch.py config:=tuned_20261205 map_yaml:=$1 init_x:=0.0 init_y:=0.0 init_yaw:=0.0 init_xy_std:=0.10 init_yaw_std_deg:=5.0 record:=$EVID/real_car_tests/\$(date +%Y%m%d_%H%M%S)_amcl_shadow"
+}
+start_pose() {   # path_csv -> "x y yaw_rad" of SESSION_START_S (on the line, interpolated) or SESSION_START_POSE; empty =
+                 # the tape (23 Dec). Exit 1 + text on a bad value.
+    [ -n "$SESSION_START_S" ] && [ -n "$SESSION_START_POSE" ] && { echo "set SESSION_START_S or SESSION_START_POSE, not both" >&2; return 1; }
+    [ -n "$SESSION_START_S$SESSION_START_POSE" ] || return 0
+    python3 - "$1" "$SESSION_START_S" "$SESSION_START_POSE" <<'PY'
+import csv, math, sys
+p, s_txt, pose = sys.argv[1:]
+if pose:
+    try:
+        x, y, yd = (float(v) for v in pose.replace(',', ' ').split())
+    except ValueError:
+        sys.exit('SESSION_START_POSE must be "x y yaw_deg", got %r' % pose)
+    print('%.4f %.4f %.5f' % (x, y, math.radians(yd)))
+    sys.exit(0)
+try:
+    s0 = float(s_txt)
+except ValueError:
+    sys.exit('SESSION_START_S must be metres along the line, got %r' % s_txt)
+r = [(float(a['x']), float(a['y'])) for a in csv.DictReader(open(p))]
+S = [0.0]
+for i in range(1, len(r)):
+    S.append(S[-1] + math.hypot(r[i][0] - r[i - 1][0], r[i][1] - r[i - 1][1]))
+L = S[-1] + math.hypot(r[0][0] - r[-1][0], r[0][1] - r[-1][1])      # closed line
+if not 0.0 <= s0 < L:
+    sys.exit('SESSION_START_S %.2f outside the line 0 .. %.2f m' % (s0, L))
+pts = r + [r[0]]
+S.append(L)
+i = max(k for k in range(len(S) - 1) if S[k] <= s0)
+f = (s0 - S[i]) / max(S[i + 1] - S[i], 1e-9)
+x = pts[i][0] + f * (pts[i + 1][0] - pts[i][0])
+y = pts[i][1] + f * (pts[i + 1][1] - pts[i][1])
+print('%.4f %.4f %.5f' % (x, y, math.atan2(pts[i + 1][1] - pts[i][1], pts[i + 1][0] - pts[i][0])))
+PY
 }
 PP_RACE_DEFAULTS="-p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2"   # 14 Dec (F3): Moatasem 13 Dec, every race
 # 17 Dec (P5): SESSION_PP_IMPL python (default: pure_pursuit_driver.py, the line exactly as before) | cpp
@@ -314,6 +360,13 @@ ftg_cap() {   # speed -> ftg_unknown_speed_mps: 0.2 at 0.3 m/s; from 0.5 m/s = t
 # + FTG fallback + behaviour FSM; boxes; moving objects only with SESSION_BEHAVIOR_ARGS="-p moving:=true") instead of
 # Pure Pursuit, at 0.3 / 0.5 / 0.7 / 1.0 m/s only (no --profile). Default pure_pursuit = today's race line unchanged.
 SESSION_RACE_DRIVER="${SESSION_RACE_DRIVER:-pure_pursuit}"   # pure_pursuit | behavior
+# 23 Dec (Moatasem), set on the phase line (terminal 1), saved with the phase, passed to the supervisor by `run`:
+SESSION_R1="${SESSION_R1:-toggle}"                 # toggle (default: press R1 = drive, press again = brake) | hold
+SESSION_AUTO_RESUME="${SESSION_AUTO_RESUME:-0}"    # 0 (default) | 1 = drive on after a guard stop once the line is clear
+SESSION_LINE="${SESSION_LINE:-ga}"                 # ga (default: a path_*_ga.csv / maps_<date>*_ga folder when there is
+                                                   # one) | centre (the centre line, as before)
+SESSION_START_S="${SESSION_START_S:-}"             # empty (default: the tape, map origin) | metres along the race line
+SESSION_START_POSE="${SESSION_START_POSE:-}"       # empty | "x y yaw_deg" in the map frame (AMCL seed)
 behavior_cmd() {   # path_csv map_yaml speed [profile] -> the behaviour driver (v_avoid 0.3 at most; FTG crawl = ftg_cap)
     local cap
     if [ -n "${4:-}" ]; then
@@ -503,7 +556,13 @@ newest_map_dir() {   # -> the .../maps_<date>*/final of the newest date that hol
         all+=("$d")
         [ -f "$d/final/clean/map_clean.yaml" ] && ls "$d"/final/path/path_*.csv >/dev/null 2>&1 && usable+=("$d/final")
     done
-    if [ "${#usable[@]}" -gt 1 ]; then
+    if [ "${#usable[@]}" -gt 1 ]; then          # 23 Dec: SESSION_LINE picks the one _ga folder (ga) or the one other (centre)
+        local pick=()
+        for d in "${usable[@]}"; do
+            if [ "$SESSION_LINE" = ga ]; then ls "$d"/path/path_*_ga.csv >/dev/null 2>&1 && pick+=("$d")
+            else ls "$d"/path/path_*_ga.csv >/dev/null 2>&1 || pick+=("$d"); fi
+        done
+        [ "${#pick[@]}" = 1 ] && { echo "${pick[0]}"; return 0; }
         { echo "more than one map folder of the newest date $newest (give the one to race on: session.sh race <speed> <.../final> [--profile]):"
           for d in "${all[@]}"; do echo "  $d$( [ -f "$d/final/clean/map_clean.yaml" ] && ls "$d"/final/path/path_*.csv >/dev/null 2>&1 && echo "/final   $(ls "$d"/final/path/path_*.csv | head -1 | xargs basename)" || echo '   (no usable map + path)')"; done; } >&2
         return 1
@@ -511,6 +570,17 @@ newest_map_dir() {   # -> the .../maps_<date>*/final of the newest date that hol
     echo "${usable[0]}"
 }
 
+pick_line() {   # final dir -> the path CSV to race on (23 Dec): SESSION_LINE ga = the newest path_*_ga.csv if there is one,
+                # else the newest path_*.csv; centre = the newest path_*.csv that is not *_ga.csv
+    local g
+    if [ "$SESSION_LINE" = ga ]; then
+        g=$(ls -t "$1"/path/path_*_ga.csv 2>/dev/null | head -1)
+        [ -n "$g" ] && { echo "$g"; return 0; }
+        ls -t "$1"/path/path_*.csv 2>/dev/null | head -1
+    else
+        ls -t "$1"/path/path_*.csv 2>/dev/null | grep -v '_ga\.csv$' | head -1
+    fi
+}
 map_report() {   # final dir path_csv -> 17 Dec (K): the chosen map folder, path CSV, length and creation times
     local md="$1" p="$2" len
     len=$(python3 - "$p" <<'PY' 2>/dev/null
@@ -648,7 +718,7 @@ phase_map() {
     start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
     start wall_driver "$(wall_driver_cmd "$v")"
-    save_state "PHASE=map" "SPEED=$v" "DRIVER=reactive" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK"
+    save_state "PHASE=map" "SPEED=$v" "DRIVER=reactive" "LOGDIR=$LOGDIR" "PS4_LINK=$SESSION_PS4_LINK" "R1=$SESSION_R1" "AUTO_RESUME=0"
     renice_stack
     say "terminal 2: session.sh run \"<note>\"   (= auto_supervisor.py --driver reactive; it records the bag build_map.sh needs)"
     echo "After the lap: q in terminal 2, then session.sh stop. Laptop: tools/real_car_tests/build_map.sh <run folder name>"
@@ -676,10 +746,15 @@ phase_race() {
     if [ -z "$md" ]; then md=$(newest_map_dir) || die "no single newest $EVID/maps_<date>*/final with clean/map_clean.yaml + path/path_*.csv (see above): give the map folder"; fi
     md="${md%/}"
     map="$md/clean/map_clean.yaml"
-    path=$(ls -t "$md"/path/path_*.csv 2>/dev/null | head -1)
+    path=$(pick_line "$md")
     [ -f "$map" ] && [ -n "$path" ] || die "$md: needs clean/map_clean.yaml and path/path_*.csv"
     map_report "$md" "$path"
     check_switches
+    local sp
+    sp=$(start_pose "$path") || die "start pose: see the line above"
+    say "[line] SESSION_LINE=$SESSION_LINE -> $(basename "$path")$( [ "$SESSION_LINE" = ga ] && [[ "$path" != *_ga.csv ]] && echo ' (no _ga line in this map folder: the centre line)')"
+    say "[start] $( [ -n "$sp" ] && echo "SESSION_START_S=${SESSION_START_S:--} SESSION_START_POSE=${SESSION_START_POSE:--} -> AMCL seed x y yaw = $sp (std 0.15 m / 8 deg): car ON THE LINE AT THAT POINT, pointing along it" || echo "the tape (map origin), as before")"
+    say "[supervisor] SESSION_R1=$SESSION_R1 SESSION_AUTO_RESUME=$SESSION_AUTO_RESUME (saved; session.sh run passes them)"
     topic_tool_warning
     power_gate race
     find_ps4_hidraw
@@ -687,7 +762,7 @@ phase_race() {
     [ -n "$prof" ] && { say "[profile] $path"; profile_report "$path" "$v" || die "speed profile failed on $path"; }
     say "[race $v] VESC $(auto_vesc "$v" "race${prof:+_profile}") | converter $(auto_conv "$v") | brake $(auto_brake_a "$v") A at every AUTO stop$( [ "$(auto_brake_a "$v")" = 15 ] && echo ' (converter brake_table [0, 15]; brake_current_a:=5.0 on the line)') | guard speed-dependent $(auto_guard "$v")$(auto_guard_decel "$v" >/dev/null && echo ", guard_decel_mps2 $(auto_guard_decel "$v")" || echo ', guard_decel_mps2 default (1.0)')"
     begin_phase "race_v$v"
-    say "RACE phase $v m/s on $map, path $path. Car ON THE TAPED FOOTPRINT (= map origin) before this; never carry it after."
+    say "RACE phase $v m/s on $map, path $path. Car $( [ -n "$sp" ] && echo "ON THE LINE AT THE START POINT ($sp)" || echo "ON THE TAPED FOOTPRINT (= map origin)") before this; never carry it after."
     echo "No live SLAM in the race (slam:=false): /map = the saved map from map_republisher, AMCL on the same file."
     guard_say "$v" race
     pp_say
@@ -704,13 +779,14 @@ phase_race() {
     start joy "$JOY_CMD"
     start ps4_link "$(ps4_link_cmd "$PS4_HIDRAW")"
     start odom_monitor "$(odom_monitor_cmd)"
-    start amcl "$(amcl_cmd "$map")"
+    # shellcheck disable=SC2086
+    start amcl "$(amcl_cmd "$map" $sp)"
     if [ "$SESSION_RACE_DRIVER" = behavior ]; then
         start behavior "$(behavior_cmd "$path" "$map" "$v" $prof)"
     else
         start pp "$(pp_cmd "$path" "$v" $prof)"
     fi
-    save_state "PHASE=race" "SPEED=$v" "DRIVER=$SESSION_RACE_DRIVER" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK" "PP_IMPL=$SESSION_PP_IMPL" "PP_HZ=$(pp_hz)"
+    save_state "PHASE=race" "SPEED=$v" "DRIVER=$SESSION_RACE_DRIVER" "LOGDIR=$LOGDIR" "MAP_DIR=$md" "PATH_CSV=$path" "PROFILE=${prof:-0}" "PS4_LINK=$SESSION_PS4_LINK" "PP_IMPL=$SESSION_PP_IMPL" "PP_HZ=$(pp_hz)" "R1=$SESSION_R1" "AUTO_RESUME=$SESSION_AUTO_RESUME" "START=${sp:-tape}"
     renice_stack
     if [ "$DRY" != 1 ]; then
         sleep 6
@@ -793,7 +869,7 @@ run_cmd() {   # the interactive command of the current phase
     # shellcheck disable=SC1090
     . "$STATE"
     case "$PHASE" in
-        map|race) echo "python3 tools/real_car_tests/auto_supervisor.py --driver $DRIVER --ps4-link-source ${PS4_LINK:-python} --note \"${note:-$(date +%d) $PHASE $DRIVER $SPEED}\"" ;;
+        map|race) echo "python3 tools/real_car_tests/auto_supervisor.py --driver $DRIVER --ps4-link-source ${PS4_LINK:-python} --note \"${note:-$(date +%d) $PHASE $DRIVER $SPEED}\" --r1-mode ${R1:-toggle} --auto-resume ${AUTO_RESUME:-0}" ;;
         brake) echo "python3 tools/real_car_tests/run_test.py --test teleop_ps4 --speed $SPEED --fast${RAMP:+ --ramp-accel $RAMP} --ps4-link-source ${PS4_LINK:-python}" ;;
     esac
 }
@@ -899,8 +975,29 @@ print('%s: %s (clean lap <= 0.15); whole run incl. the standing start: max %.3f 
 import csv,sys
 ev=[r for r in csv.DictReader(open(sys.argv[1]))]
 st=[r['detail'].split(' | ')[0] for r in ev if r['event']=='MUX_STOP']; k=[r['event'] for r in ev if r['event'] in ('KILL','CONTROLLER_LOST')]
-print('%s: %d mux stops %s, %d KILL / link lost' % ('PASS' if not st and not k else 'CHECK', len(st), sorted(set(st)), len(k)))" "$run/supervisor_events.csv" 2>&1 | tail -1)
+ar=sum(r['event']=='AUTO_RESUME' for r in ev)
+print('%s: %d mux stops %s, %d KILL / link lost%s' % ('PASS' if not st and not k else 'CHECK', len(st), sorted(set(st)), len(k), ', %d auto-resume' % ar if ar else ''))" "$run/supervisor_events.csv" 2>&1 | tail -1)
         verdicts+=("Supervisor events: $s")
+        # 23 Dec: guard path actually used while AUTO_ACTIVE (plan = the race line; arc_fallback:* = PP plan missing /
+        # stale / short that tick -> the arc; arc = SESSION_GUARD_PATH arc or a driver without a plan)
+        if [ -f "$run/status.jsonl" ]; then
+            s=$(python3 -c "
+import json,sys,collections
+c=collections.Counter(); why=collections.Counter()
+for l in open(sys.argv[1]):
+    try: d=json.loads(l)['status']
+    except Exception: continue
+    if d.get('mode')!='AUTO_ACTIVE': continue
+    src=str((d.get('swept_path') or {}).get('path_source') or 'none')
+    if src.startswith('arc_fallback'): c['arc_fallback']+=1; why[src.split(':',1)[-1].split('(')[0]]+=1
+    else: c[src]+=1
+n=sum(c.values())
+if not n: print('no AUTO_ACTIVE ticks'); sys.exit()
+fb=c['arc_fallback']
+print('%s: plan %.1f %%, arc %.1f %%, arc_fallback %.1f %% (%d of %d ticks)%s' % ('CHECK' if fb > 0.02*n else 'OK', 100.*c['plan']/n, 100.*c['arc']/n, 100.*fb/n, fb, n, ' [' + ', '.join('%s %d' % kv for kv in why.most_common()) + ']' if fb else ''))
+" "$run/status.jsonl" 2>&1 | tail -1)
+            verdicts+=("Guard path while AUTO_ACTIVE: $s")
+        fi
         [[ "$run" == *_auto_reactive_* ]] && verdicts+=("Mapping lap? laptop: tools/real_car_tests/build_map.sh $(basename "$run")")
         ;;
     *_teleop_ps4_*)
@@ -1191,33 +1288,40 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     [ "$(SESSION_GUARD_LENGTH=brake_table; guard_switches 2.0 race)" = " guard_length_mode:=brake_table guard_brake_current_a:=15" ] || { echo "FAIL guard brake_table 2.0"; fail=1; }
     [ "$(SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; guard_switches 1.0 race)" = " guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan" ] || { echo "FAIL guard plan race"; fail=1; }
     [ "$(SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; guard_switches 0.5 map)" = " guard_length_mode:=brake_table guard_brake_current_a:=5" ] || { echo "FAIL guard plan map"; fail=1; }
-    for bad in "SESSION_GUARD_LENGTH=long" "SESSION_GUARD_PATH=map" "SESSION_GUARD_LENGTH=fixed SESSION_GUARD_PATH=plan"; do
+    for bad in "SESSION_GUARD_LENGTH=long" "SESSION_GUARD_PATH=map" "SESSION_GUARD_LENGTH=fixed SESSION_GUARD_PATH=plan SESSION_GUARD_PATH_USER=plan" \
+               "SESSION_R1=press" "SESSION_AUTO_RESUME=yes" "SESSION_LINE=fast"; do
         out=$( eval "$bad"; check_switches 2>&1 ); [ $? = 2 ] || { echo "FAIL $bad accepted"; fail=1; }
     done
     out=$( SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan"* && "$out" == *"[launch]"*"slam:=false guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan ekf_inputs"* ]] || { echo "FAIL race dry run guard switches: $out"; fail=1; }
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=arc -> mux: guard_length_mode:=brake_table guard_brake_current_a:=5"* && "$out" == *"[launch]"*"slam:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs"* && "$out" != *guard_path_source* ]] || { echo "FAIL race dry run guard default (22 Dec brake_table): $out"; fail=1; }
     out=$( SESSION_GUARD_LENGTH=fixed; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=fixed"*"(none: fixed"* && "$out" != *guard_length_mode* ]] || { echo "FAIL race dry run guard fixed"; fail=1; }
     # 22 Dec B: the default in a fresh process with no SESSION_GUARD_* in the environment (map 0.5 dry run)
-    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" map 0.5 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=arc"* && "$out" == *"[launch]"*"guard_speed_dependent:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs:=python"* ]] || { echo "FAIL 22 Dec default guard brake_table (fresh process): $out"; fail=1; }
+    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" map 0.5 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan"*"(no PP plan here: arc)"* && "$out" == *"[launch]"*"guard_speed_dependent:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs:=python"* && "$out" != *guard_path_source* ]] || { echo "FAIL 22 Dec default guard brake_table (fresh process): $out"; fail=1; }
+    # 23 Dec: fresh process, race with Pure Pursuit -> guard_path_source:=plan by default; behavior -> arc; fixed -> no plan
+    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan ekf_inputs"* && "$out" == *"guard brake_table / plan (1.0 m/s -> 0.50 m)"* ]] || { echo "FAIL 23 Dec default guard plan in race (fresh process): $out"; fail=1; }
+    if declare -F behavior_cmd >/dev/null; then
+        out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_RACE_DRIVER=behavior SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 0.5 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"guard_brake_current_a:=5 ekf_inputs"* && "$out" != *guard_path_source* ]] || { echo "FAIL 23 Dec behavior race keeps arc: $out"; fail=1; }
+    fi
+    out=$( env -u SESSION_GUARD_PATH SESSION_GUARD_LENGTH=fixed SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"* && "$out" != *guard_path_source* && "$out" != *guard_length_mode* ]] || { echo "FAIL 23 Dec fixed + default path refused or plan passed: $out"; fail=1; }
     # 22 Dec (C): the RUNNING banner of the three B3 dry runs (no SESSION_* in the environment), bold, right before
     # [launch]; with SESSION_* set: MPC / FTG / plan / fixed and one "set:" line per variable
     local cf=0 rb=$'\033[1mRUNNING: '
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 )
     [[ "$out" == *"${rb}race 1.0 | driver pure_pursuit | steering PP | guard brake_table / arc (1.0 m/s -> 0.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner race 1.0: $out"; cf=1; }
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 3.0 "$md" --profile 2>&1 )
-    [[ "$out" == *"${rb}race 3.0 --profile | driver pure_pursuit | steering PP | guard brake_table / arc (3.0 m/s -> 1.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"* ]] || { echo "FAIL C banner race 3.0: $out"; cf=1; }
+    [[ "$out" == *"${rb}race 3.0 --profile | driver pure_pursuit | steering PP | guard brake_table / arc (3.0 m/s -> 2.30 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"* ]] || { echo "FAIL C banner race 3.0: $out"; cf=1; }
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_map 0.5 2>&1 )
     [[ "$out" == *"${rb}map 0.5 | driver wall follower | steering - | guard brake_table / arc (0.5 m/s -> 0.20 m) | map - | line - | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner map 0.5: $out"; cf=1; }
     out=$( SESSION_ENV_SET=$'SESSION_GUARD_PATH=plan\nSESSION_PP_ARGS=-p controller:=mpc'; SESSION_GUARD_PATH=plan SESSION_PP_ARGS='-p controller:=mpc'; SESSION_HOSTNAME=x; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 2.0 "$md" --profile 2>&1 )
-    [[ "$out" == *"${rb}race 2.0 --profile | driver pure_pursuit | steering MPC | guard brake_table / plan (2.0 m/s -> 0.85 m) |"*$'\n'"set: SESSION_GUARD_PATH=plan"$'\n'"set: SESSION_PP_ARGS=-p controller:=mpc"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner MPC / plan / set lines: $out"; cf=1; }
+    [[ "$out" == *"${rb}race 2.0 --profile | driver pure_pursuit | steering MPC | guard brake_table / plan (2.0 m/s -> 1.10 m) |"*$'\n'"set: SESSION_GUARD_PATH=plan"$'\n'"set: SESSION_PP_ARGS=-p controller:=mpc"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner MPC / plan / set lines: $out"; cf=1; }
     out=$( SESSION_ENV_SET=x; SESSION_GUARD_LENGTH=fixed SESSION_DRIVER_ARGS='-p mode:=ftg'; DRY=1; EVID="$t"; phase_map 1.0 2>&1 )
     [[ "$out" == *"${rb}map 1.0 | driver FTG | steering - | guard fixed / arc (1.0 m/s -> 0.80 m) |"* ]] || { echo "FAIL C banner FTG / fixed: $out"; cf=1; }
-    [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 2.0)" = 1.26 ] && [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 1.5)" = 1.42 ] && [ "$(guard_len 2.5)" = 1.10 ] || { echo "FAIL C guard_len"; cf=1; }
+    [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 2.0)" = 1.26 ] && [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 1.5)" = 1.42 ] && [ "$(guard_len 2.5)" = 1.60 ] || { echo "FAIL C guard_len"; cf=1; }
     [ "$(last_param controller '-p controller:=mpc -p x:=1 -p controller:=mpc_shadow' pp)" = mpc_shadow ] && [ "$(last_param controller '-p xcontroller:=mpc' pp)" = pp ] || { echo "FAIL C last_param"; cf=1; }
     out=$( SESSION_ENV_SET=x; DRY=1; EVID="$t"; phase_brake 1.0 5 2>&1 ); [[ "$out" == *"${rb}brake 1.0 | driver PS4 teleop"*"| guard - (teleop"* ]] || { echo "FAIL C banner brake: $out"; cf=1; }
     out=$( SESSION_RACE_DRIVER=behavior; behavior_cmd() { :; }; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver behavior | steering behavior (own)"* ]] || { echo "FAIL C banner behavior: $out"; cf=1; }
     out=$( SESSION_RACE_DRIVER=behavior; unset -f behavior_cmd; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver pure_pursuit | steering PP"* ]] || { echo "FAIL C banner leftover SESSION_RACE_DRIVER without the behaviour driver: $out"; cf=1; }
-    [ $cf = 0 ] && echo "PASS: session.sh 22 Dec (C): RUNNING banner (bold, right before [launch]) for race 1.0 / race 3.0 --profile / map 0.5 with no SESSION_* set (guard brake_table / arc 0.50 / 1.50 / 0.20 m), MPC + plan + one set: line per variable, FTG + fixed (0.80 m), brake (teleop), behavior only where session.sh has it (a leftover SESSION_RACE_DRIVER elsewhere prints pure_pursuit); guard_len = physical_path_guard (fixed 1.5: 1.42 (1.425), 2.0: 1.26; brake_table 2.5: 1.10)."
+    [ $cf = 0 ] && echo "PASS: session.sh 22 Dec (C): RUNNING banner (bold, right before [launch]) for race 1.0 / race 3.0 --profile / map 0.5 with no SESSION_* set (guard brake_table / arc 0.50 / 2.30 / 0.20 m), MPC + plan + one set: line per variable, FTG + fixed (0.80 m), brake (teleop), behavior only where session.sh has it (a leftover SESSION_RACE_DRIVER elsewhere prints pure_pursuit); guard_len = physical_path_guard (fixed 1.5: 1.42 (1.425), 2.0: 1.26; brake_table 2.5: 1.60)."
     [ $cf = 0 ] || fail=1
     # 17 Dec (J): judge refuses while a supervisor / runner / bag recorder / the phase runs; passes when none does
     bash -c "exec -a 'python3 tools/real_car_tests/auto_supervisor.py --driver pure_pursuit' sleep 30" & local jp=$!
@@ -1271,6 +1375,36 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     done
     [ $hf = 0 ] && echo "PASS: session.sh 21 Dec (F2): clean / map / race / brake / ftg-shadow / run / stop refused (exit 2, text) on a host other than ftenth-desktop; SESSION_ALLOW_HOST=1 runs with a red warning; dry run (print), status, judge, logs, --self-test run anywhere."
     [ $hf = 0 ] || fail=1
+    # 23 Dec: SESSION_LINE (ga default / centre), SESSION_START_S / SESSION_START_POSE, R1 / auto-resume on the run line
+    local f23=0 lt="$t/l23" p
+    mkdir -p "$lt"/maps_20991231/final/{clean,path} "$lt"/maps_20991231_ga/final/{clean,path}
+    touch "$lt"/maps_20991231/final/clean/map_clean.yaml "$lt"/maps_20991231_ga/final/clean/map_clean.yaml
+    printf 'x,y,yaw,s\n0,0,0,0\n1,0,0,1\n1,1,1.57,2\n0,1,3.14,3\n' > "$lt"/maps_20991231/final/path/path_20991231.csv
+    cp "$lt"/maps_20991231/final/path/path_20991231.csv "$lt"/maps_20991231_ga/final/path/path_20991231_ga.csv
+    [ "$( EVID="$lt"; SESSION_LINE=ga; newest_map_dir 2>/dev/null )" = "$lt/maps_20991231_ga/final" ] || { echo "FAIL 23 Dec SESSION_LINE ga folder"; f23=1; }
+    [ "$( EVID="$lt"; SESSION_LINE=centre; newest_map_dir 2>/dev/null )" = "$lt/maps_20991231/final" ] || { echo "FAIL 23 Dec SESSION_LINE centre folder"; f23=1; }
+    cp "$lt"/maps_20991231/final/path/path_20991231.csv "$lt"/maps_20991231_ga/final/path/path_20991231.csv
+    touch -d '2099-01-01' "$lt"/maps_20991231_ga/final/path/path_20991231_ga.csv
+    [ "$( SESSION_LINE=ga; pick_line "$lt/maps_20991231_ga/final" )" = "$lt/maps_20991231_ga/final/path/path_20991231_ga.csv" ] || { echo "FAIL 23 Dec pick_line ga (older _ga file still chosen)"; f23=1; }
+    [ "$( SESSION_LINE=centre; pick_line "$lt/maps_20991231_ga/final" )" = "$lt/maps_20991231_ga/final/path/path_20991231.csv" ] || { echo "FAIL 23 Dec pick_line centre"; f23=1; }
+    [ "$( SESSION_LINE=ga; pick_line "$lt/maps_20991231/final" )" = "$lt/maps_20991231/final/path/path_20991231.csv" ] || { echo "FAIL 23 Dec pick_line ga without a _ga file"; f23=1; }
+    p="$lt/maps_20991231/final/path/path_20991231.csv"
+    [ -z "$( SESSION_START_S=; SESSION_START_POSE=; start_pose "$p" )" ] || { echo "FAIL 23 Dec start_pose default (tape)"; f23=1; }
+    [ "$( SESSION_START_S=1.5; SESSION_START_POSE=; start_pose "$p" )" = "1.0000 0.5000 1.57080" ] || { echo "FAIL 23 Dec start_pose s 1.5: $( SESSION_START_S=1.5; start_pose "$p" )"; f23=1; }
+    [ "$( SESSION_START_S=3.5; SESSION_START_POSE=; start_pose "$p" )" = "0.0000 0.5000 -1.57080" ] || { echo "FAIL 23 Dec start_pose s 3.5 (closing segment)"; f23=1; }
+    [ "$( SESSION_START_S=; SESSION_START_POSE='2 -1 90'; start_pose "$p" )" = "2.0000 -1.0000 1.57080" ] || { echo "FAIL 23 Dec start_pose pose"; f23=1; }
+    for bad in "SESSION_START_S=4.5" "SESSION_START_S=x" "SESSION_START_POSE='1 2'" "SESSION_START_S=1 SESSION_START_POSE='1 2 3'"; do
+        ( SESSION_START_S=; SESSION_START_POSE=; eval "$bad"; start_pose "$p" ) >/dev/null 2>&1 && { echo "FAIL 23 Dec start_pose accepted $bad"; f23=1; }
+    done
+    [[ "$(amcl_cmd /m.yaml 1.0 0.5 1.5708)" == *"map_yaml:=/m.yaml init_x:=1.0 init_y:=0.5 init_yaw:=1.5708 init_xy_std:=0.15 init_yaw_std_deg:=8.0 record:="* ]] || { echo "FAIL 23 Dec amcl_cmd pose"; f23=1; }
+    [[ "$(amcl_cmd /m.yaml)" == *"init_x:=0.0 init_y:=0.0 init_yaw:=0.0 init_xy_std:=0.10 init_yaw_std_deg:=5.0 record:="* ]] || { echo "FAIL 23 Dec amcl_cmd tape unchanged"; f23=1; }
+    printf 'PHASE=race\nDRIVER=pure_pursuit\nSPEED=3.0\nPS4_LINK=python\nR1=toggle\nAUTO_RESUME=1\n' > "$lt/state.env"
+    [[ "$( STATE="$lt/state.env"; run_cmd "n" )" == *'--note "n" --r1-mode toggle --auto-resume 1' ]] || { echo "FAIL 23 Dec run_cmd R1 / auto-resume: $( STATE="$lt/state.env"; run_cmd n )"; f23=1; }
+    printf 'PHASE=race\nDRIVER=pure_pursuit\nSPEED=1.0\n' > "$lt/state.env"
+    [[ "$( STATE="$lt/state.env"; run_cmd "n" )" == *'--r1-mode toggle --auto-resume 0' ]] || { echo "FAIL 23 Dec run_cmd defaults (old state file)"; f23=1; }
+    out=$( SESSION_START_S=1.5; DRY=1; EVID="$lt"; SESSION_HOSTNAME=x; phase_race 1.0 "$lt/maps_20991231_ga/final" 2>&1 ); [[ "$out" == *"[line] SESSION_LINE=ga -> path_20991231_ga.csv"* && "$out" == *"init_x:=1.0000 init_y:=0.5000 init_yaw:=1.57080 init_xy_std:=0.15"* && "$out" == *"ON THE LINE AT THE START POINT"* ]] || { echo "FAIL 23 Dec race dry run line / start: $out"; f23=1; }
+    [ $f23 = 0 ] && echo "PASS: session.sh 23 Dec: SESSION_LINE ga (default) takes the one maps_<date>*_ga folder of the newest date and the path_*_ga.csv of a folder (else its centre line), centre the other; SESSION_START_S (metres along the closed line, interpolated, heading of the segment) / SESSION_START_POSE (x y yaw_deg) -> AMCL seed with std 0.15 m / 8 deg (tape: unchanged), bad / out-of-range / both refused; the race phase saves SESSION_R1 (toggle default) / SESSION_AUTO_RESUME (0 default) and run passes --r1-mode / --auto-resume (old state files: toggle / 0); bad values refused; guard plan default in race with Pure Pursuit only (behavior / map: arc; fixed: none)."
+    [ $f23 = 0 ] || fail=1
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5; 17 Dec 3.0 / 15 A exact), 20 A / 3.0 m/s at 5 A / 3.5 refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). 17 Dec: race 2.5 / 3.0 --profile = the 2.0 line with the speed's VESC file (vesc_t3_erpm23140 / 27750), 15 A, guard_decel 2.2; refused without --profile, in map / ftg-shadow and above 3.0. No ROS."
     return $fail
