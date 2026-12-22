@@ -54,8 +54,19 @@ search (+-2.5 m, +-21 deg) says where the scan puts the car.
 mux's own last_stop_snapshot (read-only, /control/status): path_reason, nearest blocking return (distance, angle),
 blocking returns, front nearest + scan_reason, proposed speed / steer, swept known fraction; a snapshot of another
 latch is not used, one older than 2 s is marked.
+23 Dec (Moatasem): --r1-mode toggle (default; env SESSION_R1, hold = the old deadman): while ARMED, one R1 press =
+drive, the next press = brake (event R1_STOP, options = re-arm). Unchanged in both modes: arming needs R1 released,
+circle / any laptop key = KILL, PS4 link lost / stale = CONTROLLER_LOST stop, EKF watchdog, every mux STOP, this
+program dying = the mux stops after 0.2 s (AUTO_HOLD_TTL).
+23 Dec: --auto-resume (default off; env SESSION_AUTO_RESUME=1): after a guard stop (LATCH_STOP_FRONT_SCAN_NOT_CLEAR
+only, never KILL / link / EKF / other latches) with drive still on, state RESUME_WAIT: hold off; once the car has
+stood AUTO_RESUME_MIN_S and the line ahead (/pure_pursuit/plan, the brake-table length at the run's speed and brake
+current, the mux's own swept_path_guard + auto_path_gate) is clear for AUTO_RESUME_CLEAR_S, AUTO is requested again
+(event AUTO_RESUME) and the car drives on. No plan (behavior driver) = never clear = it waits. R1 (toggle: a press;
+hold: release) cancels; circle / key = KILL.
   python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit|behavior]
-                             [--arm-scan-check-m M] [--arm-scan-check-deg DEG]
+                             [--arm-scan-check-m M] [--arm-scan-check-deg DEG] [--r1-mode toggle|hold]
+                             [--auto-resume 0|1]
   python3 auto_supervisor.py --check-bags RUN_DIR      (bag check of a finished run, no ROS)
   python3 auto_supervisor.py --self-test
 """
@@ -79,10 +90,17 @@ import run_test as rt  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
                                 'src', 'f1tenth_bringup', 'scripts'))
 from physical_path_guard import speed_dependent_travel  # noqa: E402  (the mux guard's own travel)
+import physical_path_guard as ppg  # noqa: E402  (23 Dec auto-resume: the mux guard's own functions)
+from physical_drive_mux import auto_path_gate  # noqa: E402  (23 Dec auto-resume: the mux's own AUTO verdict)
 
 HOLD_HZ = 50.0
 REQUEST_TIMEOUT_S = 2.0
 KILL_STOP_S = 0.5
+R1_MODES = ('toggle', 'hold')        # 23 Dec: toggle = press drive / press brake (default); hold = deadman
+AUTO_RESUME_LATCH = 'LATCH_STOP_FRONT_SCAN_NOT_CLEAR'   # 23 Dec: the only stop auto-resume answers
+AUTO_RESUME_MIN_S = 2.5              # 23 Dec: standing time first (the converter's brake hold is 2.0 s)
+AUTO_RESUME_CLEAR_S = 1.0            # 23 Dec: the line ahead clear this long, continuously
+AUTO_RESUME_SCAN_TTL_S = 0.3
 DRIVER_STATUS_TTL_S = 1.0
 EXTRA_BAG_TOPICS = ['/exploration/drive', '/control/auto_hold', '/reactive_driver/status', '/ekf/odom']
 # 13 Dec: the EKF inputs (ekf_shadow_inputs.py, odom_source ekf only), recorded when they exist at start
@@ -196,12 +214,19 @@ def stop_snapshot_text(mux, wall_now=None):
 
 class AutoHold:
     """Pure state machine (time injected). step() -> (hold, request or None). States IDLE, REQUESTED, ARMED,
-    KILLED, DONE. mux = latest /control/status dict (or None)."""
+    KILLED, DONE (23 Dec: + RESUME_WAIT with auto_resume). mux = latest /control/status dict (or None).
+    23 Dec: r1_mode toggle = while ARMED one R1 press drives, the next brakes; hold = the deadman (default here, so the
+    older tests read as before; the program's default is toggle)."""
 
-    def __init__(self):
+    def __init__(self, r1_mode='hold', auto_resume=False):
+        if r1_mode not in R1_MODES:
+            raise ValueError('r1_mode %r: toggle or hold' % (r1_mode,))
         self.state, self.message = 'IDLE', 'options = arm AUTO (R1 released)'
         self.events, self.t_req, self.t_kill, self.was_held, self.active_seen = [], None, None, False, False
         self.t_ekf_low = None
+        self.r1_mode, self.auto_resume = r1_mode, bool(auto_resume)
+        self.r1_prev = self.drive = self.resuming = False      # 23 Dec: toggle edge / drive latch / auto-resume
+        self.t_stop, self.resumes = None, 0
 
     def log(self, now, event, detail=''):
         self.events.append(dict(wall=time.time(), mono=now, state=self.state, event=event, detail=detail))
@@ -229,12 +254,26 @@ class AutoHold:
             self.t_ekf_low = None
         return None
 
-    def step(self, now, problem, r1, key, mux, ekf=None, loc=None):
+    def step(self, now, problem, r1, key, mux, ekf=None, loc=None, resume_clear=False):
         """ekf (13 Dec) = (rate_hz, age_s) of /ekf/odom when the run's odom source is ekf, else None (no watchdog)
         loc (21 Dec, B1) = the pre-arm localization check made for THIS options press (arm_scan_check() dict with ok /
-        detail / text), None = check off or no options press: not ok -> LOCALIZATION_MISMATCH, stays IDLE"""
+        detail / text), None = check off or no options press: not ok -> LOCALIZATION_MISMATCH, stays IDLE
+        resume_clear (23 Dec, auto_resume) = the line ahead has been clear for AUTO_RESUME_CLEAR_S (ResumeCheck)"""
         mode = (mux or {}).get('mode')
         req = None
+        raw = bool(r1)                      # 23 Dec: the button itself; r1 below = the drive request
+        press = raw and not self.r1_prev
+        self.r1_prev = raw
+        if self.r1_mode == 'toggle':
+            if self.state == 'ARMED':
+                if press:
+                    self.drive = not self.drive
+                    if self.drive:
+                        self.log(now, 'R1_DRIVE')
+            elif not (self.resuming and self.state in ('RESUME_WAIT', 'REQUESTED')):
+                self.drive = False
+            r1 = self.drive
+        cancel = press if self.r1_mode == 'toggle' else not raw     # 23 Dec: ends RESUME_WAIT / a resume request
         if self.state != 'ARMED':
             self.t_ekf_low = None
         # 13 Dec: q also quits from KILLED, and from ARMED with R1 released while the mux is not AUTO_ACTIVE
@@ -247,15 +286,32 @@ class AutoHold:
             if self.state != 'KILLED':
                 self.kill(now, key)
         if self.state == 'KILLED':
-            if key == 'n' and not r1 and not problem:
+            if key == 'n' and not raw and not problem:
                 self._to(now, 'IDLE', 'KILL_CLEARED', '', 'KILL cleared')
             else:
                 return False, ('STOP' if now - self.t_kill < KILL_STOP_S else None)
+        if self.state == 'RESUME_WAIT':                       # 23 Dec auto-resume
+            if problem:
+                self.resuming = self.drive = False
+                self._to(now, 'IDLE', 'CONTROLLER_LOST', problem, 'CONTROLLER LOST (%s): hold off, STOP. options = '
+                         're-arm' % problem)
+                return False, 'STOP'
+            if cancel:
+                self.resuming = self.drive = False
+                self._to(now, 'IDLE', 'RESUME_CANCELLED', '', 'auto-resume cancelled (R1): options = re-arm')
+                return False, None
+            if now - self.t_stop >= AUTO_RESUME_MIN_S and resume_clear:
+                self.resumes += 1
+                self._to(now, 'REQUESTED', 'AUTO_RESUME', 'resume %d after %.1f s' % (self.resumes, now - self.t_stop),
+                         'AUTO-RESUME %d: line ahead clear, AUTO requested' % self.resumes)
+                self.t_req = now
+                return False, 'AUTO'
+            return False, None
         if self.state == 'IDLE':
             if key == 'n':
                 if problem:
                     self.message = 'not armed: controller %s' % problem
-                elif r1:
+                elif raw:
                     self.message = 'not armed: release R1 first, then options'
                 elif ekf is not None and ekf[0] < EKF_ARM_MIN_HZ:
                     self.log(now, 'ARM_REFUSED_EKF', '%.1f Hz' % ekf[0])
@@ -273,9 +329,16 @@ class AutoHold:
             return False, None
         if self.state == 'REQUESTED':
             res = str((mux or {}).get('mode_request_result') or '')
+            if self.resuming and (cancel or problem):          # 23 Dec: R1 / controller ends a resume request
+                self.resuming = self.drive = False
+                self._to(now, 'IDLE', 'RESUME_CANCELLED', problem or '', 'auto-resume cancelled: options = re-arm')
+                return False, 'STOP'
             if mode == 'AUTO_READY':
-                self._to(now, 'ARMED', 'AUTO_READY', '', 'ARMED: hold R1 = drive (release = brake)')
+                self._to(now, 'ARMED', 'AUTO_READY', 'resume' if self.resuming else '',
+                         'ARMED: press R1 = drive (press again = brake)' if self.r1_mode == 'toggle' else
+                         'ARMED: hold R1 = drive (release = brake)')
                 self.was_held = self.active_seen = False
+                self.resuming = False
             elif res.startswith('REJECT'):
                 self._to(now, 'IDLE', 'AUTO_REJECTED', res, 'mux refused AUTO: %s' % res)
             elif now - self.t_req > REQUEST_TIMEOUT_S:
@@ -296,17 +359,66 @@ class AutoHold:
         if mode == 'AUTO_ACTIVE':
             self.active_seen = True
         if self.was_held and not r1:
-            self._to(now, 'IDLE', 'DEADMAN_RELEASED', '', 'R1 released: brake. options = re-arm')
+            if self.r1_mode == 'toggle':
+                self._to(now, 'IDLE', 'R1_STOP', '', 'R1 pressed again: brake. options = re-arm')
+            else:
+                self._to(now, 'IDLE', 'DEADMAN_RELEASED', '', 'R1 released: brake. options = re-arm')
             return False, None
         if mode not in ('AUTO_READY', 'AUTO_ACTIVE'):          # mux left AUTO (latched STOP, status lost, ...)
             why = (mux or {}).get('last_stop_reason')
             snap = stop_snapshot_text(mux, time.time())          # 21 Dec (G): the mux's own snapshot, read-only
-            self._to(now, 'IDLE', 'MUX_STOP', str(why) + (' | ' + snap if snap else ''),
-                     'MUX STOP: %s%s. Release R1, options = re-arm' % (why, ' (%s)' % snap if snap else ''))
+            detail = str(why) + (' | ' + snap if snap else '')
+            if self.auto_resume and why == AUTO_RESUME_LATCH and r1:     # 23 Dec: guard stop, drive still on
+                self._to(now, 'RESUME_WAIT', 'MUX_STOP', detail,
+                         'GUARD STOP: %s%s. AUTO-RESUME: drives on once the line ahead is clear for %.1f s (R1 = '
+                         'cancel, circle = KILL)' % (why, ' (%s)' % snap if snap else '', AUTO_RESUME_CLEAR_S))
+                self.t_stop, self.resuming = now, True
+                return False, None
+            self._to(now, 'IDLE', 'MUX_STOP', detail,
+                     'MUX STOP: %s%s. %soptions = re-arm' % (why, ' (%s)' % snap if snap else '',
+                                                             '' if self.r1_mode == 'toggle' else 'Release R1, '))
+            self.drive = False
             return False, None
         if r1:
             self.was_held = True
         return bool(r1), req
+
+
+class ResumeCheck:
+    """23 Dec auto-resume: is the race line ahead clear? The mux's own guard on the PP plan at the brake-table length
+    of the run's speed (the car stands, so the plan is not shifted), then the mux's own AUTO verdict (auto_path_gate,
+    low visibility on as session.sh runs the mux). update() -> (clear for clear_s continuously, detail dict)."""
+
+    def __init__(self, table, current_a, speed, clear_s=AUTO_RESUME_CLEAR_S):
+        self.table, self.current, self.speed, self.clear_s = table, float(current_a), float(speed), float(clear_s)
+        self.length = ppg.brake_table_length(table, self.current, self.speed, self.speed)['length_m']
+        self.since = None
+
+    def evaluate(self, scan, scan_age, plan, plan_age, arrival_age):
+        """scan = LaserScan-like; plan = (px, py, frame) in base_link at its stamp; ages in s -> dict(ok, why, ...)"""
+        if scan is None or scan_age is None or scan_age > AUTO_RESUME_SCAN_TTL_S:
+            return dict(ok=False, why='NO_FRESH_SCAN')
+        if plan is None:
+            return dict(ok=False, why='NO_PLAN')
+        px, py, frame = plan
+        if frame != 'base_link' or len(px) < 2:
+            return dict(ok=False, why='PLAN_BAD')
+        if not (-0.05 <= plan_age <= ppg.PLAN_MAX_AGE_S) or arrival_age > ppg.PLAN_MAX_AGE_S:
+            return dict(ok=False, why='PLAN_STALE(%.3f s)' % max(plan_age, arrival_age))
+        qx, qy = ppg.plan_to_current(px, py, max(0.0, plan_age), 0.0, 0.0)
+        traj = ppg.plan_trajectory(qx, qy, self.length)
+        if traj is None:
+            return dict(ok=False, why='PLAN_SHORTER_THAN_LENGTH')
+        path = ppg.swept_path_guard(scan, self.speed, 0.0, lookahead_travel_m=self.length,
+                                    unknown_end_m=max(ppg.UNKNOWN_END_M, self.length + ppg.SPEED_TRAVEL_ZONE_EXTRA_M),
+                                    trajectory=traj)
+        ok, _waived, why = auto_path_gate(path, True)
+        return dict(ok=bool(ok), why=why, nearest=path.get('nearest_obstacle_m'), length_m=round(self.length, 3))
+
+    def update(self, now, *a):
+        d = self.evaluate(*a)
+        self.since = (self.since if self.since is not None else now) if d['ok'] else None
+        return self.since is not None and now - self.since >= self.clear_s, d
 
 
 AUTO_BRAKE_GATE_FREE_MPS = 0.30     # 3 Dec AUTO speed: no floor brake test needed (stops measured in AUTO)
@@ -936,6 +1048,135 @@ def self_test_21dec_stop():
           'older than 2 s marked; no snapshot = the old text.' % t)
 
 
+def self_test_23dec():
+    """23 Dec: R1 toggle, auto-resume state machine, ResumeCheck on synthetic scans / plans"""
+    A, R = dict(mode='AUTO_READY'), dict(mode='AUTO_ACTIVE')
+    # --- toggle: press = drive, press again = brake; arming still needs R1 released
+    m = AutoHold('toggle')
+    assert m.step(0.0, None, True, 'n', dict(mode='STOP')) == (False, None) and 'release R1' in m.message
+    assert m.step(0.1, None, False, 'n', dict(mode='STOP')) == (False, 'AUTO')
+    assert m.step(0.15, None, True, None, dict(mode='STOP')) == (False, None)       # pressed while REQUESTED: ignored
+    assert m.step(0.2, None, True, None, A) == (False, None) and m.state == 'ARMED'  # still down: no new press
+    assert m.step(0.3, None, False, None, A) == (False, None)
+    assert m.step(0.4, None, True, None, A) == (True, None)                          # press -> drive
+    assert m.step(0.5, None, False, None, R) == (True, None)                         # released: keeps driving
+    assert m.step(5.0, None, False, None, R) == (True, None)
+    assert m.step(5.1, None, True, None, R) == (False, None) and m.state == 'IDLE'   # press again -> brake
+    assert m.events[-1]['event'] == 'R1_STOP' and 'pressed again' in m.message
+    # toggle: controller lost while driving released -> stop; circle -> KILL; mux STOP -> IDLE, drive off
+    m = AutoHold('toggle')
+    m.step(0.0, None, False, 'n', None); m.step(0.1, None, False, None, A); m.step(0.2, None, True, None, A)
+    assert m.step(0.3, None, False, None, R) == (True, None)
+    assert m.step(0.4, 'PS4_LINK_LOST(x)', False, None, R) == (False, 'STOP') and m.state == 'IDLE'
+    m.step(1.0, None, False, 'n', R); m.step(1.1, None, False, None, A); m.step(1.2, None, True, None, A)
+    assert m.step(1.3, None, False, 'PS4_KILL', R)[0] is False and m.state == 'KILLED'
+    m.step(2.0, None, False, 'n', R); m.step(2.1, None, False, None, A); m.step(2.2, None, True, None, A)
+    assert m.step(2.3, None, False, None, dict(mode='STOP', last_stop_reason=AUTO_RESUME_LATCH)) == (False, None)
+    assert m.state == 'IDLE' and not m.drive                                         # auto_resume off: as before
+    assert m.step(2.4, None, False, 'KEY_w', dict(mode='STOP')) == (False, None) and m.state == 'IDLE'
+    # --- auto-resume (toggle): guard stop -> wait -> clear -> AUTO -> drives on without a press
+    G = dict(mode='STOP', last_stop_reason=AUTO_RESUME_LATCH)
+    m = AutoHold('toggle', auto_resume=True)
+    m.step(0.0, None, False, 'n', None); m.step(0.1, None, False, None, A); m.step(0.2, None, True, None, A)
+    assert m.step(0.3, None, False, None, R) == (True, None)
+    assert m.step(1.0, None, False, None, G) == (False, None) and m.state == 'RESUME_WAIT'
+    assert m.step(2.0, None, False, None, G, resume_clear=True) == (False, None)      # standing < 2.5 s
+    assert m.step(3.0, None, False, None, G, resume_clear=False) == (False, None)     # not clear yet
+    assert m.step(3.6, None, False, None, G, resume_clear=True) == (False, 'AUTO') and m.state == 'REQUESTED'
+    assert m.events[-1]['event'] == 'AUTO_RESUME'
+    assert m.step(3.7, None, False, None, A) == (False, None) and m.state == 'ARMED'
+    assert m.step(3.75, None, False, None, A) == (True, None)                         # drives again, no press
+    assert m.step(3.8, None, False, None, R) == (True, None)
+    assert m.step(9.0, None, True, None, R) == (False, None) and m.events[-1]['event'] == 'R1_STOP'
+    # auto-resume: another latch (not the guard) -> IDLE as before; R1 press / controller lost / KILL cancel
+    for stop, inp, end, ev in ((dict(mode='STOP', last_stop_reason='LATCH_STOP_DRIVE_REQUEST_STALE'), None, 'IDLE',
+                                'MUX_STOP'),
+                               (G, (True, None, None), 'IDLE', 'RESUME_CANCELLED'),
+                               (G, (False, 'PS4_LINK_LOST(x)', None), 'IDLE', 'CONTROLLER_LOST'),
+                               (G, (False, None, 'PS4_KILL'), 'KILLED', 'KILL')):
+        m = AutoHold('toggle', auto_resume=True)
+        m.step(0.0, None, False, 'n', None); m.step(0.1, None, False, None, A); m.step(0.2, None, True, None, A)
+        m.step(0.3, None, False, None, R)
+        m.step(1.0, None, False, None, stop)
+        if inp:
+            r1, prob, key = inp
+            m.step(1.5, prob, r1, key, G, resume_clear=False)
+            assert m.step(9.0, None, False, None, G, resume_clear=True)[1] != 'AUTO', ev    # never resumes
+        assert m.state == end and m.events[-1]['event'] == ev, (m.state, m.events[-1])
+    # auto-resume (hold mode): R1 still held = wait; released = cancel
+    m = AutoHold('hold', auto_resume=True)
+    m.step(0.0, None, False, 'n', None); m.step(0.1, None, False, None, A); m.step(0.2, None, True, None, A)
+    m.step(1.0, None, True, None, G)
+    assert m.state == 'RESUME_WAIT'
+    assert m.step(4.0, None, True, None, G, resume_clear=True) == (False, 'AUTO')
+    assert m.step(4.1, None, True, None, A) == (False, None) and m.state == 'ARMED'
+    assert m.step(4.15, None, True, None, A) == (True, None)
+    # --- ResumeCheck on synthetic scans: straight lane, walls at +-0.6 m; plan = the centre line
+    import numpy as np
+    from types import SimpleNamespace as NS
+
+    def scan(boxes=(), walls=((-1.0, 0.6, 8.0, 0.6), (-1.0, -0.6, 8.0, -0.6))):
+        n = 1440
+        ang = -math.pi + np.arange(n) * 2 * math.pi / n
+        r = np.full(n, np.inf)
+        segs = list(walls)
+        for (bx, by, h) in boxes:                       # square box, half size h, in the LiDAR frame
+            segs += [(bx - h, by - h, bx + h, by - h), (bx + h, by - h, bx + h, by + h),
+                     (bx + h, by + h, bx - h, by + h), (bx - h, by + h, bx - h, by - h)]
+        dx, dy = np.cos(ang), np.sin(ang)
+        for (x1, y1, x2, y2) in segs:
+            ex, ey = x2 - x1, y2 - y1
+            den = dx * ey - dy * ex
+            with np.errstate(divide='ignore', invalid='ignore'):
+                t = (x1 * ey - y1 * ex) / den
+                u = (x1 * dy - y1 * dx) / den
+            ok = (np.abs(den) > 1e-12) & (t > 0) & (u >= 0) & (u <= 1)
+            r = np.where(ok & (t < r), t, r)
+        return NS(angle_min=-math.pi, angle_increment=2 * math.pi / n, range_min=0.05, range_max=12.0,
+                  ranges=list(r))
+
+    table = ppg.load_brake_table(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.realpath(__file__)))), 'config', 'real_car', 'brake_table.yaml'))
+    rc = ResumeCheck(table, 15.0, 3.0)
+    xs = np.arange(0.0, 3.05, 0.05)
+    plan = (xs, np.zeros_like(xs), 'base_link')
+    lx = ppg.LIDAR_X_M
+    d = rc.evaluate(scan(), 0.05, plan, 0.05, 0.05)
+    assert d['ok'], d
+    d = rc.evaluate(scan(boxes=((1.6 - lx, 0.0, 0.1),)), 0.05, plan, 0.05, 0.05)   # box on the line 1.6 m ahead
+    assert not d['ok'] and d['why'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH', d
+    d = rc.evaluate(scan(boxes=((1.6 - lx, 0.45, 0.08),)), 0.05, plan, 0.05, 0.05)  # beside the line, outside
+    assert d['ok'], d
+    assert rc.evaluate(scan(), 0.05, None, 0, 0)['why'] == 'NO_PLAN'
+    assert rc.evaluate(scan(), 0.5, plan, 0.05, 0.05)['why'] == 'NO_FRESH_SCAN'
+    assert rc.evaluate(scan(), 0.05, plan, 0.5, 0.05)['why'].startswith('PLAN_STALE')
+    assert rc.evaluate(scan(), 0.05, (xs[:10], xs[:10] * 0, 'base_link'), 0.05, 0.05)['why'] == \
+        'PLAN_SHORTER_THAN_LENGTH'
+    # a left bend: the line turns 90 deg after 1.0 m (R 0.8 m); the arc straight on would hit the outer wall at
+    # x 2.0, the plan sweep stays inside
+    th = np.linspace(0, math.pi / 2, 40)
+    bx = np.concatenate([np.arange(0, 1.0, 0.05), 1.0 + 0.8 * np.sin(th), np.full(30, 1.8)])
+    by = np.concatenate([np.zeros(20), 0.8 - 0.8 * np.cos(th), 0.8 + np.arange(30) * 0.05])
+    walls = ((-1.0, -0.6, 1.0, -0.6), (1.0, -0.6, 2.4 - lx, 0.8), (2.4 - lx, 0.8, 2.4 - lx, 4.0),
+             (-1.0, 0.6, 0.6 - lx, 0.6), (0.6 - lx, 0.6, 1.2 - lx, 0.9), (1.2 - lx, 0.9, 1.2 - lx, 4.0))
+    d = rc.evaluate(scan(walls=walls), 0.05, (bx, by, 'base_link'), 0.05, 0.05)
+    arc = ppg.swept_path_guard(scan(walls=walls), 3.0, 0.0, lookahead_travel_m=rc.length,
+                               unknown_end_m=rc.length + 0.4)
+    assert d['ok'] and arc['reason'] == 'MEASURED_OBSTACLE_IN_SWEPT_PATH', (d, arc['reason'])
+    # update(): clear only after 1.0 s continuously
+    rc = ResumeCheck(table, 15.0, 3.0)
+    a = (scan(), 0.05, plan, 0.05, 0.05)
+    assert rc.update(0.0, *a)[0] is False and rc.update(0.9, *a)[0] is False and rc.update(1.0, *a)[0] is True
+    assert rc.update(1.1, scan(boxes=((1.6 - lx, 0.0, 0.1),)), 0.05, plan, 0.05, 0.05)[0] is False
+    assert rc.update(1.5, *a)[0] is False and rc.update(2.5, *a)[0] is True
+    print('PASS: 23 Dec R1 toggle (press = drive, press again = brake R1_STOP; arming with R1 released; link lost / '
+          'KILL / mux STOP as before); auto-resume only after %s with drive on: waits %.1f s standing + %.1f s clear, '
+          'then AUTO_RESUME and drives without a press; other latches, R1, link lost, KILL end it; hold mode too. '
+          'ResumeCheck (15 A, 3.0 m/s, %.2f m along the plan): clear lane OK, box on the line refused, box beside it '
+          'OK, bend: plan OK while the arc hits the outer wall; no plan / stale scan / stale or short plan refused.'
+          % (AUTO_RESUME_LATCH, AUTO_RESUME_MIN_S, AUTO_RESUME_CLEAR_S, rc.length))
+
+
 def self_test():
     m = AutoHold()
     mux = dict(mode='STOP')
@@ -1197,6 +1438,7 @@ def self_test():
     self_test_14dec_link()
     self_test_21dec_loc()
     self_test_21dec_stop()
+    self_test_23dec()
     b3 = auto_problems(dict(st, max_speed_mps=0.7), dict(drv, speed_param=0.7), 1, ok, None, True, 6480.0, 8414.0,
                        (False, 'floor brake test missing for 0.70 m/s'))
     assert b3 == ['floor brake test missing for 0.70 m/s'], b3
@@ -1458,6 +1700,12 @@ def main_run(args):
                 self.loc = LocCheck(args.arm_scan_check_m, args.arm_scan_check_deg, (
                     float(vp.get(p, 'lidar.x_m')), float(vp.get(p, 'lidar.y_m')), float(vp.get(p, 'lidar.yaw_rad'))),
                     rt.say)
+                self.rs_scan = self.rs_scan_at = self.rs_plan = None   # 23 Dec auto-resume inputs
+                if args.auto_resume:
+                    from sensor_msgs.msg import LaserScan as _Scan
+                    from nav_msgs.msg import Path as _Path
+                    self.create_subscription(_Scan, '/scan', self.on_rs_scan, qos_profile_sensor_data)
+                    self.create_subscription(_Path, '/pure_pursuit/plan', self.on_rs_plan, 10)
                 if loc_check_on(args.driver, args.arm_scan_check_m):     # 21 Dec (B1) pre-arm localization check
                     from geometry_msgs.msg import PoseWithCovarianceStamped
                     from nav_msgs.msg import OccupancyGrid
@@ -1471,6 +1719,17 @@ def main_run(args):
 
             def on_scan(self, msg):
                 self.loc.on_scan(msg, time.monotonic())
+
+            def on_rs_scan(self, msg):                  # 23 Dec auto-resume
+                with self.lock:
+                    self.rs_scan, self.rs_scan_at = msg, time.monotonic()
+
+            def on_rs_plan(self, msg):                  # 23 Dec auto-resume: (px, py, stamp ns, arrival, frame)
+                ns = int(msg.header.stamp.sec) * 1000000000 + int(msg.header.stamp.nanosec)
+                px = [p.pose.position.x for p in msg.poses]
+                py = [p.pose.position.y for p in msg.poses]
+                with self.lock:
+                    self.rs_plan = (px, py, ns, time.monotonic(), msg.header.frame_id)
 
             def on_amcl(self, msg):
                 self.loc.on_amcl(msg)
@@ -1609,6 +1868,20 @@ def main_run(args):
                     arm_scan_check=dict(on=loc_on, max_m=args.arm_scan_check_m, max_deg=args.arm_scan_check_deg,
                                         amcl_topic=AMCL_TOPIC, along_m=ARM_FIT_ALONG_M, across_m=ARM_FIT_ACROSS_M,
                                         yaw_deg=ARM_FIT_YAW_DEG, laser=node.loc.laser))
+        rcheck = None                                   # 23 Dec auto-resume
+        if args.auto_resume:
+            rcheck = ResumeCheck(ppg.load_brake_table(str(Path(vp.REPO) / 'config' / 'real_car' / 'brake_table.yaml')),
+                                 brake_a, float(drv['speed_param']))
+        rt.say('R1: %s | auto-resume: %s' % (
+            'TOGGLE (press = drive, press again = brake)' if args.r1_mode == 'toggle' else 'HOLD (deadman)',
+            ('ON: after a guard stop the car drives on once the line ahead (/pure_pursuit/plan, %.2f m at %.2f m/s, '
+             '%g A) is clear for %.1f s, after %.1f s standing; R1 = cancel%s' % (
+                 rcheck.length, rcheck.speed, rcheck.current, AUTO_RESUME_CLEAR_S, AUTO_RESUME_MIN_S,
+                 '' if args.driver == 'pure_pursuit' else ' (NO PLAN with driver %s: it will wait)' % args.driver))
+            if rcheck else 'off'))
+        info['r1_mode'] = args.r1_mode
+        info['auto_resume'] = dict(on=bool(rcheck), latch=AUTO_RESUME_LATCH, min_s=AUTO_RESUME_MIN_S,
+                                   clear_s=AUTO_RESUME_CLEAR_S, length_m=rcheck.length if rcheck else None)
         (out / 'run_info.json').write_text(json.dumps(info, indent=2, default=str))
         (out / 'README.md').write_text('# ' + dv['tag'] + ' (%s)\n\n- %s, driver %s %.2f m/s, caps left %.3f / right '
                                        '%.3f rad, %s, git %s\n- Note: %s\n\n## Operator notes\n\n(fill in)\n' % (
@@ -1620,7 +1893,7 @@ def main_run(args):
                                stdin=subprocess.DEVNULL,
                                stdout=bag_log, stderr=subprocess.STDOUT, start_new_session=True)
         kb = rt.Keyboard(rt.Deadman(1.0, 1.0), {})
-        m = AutoHold()
+        m = AutoHold(args.r1_mode, args.auto_resume)
 
         def on_signal(signum, _frame):
             raise SystemExit('signal %d' % signum)
@@ -1634,10 +1907,12 @@ def main_run(args):
                 time.sleep(period)
             if bag.poll() is not None:
                 raise SystemExit('ros2 bag record exited; see %s' % (out / 'bag.log'))
-            rt.say('\nAUTO %s -> %s\n%s\nPS4: options = arm (R1 released) | HOLD R1 = drive | release R1 = brake | '
-                   'circle = KILL | triangle = readout. Laptop: q = finish (idle / killed / armed with R1 released); '
-                   'while armed any other key = KILL (q too with R1 held).'
-                   % ('ARMED (real actuation)' if real else 'DISARMED rehearsal', out, m.message))
+            rt.say('\nAUTO %s -> %s\n%s\nPS4: options = arm (R1 released) | %s | '
+                   'circle = KILL | triangle = readout. Laptop: q = finish (idle / killed / armed and not driving); '
+                   'while armed any other key = KILL (q too while driving).'
+                   % ('ARMED (real actuation)' if real else 'DISARMED rehearsal', out, m.message,
+                      'PRESS R1 = drive, PRESS R1 again = brake' if args.r1_mode == 'toggle'
+                      else 'HOLD R1 = drive | release R1 = brake'))
             last = None
             next_t = time.monotonic()
             clock = ClockWatch()                     # 14 Dec (F1): CLOCK_STEP events (no stop)
@@ -1671,7 +1946,22 @@ def main_run(args):
                 loc = None                       # 21 Dec (B1): the check for this options press (IDLE, R1 off, pad ok)
                 if loc_on and key == 'n' and m.state == 'IDLE' and not problem and not r1:
                     loc = node.loc.check(now)
-                hold, req = m.step(now, problem, r1, key, mux, ekf, loc)
+                rclear = False                   # 23 Dec auto-resume: only evaluated while waiting
+                if rcheck is not None and m.state == 'RESUME_WAIT':
+                    with node.lock:
+                        sc, sc_at, pl = node.rs_scan, node.rs_scan_at, node.rs_plan
+                    ros_ns = node.get_clock().now().nanoseconds
+                    rclear, rdet = rcheck.update(
+                        now, sc, None if sc_at is None else now - sc_at,
+                        None if pl is None else (pl[0], pl[1], pl[4]),
+                        0.0 if pl is None else (ros_ns - pl[2]) / 1e9, 0.0 if pl is None else now - pl[3])
+                    if rdet.get('why') != getattr(rcheck, 'last_why', None):
+                        rcheck.last_why = rdet.get('why')
+                        rt.say('[RESUME_WAIT] line ahead: %s%s' % (
+                            'CLEAR' if rdet.get('ok') else 'NOT CLEAR', ' (%s)' % rdet.get('why')))
+                elif rcheck is not None:
+                    rcheck.since = None
+                hold, req = m.step(now, problem, r1, key, mux, ekf, loc, rclear)
                 node.hold_pub.publish(Bool(data=bool(hold)))
                 if req:
                     node.req_pub.publish(String(data=req))
@@ -1744,6 +2034,12 @@ def main():
                     default=float(os.environ.get('SESSION_ARM_SCAN_CHECK_DEG', ARM_SCAN_CHECK_DEG)),
                     help='21 Dec: ... or turned more than this (default env SESSION_ARM_SCAN_CHECK_DEG or %.1f)'
                          % ARM_SCAN_CHECK_DEG)
+    ap.add_argument('--r1-mode', choices=R1_MODES, default=os.environ.get('SESSION_R1', 'toggle'),
+                    help='23 Dec: toggle (default; env SESSION_R1) = press R1 drive, press again brake; hold = deadman')
+    ap.add_argument('--auto-resume', type=int, choices=(0, 1),
+                    default=int(os.environ.get('SESSION_AUTO_RESUME', '0') or 0),
+                    help='23 Dec: 1 = drive on after a guard stop once the line ahead is clear (default 0 = off; env '
+                         'SESSION_AUTO_RESUME)')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
