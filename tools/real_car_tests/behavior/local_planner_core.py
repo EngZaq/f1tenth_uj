@@ -235,12 +235,25 @@ class PlanResult:
     n_free: int = 0       # feasible and collision-free
 
 
-def plan(path, s0, d0, last_offset, obs_s, obs_d, obs_r, p=PlannerParams(), slope0=0.0):
+def outside_room(s, d, d0, path, left, right, keep_out, tol=0.02):
+    """22 Dec: per candidate, does d(s) leave the free lane at ANY point of the candidate itself?
+    left / right = free room per path point (map_core.lane_room), keep_out = car half-width + wall margin.
+    The race line itself (d = 0) is always allowed, and so is an offset not larger than the car's own one now
+    (d0): the car must be able to come back from where it is. -> (N,) bool"""
+    ps, per = path.s, path.length if path.closed else None
+    q = s % path.length if path.closed else s
+    hi = np.maximum(np.maximum(np.interp(q, ps, left, period=per) - keep_out, 0.0), d0) + tol
+    lo = np.minimum(np.minimum(keep_out - np.interp(q, ps, right, period=per), 0.0), d0) - tol
+    return ((d > hi) | (d < lo)).any(axis=1)
+
+
+def plan(path, s0, d0, last_offset, obs_s, obs_d, obs_r, p=PlannerParams(), slope0=0.0, room=None):
     """F15b: one planning cycle. Candidates for every (shift length, offset) pair,
     feasibility (F12), obstacles on the track only (F13a), collision (F13b),
     cost (F14), select (F15a). Obstacles are given in Frenet (s, d) + radius.
     slope0 = the car's sideways slope dd/ds now (see frenet_slope), so a shift under way
-    continues instead of restarting flat each cycle."""
+    continues instead of restarting flat each cycle.
+    room = (left, right, keep_out) (22 Dec): walls checked point by point along each candidate; None = off."""
     from frenet_core import sd_to_xy
     obs_s = np.atleast_1d(np.asarray(obs_s, float))
     obs_d = np.atleast_1d(np.asarray(obs_d, float))
@@ -283,6 +296,11 @@ def plan(path, s0, d0, last_offset, obs_s, obs_d, obs_r, p=PlannerParams(), slop
         c = make_candidates(path, s0, d0, p.offsets, L, hold, p.ds, slope0=slope0)
         ok, _ = feasible(c, kmax, p.feas_margin, kright)
         hit, clr = collides(c, np.atleast_1d(ox), np.atleast_1d(oy), obs_r[keep], p.half_width, marg)
+        if room is not None:
+            # up to 0.4 m past the box (rear axle clear of it): there the car already steers back to the line,
+            # and that return is planned (and wall-checked) again every tick
+            m = np.ones(c["s"].size, bool) if far is None else (c["s"] - s0) <= max(far + 0.4, 1.0)
+            hit = hit | outside_room(c["s"][m], c["d"][:, m], d0, path, *room)
         cst = cost(c["offsets"], last_offset, clr, p.w_offset, p.w_change, p.w_clear) + p.w_length * L
         n_feas += int(ok.sum())
         n_free += int((ok & ~hit).sum())

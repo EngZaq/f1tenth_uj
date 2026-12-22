@@ -61,6 +61,7 @@ from frenet_core import _build, xy_to_sd  # noqa: E402  (vendored)
 from planner_driver_core import PlanDriver, PlanDriverParams  # noqa: E402  (vendored)
 from map_core import lane_room, load_map  # noqa: E402  (vendored)
 from motion_core import MovingParams  # noqa: E402  (vendored)
+from off_map_core import OffMapDetector, OffMapParams  # noqa: E402  (vendored)
 
 # Vendored from EngZaq/f1tenth_uj_sim behavior/ahmad tools/behavior/ (byte-identical; checked by the self-test here
 # and by f1tenth_uj_sim tests/behavior/test_car_contract.py). Change them there first, copy, update these lines.
@@ -69,14 +70,16 @@ BEHAVIOR_SOURCES = {
     'behavior_driver_core.py': '895abd362df2',
     'follow_core.py': '4af4ea0af463',
     'frenet_core.py': '2f279695f792',
-    'map_core.py': '3833ab61b11f',
-    'local_planner_core.py': '1f30514ad3b0',
+    'map_core.py': 'efef98223fef',
+    'local_planner_core.py': 'f1a754ac454e',
+    'off_map_core.py': 'deff8895778b',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': 'ba487b1b6c39',
+    'planner_driver_core.py': '84faf88ac277',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
 }
 SPEED_CEILING = 1.5      # = reactive_driver's ceiling (the FTG fallback refuses more); the mux cap is the real limit
+FINE_OFFSETS = tuple(round(0.05 * k, 2) for k in range(-12, 13))     # m, room_check 'path'
 RACE_CEILING = 3.0       # 22 Dec: speed_mps above 1.0 (up to 3.0) only with speed_profile + box speed + fallback stop
 FTG_MAX_MPS = 1.0        # 22 Dec: the FTG fallback never above this, whatever the race speed
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
@@ -104,6 +107,10 @@ DEFAULTS = dict(
     # speed back up at accel_up_mps2. Above 1.0 m/s it needs speed_profile, box_a_brake_mps2 > 0, fallback_action stop.
     speed_profile=False, a_lat_mps2=1.5, a_accel_mps2=0.5, a_brake_mps2=1.0,
     box_a_brake_mps2=0.0, box_d_res_m=1.0, accel_up_mps2=0.0,
+    # 22 Dec (opt-in, both need map_yaml): box_detector 'map' = a box is what the scan sees and the map does not
+    # (off_map_core; sees a box that stands at a wall), 'shape' = as before. room_check 'path' = wall room checked at
+    # the points of each candidate with 0.05 m offset steps, 'window' = as before (smallest room of the next 5 m).
+    box_detector='shape', box_wall_tol_m=0.15, room_check='window',
     # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
     # its steering-offset estimate, as in pure_pursuit_driver.
@@ -182,12 +189,17 @@ def validate(p):
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
     if q['controller'] not in ('pp', 'mpc'):                               # 22 Dec
         raise ValueError('controller must be pp or mpc, got %r' % (q['controller'],))
+    for k, allowed in (('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
+        if q[k] not in allowed:
+            raise ValueError('%s must be one of %s, got %r' % (k, allowed, q[k]))
+        if q[k] != allowed[0] and not q['map_yaml']:
+            raise ValueError('%s %s needs map_yaml' % (k, q[k]))
     if not isinstance(q['speed_profile'], bool):
         if str(q['speed_profile']).lower() in ('true', 'false'):
             q['speed_profile'] = str(q['speed_profile']).lower() == 'true'
         else:
             raise ValueError('speed_profile must be true or false, got %r' % (q['speed_profile'],))
-    for k, lo, hi in (('box_a_brake_mps2', 0.0, 4.0), ('box_d_res_m', 0.3, 3.0), ('accel_up_mps2', 0.0, 3.0),
+    for k, lo, hi in (('box_a_brake_mps2', 0.0, 4.0), ('box_wall_tol_m', 0.05, 0.30), ('box_d_res_m', 0.3, 3.0), ('accel_up_mps2', 0.0, 3.0),
                       ('a_lat_mps2', 0.1, 10.0), ('a_accel_mps2', 0.1, 5.0), ('a_brake_mps2', 0.1, 5.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
@@ -260,7 +272,10 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           kappa_left=f * math.tan(q['max_steer_left_rad']) / trk.L,
                           kappa_right=f * math.tan(q['max_steer_right_rad']) / trk.L, feas_margin=0.0,
                           room=None if grid is None else lane_room(grid, path), wall_map=grid,
-                          map_tol=q['map_tol_m'],
+                          map_tol=q['map_tol_m'], room_check=q['room_check'],
+                          offsets=FINE_OFFSETS if q['room_check'] == 'path' else None,
+                          off_map=OffMapDetector(grid, OffMapParams(wall_tol=q['box_wall_tol_m']))
+                          if q['box_detector'] == 'map' else None,
                           v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp))
@@ -411,6 +426,16 @@ def self_test():
     o = drive(_corridor(1.1), 80, std=lambda t: 0.5 if 0.5 <= t < 1.5 else 0.05, fallback_action='stop')
     assert o[-1]['state'] == 'FOLLOW' and o[-1]['used'] == 'planner' and o[-1]['speed'] > 0.1, o[-1]
     assert not any(r['used'] == 'ftg' for r in o), 'fallback_action stop let FTG drive (hand-back)'
+    # 22 Dec: the box options need the map; off_map_core sees a box that stands at a wall
+    import off_map_core
+    off_map_core.self_test()
+    assert q['box_detector'] == 'shape' and q['room_check'] == 'window', 'new box options off by default'
+    for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x')):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % (bad,))
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)

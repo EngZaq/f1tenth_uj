@@ -112,3 +112,10 @@ def room_ahead(path, left, right, s0, length):
     if not m.any():
         m = np.argmin(np.abs(rel)) == np.arange(rel.size)
     return float(left[m].min()), float(right[m].min())
+
+
+def room_max(path, left, right, s0, length):
+    """largest left / right room over the path from s0 to s0 + length (22 Dec, room_check 'path': it only picks which
+    offsets are worth trying; local_planner_core.outside_room then checks every candidate point by point)"""
+    neg_l, neg_r = room_ahead(path, -np.asarray(left), -np.asarray(right), s0, length)
+    return -neg_l, -neg_r
