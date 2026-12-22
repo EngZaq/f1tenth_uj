@@ -43,6 +43,7 @@ import hashlib
 import json
 import math
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -235,6 +236,14 @@ def moving_params(q):
                         time_gap=max(q['moving_time_gap_s'], 1e-6), clear_s=q['moving_clear_s'])
 
 
+class NoFtg:
+    """stands in for Follow-the-Gap when fallback_action is stop (BehaviorDriver replaces its command by speed 0)"""
+    latch = None
+
+    def decide(self, scan, now, mux_mode=None, mux_fresh=True):
+        return dict(speed=0.0, steer=0.0, latch=None, stop=None, selection='OFF')
+
+
 def build(q, path_x, path_y, closed=True, wheelbase=None):
     """Parameters + path -> BehaviorDriver (planner with this repo's Tracker and guard selection, FTG = this repo's
     reactive_driver in mode ftg, the FSM, the moving layer when moving is on)."""
@@ -255,7 +264,8 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp))
-    ftg = rd.Driver(ftg_dict(q))
+    # 22 Dec: with fallback_action stop FTG's command is never used, so it is not computed (~40 % of the tick)
+    ftg = NoFtg() if q['fallback_action'] == 'stop' else rd.Driver(ftg_dict(q))
     lim = PoseLimits(q['max_xy_std_m'], q['max_yaw_std_deg'], q['max_amcl_age_s'], q['max_pose_age_s'])
     return BehaviorDriver(planner, ftg, BehaviorDriverParams(blocked_action=q['blocked_action'],
                                                              scan_timeout=q['scan_ttl_s'], pose=lim,
@@ -629,6 +639,7 @@ def main_node():
     from nav_msgs.msg import Odometry
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.duration import Duration
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.node import Node
     from rclpy.time import Time
@@ -667,7 +678,16 @@ def main_node():
             # 21 Dec S1: TF on its own thread. With the TF callbacks on the node's own executor, slow ticks (planner
             # + FTG beside AMCL and MPC; the S1 shadow ran without nice) left the TF buffer behind: odom->base_link up
             # to 3.4 s old in the node while the bag shows it at 30 Hz, 11 ms late (PP's pose age p95 0.037 s).
-            self.tfl = TransformListener(self.tfb, self, spin_thread=True)
+            # 22 Dec S1 (FOLLOW 50 %, pose age up to 2.0 s): spin_thread=True on THIS node does nothing. rclpy.spin(node)
+            # moves the whole node to the main executor (Node.executor setter -> remove_node on the TF thread's one),
+            # so /tf was still read one message per loop: loop > 33 ms -> a backlog up to its queue, 100 messages =
+            # 3.3 s. TF now has its own node + executor; use_global_arguments=False keeps -r __node off it.
+            self.tf_node = Node('behavior_driver_tf', use_global_arguments=False, start_parameter_services=False,
+                                enable_rosout=False)
+            self.tfl = TransformListener(self.tfb, self.tf_node, spin_thread=False)
+            self.tf_exec = SingleThreadedExecutor()
+            self.tf_exec.add_node(self.tf_node)
+            threading.Thread(target=self.spin_tf, daemon=True).start()
             self.C, self.amcl_stamp, self.std = None, None, (None, None)
             self.amcl_pending, self.amcl_age_of = None, AmclAge()
             self.tick_at = None
@@ -679,9 +699,9 @@ def main_node():
             amcl_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                   reliability=ReliabilityPolicy.RELIABLE)       # = pure_pursuit_driver (latched pose)
             self.create_subscription(PoseWithCovarianceStamped, q['amcl_pose_topic'], self.on_amcl, amcl_qos)
-            self.create_subscription(Odometry, q['speed_topic'], self.on_speed, 20)
-            self.create_subscription(String, '/control/status', self.on_status, 10)
-            self.create_subscription(LaserScan, q['scan_topic'], self.on_scan, 10)
+            self.create_subscription(Odometry, q['speed_topic'], self.on_speed, 1)      # 22 Dec: newest only, no backlog
+            self.create_subscription(String, '/control/status', self.on_status, 1)
+            self.create_subscription(LaserScan, q['scan_topic'], self.on_scan, 1)
             self.wz, self.wz_at, self.wz_sum, self.wz_n = None, None, 0.0, 0
             if q['controller'] == 'mpc' and q['yaw_rate_topic'] != q['speed_topic']:   # 22 Dec: gyro for the MPC
                 from sensor_msgs.msg import Imu
@@ -703,6 +723,12 @@ def main_node():
                     ('ON (corridor +-%.2f m, gap %.2f m + %.1f s x v, go %.1f s after clear)' % (
                         q['moving_corridor_half_m'], q['moving_gap_min_m'], q['moving_time_gap_s'],
                         q['moving_clear_s'])) if q['moving'] else 'OFF'))
+
+        def spin_tf(self):
+            try:
+                self.tf_exec.spin()
+            except ExternalShutdownException:
+                pass
 
         def odom_at(self, stamp):
             q = self.q
@@ -829,6 +855,7 @@ def main_node():
     except KeyboardInterrupt:
         pass
     finally:
+        node.tf_exec.shutdown(timeout_sec=1.0)
         node.destroy_node()
         rclpy.try_shutdown()
 
