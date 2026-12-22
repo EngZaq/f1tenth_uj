@@ -13,15 +13,20 @@
 #   LiDAR to the wall 1.83-1.91 m, RF2O 1.94-2.01, EKF 1.83-1.84, wheels 0.76-0.77, tape ~0.9 m; 2.5 m/s 12 Dec
 #   121109 RF2O 1.28-1.47. These rows are shorter than those distances above 1.0 m/s (22 Dec: 3.0 now 1.50).
 # Fixed mode (SESSION_GUARD_LENGTH=fixed): 0.80 / 0.80 / 1.425 / 1.259 / 1.820 / 2.495 m at 0.5 / 1.0 / 1.5 / 2.0 / 2.5 / 3.0 m/s.
+# 23 Dec (Moatasem): 15 A rows 1.5 / 2.0 / 2.5 / 3.0 -> 0.75 / 1.10 / 1.60 / 2.30 m. 22 Dec GA-4 (20261222_144509)
+#   guard stop at 2.96 m/s: brake -> rest LiDAR (front wall 3.59 -> 2.00 m) 1.6 m, EKF 1.9 m, AMCL 2.0 m (17 Dec 3.0:
+#   1.83-2.01 m); 2.83 m/s 1.66 m, 2.06 m/s 1.27 m (AMCL); about 2.1 m/s^2 + 0.1 s -> 3.0: 2.3, 2.5: 1.6, 2.0: 1.1,
+#   1.5: 0.69 -> 0.75 (the bends of the 3.0 race run at 1.3-1.5 m/s). Same day: session.sh guard path default plan
+#   (the race line), so the longer rows do not reach the walls in the bends.
 length_is_total: true
 rows:
   - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 0.85, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 1.10, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
-  - {current_a: 15, speed_mps: 3.0, length_m: 1.50, source: "Moatasem 22 Dec: 21 Dec walk-in at 3.0 m/s needed ~1.25 m trigger->rest (car passed the person by ~0.2 m at 1.00 m); 1.50 = that + 0.25 m"}
+  - {current_a: 15, speed_mps: 1.5, length_m: 0.75, source: "Moatasem 23 Dec: ~2.1 m/s^2 + 0.1 s = 0.69 m (bend speed of the 3.0 race)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 1.10, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 1.60, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 2.30, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
 d_brake_rows:
   - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
   - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}

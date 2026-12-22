@@ -41,7 +41,7 @@ pose. The stop checks (XTE, heading, ages) stay on the measured pose.
 Debug: /pure_pursuit/status (JSON), /pure_pursuit/lookahead (PointStamped), /pure_pursuit/xte (Float32),
 /pure_pursuit/lookahead_m (Float32), /pure_pursuit/target_speed (Float32), /pure_pursuit/path (nav_msgs/Path, latched).
 17 Dec (P3): /pure_pursuit/plan (nav_msgs/Path, frame base_link, stamped with the pose time = the odometry / map TF
-stamp used): the path from the closest point forward 3.0 m every 0.05 m (61 points), every tick with a pose; the mux
+stamp used): the path from the closest point forward 3.5 m (23 Dec; was 3.0) every 0.05 m (71 points), every tick with a pose; the mux
 uses it with guard_path_source:=plan. 17 Dec (P): the C++ port is f1tenth_pure_pursuit_cpp pure_pursuit_driver (same
 node name, parameters, topics; status key impl = cpp / python); this file stays the default and the fallback.
 
@@ -262,7 +262,7 @@ def speed_profile(path, v_max, a_lat, a_accel, a_brake):
     return v, dict(lap_time_s=round(lap, 2), v_min=round(float(v.min()), 3), v_max=round(float(v.max()), 3))
 
 
-PLAN_LENGTH_M = 3.0      # 17 Dec (P3): /pure_pursuit/plan = the path from the closest point forward this far,
+PLAN_LENGTH_M = 3.5      # 23 Dec: 3.5 (was 3.0: the 3.0 m/s guard row is 2.3 m + the mux's v x age shift); 17 Dec (P3): /pure_pursuit/plan = the path from the closest point forward this far,
 PLAN_SPACING_M = 0.05    # every this many metres, in base_link (the mux's guard_path_source plan)
 
 
@@ -1216,17 +1216,17 @@ def self_test():
     # 6 Dec: supervisor fields (auto_supervisor --driver pure_pursuit)
     assert supervisor_fields(validate({})) == dict(mode='pure_pursuit', speed_param=0.3, limits=[0.349, -0.315])
     assert supervisor_fields(validate(dict(speed_profile=True, v_max_mps=1.5)))['speed_param'] == 1.5
-    # 17 Dec P3: the plan = 61 points from the closest point forward 3.0 m every 0.05 m in base_link; wraps
+    # 17 Dec P3 (23 Dec: 3.5 m, 71 points): the plan from the closest point forward every 0.05 m in base_link; wraps
     ov = oval_path(2.0, 1.0)
     k0 = 10
     pose0 = (float(ov['x'][k0]), float(ov['y'][k0]) + 0.1, float(ov['yaw'][k0]) + 0.05)
     px_, py_ = plan_points(ov, k0, pose0)
-    assert len(px_) == 61 and abs(px_[0] - (math.cos(pose0[2]) * 0.0 + math.sin(pose0[2]) * -0.1)) < 1e-9
+    assert len(px_) == 71 and abs(px_[0] - (math.cos(pose0[2]) * 0.0 + math.sin(pose0[2]) * -0.1)) < 1e-9
     arc = np.sum(np.hypot(np.diff(px_), np.diff(py_)))
-    assert abs(arc - 3.0) < 0.02, arc                                      # chords of a 3.0 m arc
+    assert abs(arc - 3.5) < 0.02, arc                                      # chords of a 3.5 m arc
     pw, _ = plan_points(ov, ov['n'] - 3, pose0)                            # wraps past the end of the CSV
-    assert len(pw) == 61 and np.all(np.isfinite(pw))
-    print('PASS: pure_pursuit_driver 17 Dec P3: /pure_pursuit/plan = 61 points, closest point forward 3.0 m every '
+    assert len(pw) == 71 and np.all(np.isfinite(pw))
+    print('PASS: pure_pursuit_driver 17 Dec P3: /pure_pursuit/plan = 71 points, closest point forward 3.5 m every '
           '0.05 m (chord sum %.3f m), base_link of the pose, wraps at the CSV end.' % arc)
     print('PASS: pure_pursuit_driver: parameters checked; AMCL x odometry composition exact; speed profile '
           '(sqrt(a_lat/|k|), accel + brake passes); straight and R 1.5 m circle at 0.3/0.7/1.0 m/s XTE RMS <= 0.08, '

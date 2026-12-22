@@ -55,7 +55,7 @@ LENGTH_MIN_M = 0.20
 START_SPEED_MPS = 0.5        # G3: re-arm / start / standstill length
 ITTC_THRESHOLDS = (0.3, 0.5, 0.8)
 ITTC_EPS = 1e-3
-PLAN_LENGTH_M = 3.0          # P3 plan: closest point forward 3.0 m, 0.05 m spacing
+PLAN_LENGTH_M = 3.5          # P3 plan: closest point forward 3.5 m (23 Dec; was 3.0), 0.05 m spacing
 PLAN_SPACING_M = 0.05
 EPISODE_GAP_S = 0.3          # stop decisions closer than this = one episode
 MOVING_MPS = 0.1
