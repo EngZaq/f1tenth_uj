@@ -52,6 +52,8 @@ def main():
     ap.add_argument('run')
     ap.add_argument('--gate', choices=('s1', 'lap', 'box'), default='lap')
     ap.add_argument('--v', type=float, default=None, help='race speed of the run (lap/box: top speed shown against it)')
+    ap.add_argument('--want', choices=('around', 'stop'), default=None,
+                    help='box gate: the car must go around the box / must stop before it (default: either)')
     a = ap.parse_args()
     topic, files, S = rows(a.run)
     mv = [d for d in S if (d.get('v_meas') or 0) > 0.3]
@@ -90,6 +92,12 @@ def main():
             if st and (not order or order[-1] != st):
                 order.append(st)
         print('state order: %s' % ' -> '.join(order[:12]))
+        went_around = any(order[i:i + 3] == ['AVOID', 'RETURN', 'FOLLOW'] for i in range(len(order)))   # 23 Dec: anywhere
+        i_box = next((i for i, d in enumerate(S) if (d.get('n_boxes') or 0) > 0 and (d.get('v_meas') or 0) > 0.1), None)
+        # stopped = standing with a STOP state after the car had been driving with a box in view (23 Dec: a STOP
+        # anywhere in the bag, e.g. before arming, counted before)
+        stopped = i_box is not None and any(d.get('state') == 'STOP' and abs(d.get('v_meas') or 0) < 0.05
+                                            for d in S[i_box:])
         if seen:
             first = seen[0]
             near = [d for d in seen if d['box_gap_m'] <= 1.0]
@@ -98,14 +106,16 @@ def main():
             print('box first seen at %.2f m (speed then %.2f m/s); speed at 1 m from it %s m/s; lowest cap %.2f m/s' % (
                 first['box_gap_m'], first.get('v_meas') or 0, '%.2f' % v_at_1 if v_at_1 is not None else '-',
                 min(d.get('box_cap_mps') or 9 for d in seen)))
-            went_around = 'AVOID' in order and order[-1] == 'FOLLOW' and 'RETURN' in order
-            stopped = any(d.get('state') == 'STOP' for d in S)
             print('went around: %s; stopped before the box: %s' % (went_around, stopped))
             checks += [('box seen', True), ('slowed to <= 1.0 m/s within 1 m of the box',
-                                             v_at_1 is not None and v_at_1 <= 1.0 + 1e-6),
-                       ('went around and back to FOLLOW, or stopped', went_around or stopped)]
+                                             v_at_1 <= 1.0 + 1e-6 if v_at_1 is not None else stopped)]
         else:
-            checks.append(('box seen (box_gap_m in the status)', False))
+            # 23 Dec: without --profile there is no box_gap_m; n_boxes says whether the planner had a box
+            print('no box_gap_m in the status (run without --profile); went around: %s; stopped before the box: %s' % (
+                went_around, stopped))
+            checks.append(('box seen (n_boxes while moving)', i_box is not None))
+        checks.append({'around': ('went around and back to FOLLOW', went_around), 'stop': ('stopped before the box', stopped),
+                       None: ('went around and back to FOLLOW, or stopped', went_around or stopped)}[a.want])
     print()
     for name, ok in checks:
         print('%s  %s' % ('PASS' if ok else 'FAIL', name))

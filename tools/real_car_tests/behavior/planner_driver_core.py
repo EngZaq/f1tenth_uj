@@ -13,7 +13,7 @@ BLOCKED (no free candidate) and DEAD_END latch speed 0 until the mux leaves AUTO
 
 The team code (Tracker, make_path, select) is passed in, so this file does not import the car repo.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import sys
 from pathlib import Path
@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from follow_core import EMPTY_MEMORY, confirm_obstacles, remember_obstacles, speed_command, stitch_start  # noqa: E402
 from frenet_core import xy_to_sd  # noqa: E402
 from local_planner_core import PlannerParams, frenet_slope, plan  # noqa: E402
+from swerve_core import line_curvature, swerve  # noqa: E402
 from obstacle_detector_core import DetectorParams, detect  # noqa: E402
 from map_core import on_map_wall, room_ahead, room_max  # noqa: E402
 
@@ -58,6 +59,13 @@ class PlanDriverParams:
     room_check: str = 'window'      # 22 Dec: 'window' = the smallest room of the next room_ahead_m limits every
                                     # offset; 'path' = each candidate is checked against the room at its own points
     offsets: tuple = None           # 22 Dec: sideways offsets to try (m); None = PlannerParams' 0.15 m steps
+    blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
+                                    # at a gap that is just too small: X3b, 22 Dec)
+    # 23 Dec (opt-in): a box in the MIDDLE of the line
+    wall_dist: object = None        # swerve_core.WallDist: walls exact in corners (swerve)
+    swerve: bool = False            # a box ON the line: swerve_core's search instead of plan()
+    swerve_margin_min: float = 0.10 # m to a box, enough to FINISH a swerve that started with `margin`
+    swerve_ld: float = 0.0          # m, lookahead at 0.5 m/s while swerving (0 = the tracker's own)
     wall_map: object = None         # map_core.OccGrid; None = no map filter
     off_map: object = None          # 22 Dec: off_map_core.OffMapDetector; None = obstacle_detector_core + map filter
     map_tol: float = 0.10           # m, a box within its radius + map_tol of a map wall is that wall
@@ -119,6 +127,8 @@ class PlanDriver:
         self.mem = EMPTY_MEMORY
         self.prev_plan = (np.zeros(0), np.zeros(0))
         self.last_offset = 0.0
+        self.swerving = False
+        self.kappa = line_curvature(path) if p.swerve else None
         self.latch = None
         self.n_on_wall = 0            # boxes dropped by the map filter in the last scan
         self.last_dets = np.zeros((0, 2))   # 16 Dec: this scan's boxes (map frame, after the map filter) for the tracker
@@ -127,6 +137,7 @@ class PlanDriver:
         self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
         self.mpc_offset_max = 0.0
         self.box_info = {}
+        self.was_blocked = False            # 23 Dec: after BLOCKED a path needs blocked_extra more room to drive on
 
     # -------------------------------------------------------------- boxes
     def update_boxes(self, scan, pose_at_scan, now):
@@ -153,7 +164,29 @@ class PlanDriver:
         if self.mem[0].size == 0:
             return np.zeros(0), np.zeros(0), np.zeros(0)
         s, d = xy_to_sd(self.path, self.mem[0], self.mem[1])
-        return np.atleast_1d(s), np.atleast_1d(d), self.mem[2]
+        s, d, r = np.atleast_1d(s), np.atleast_1d(d), self.mem[2]
+        if self.p.off_map is not None and self.p.room is not None:
+            # 23 Dec: a person or a thing behind the wall is off the map too, but not in the lane
+            L = self.path.length
+            q, per = (s % L, L) if self.path.closed else (s, None)
+            left, right = (np.interp(q, self.path.s, w, period=per) for w in self.p.room)
+            lane = np.where(d >= 0, d - r < left, -d - r < right)
+            s, d, r = s[lane], d[lane], r[lane]
+        return s, d, r
+
+    # -------------------------------------------------------------- 23 Dec: a box on the line
+    swerve_why = None
+
+    def need_swerve(self, s0, d0, os_, od, orr, pp):
+        """a box in the way on the line within the horizon, or a swerve not finished yet"""
+        if self.swerving and self.prev_plan[0].size and (abs(d0) > 0.05 or np.abs(self.prev_plan[1][:20]).max() > 0.05):
+            return True
+        if not np.size(os_):
+            return False
+        rel = np.asarray(os_, float) - s0
+        if self.path.closed:
+            rel = (rel + self.path.length / 2) % self.path.length - self.path.length / 2
+        return bool(((rel > 0) & (rel < pp.horizon) & (np.abs(od) - orr < pp.half_width + pp.margin)).any())
 
     # -------------------------------------------------------------- tick
     def step(self, scan, pose_at_scan, pose, v_meas, now, mux_mode='AUTO_ACTIVE', mux_fresh=True,
@@ -180,9 +213,29 @@ class PlanDriver:
             rk = dict(room=(p.room[0], p.room[1], p.half_width + p.wall_margin))
         else:
             pp = planner_params(p, *room_ahead(self.path, p.room[0], p.room[1], s0, p.room_ahead_m))
-        res = plan(self.path, s0, d_start, self.last_offset, os_, od, orr, pp, slope0=slope, **rk)
+        if self.was_blocked and p.blocked_extra > 0:
+            pp = replace(pp, margin=pp.margin + p.blocked_extra)
+        res = None
+        if p.swerve and p.room is not None and self.need_swerve(s0, d0, os_, od, orr, pp):
+            prev = self.prev_plan if self.swerving else None
+            keep = p.half_width + p.wall_margin
+            # a swerve under way (or a stop beside the box) may be finished with a smaller margin to the box
+            m_min = p.swerve_margin_min if (self.swerving or self.was_blocked) else None
+            for a, b in [(d_start, slope)] + ([(d0, slope_car)] if stitched else []):
+                res, self.swerve_why = swerve(self.path, self.kappa, s0, a, b, os_, od, orr, pp.half_width, pp.margin,
+                                              p.room, keep, pp.kappa_max_left, pp.kappa_max_right, p.wall_dist,
+                                              prev, margin_min=m_min)
+                if res.index >= 0:
+                    break
+            self.swerving = True
+            stitched = False
+        else:
+            self.swerving = False
+        if res is None:
+            res = plan(self.path, s0, d_start, self.last_offset, os_, od, orr, pp, slope0=slope, **rk)
         if res.index < 0 and stitched:
             res = plan(self.path, s0, d0, self.last_offset, os_, od, orr, pp, slope0=slope_car, **rk)
+        self.was_blocked = res.index < 0
         if res.index < 0:
             self.prev_plan = (np.zeros(0), np.zeros(0))
             if active and self.latch is None and p.latch_blocked:
@@ -202,9 +255,15 @@ class PlanDriver:
         self.tracker.idx = None
         if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
             self.tracker.mpc.ln = self.mpc_reference(res.s, res.d, v_cmd, v_meas)
+        tp = self.tracker.p
+        if p.swerve_ld > 0 and self.swerving and v_meas is not None and v_meas < 1.0:
+            # 23 Dec: a shorter lookahead cuts the corner of a short swerve less (box corner side)
+            self.tracker.p = type(tp)(**{**vars(tp), 'lookahead_min_m': min(tp.lookahead_min_m, p.swerve_ld),
+                                         'lookahead_base_m': max(0.05, p.swerve_ld - 0.5 * tp.lookahead_gain_s)})
         out = self.tracker.step(pose, v_meas, now, pose_age=pose_age, std_xy=std_xy, std_yaw_deg=std_yaw_deg,
                                 mux_mode=mux_mode, mux_fresh=mux_fresh,
                                 **({} if yaw_rate is None else dict(yaw_rate=yaw_rate)))
+        self.tracker.p = tp
         state = 'AVOID' if avoiding else 'FOLLOW'
         if not out['publish']:
             return dict(stop, publish=False, state='STOP', reason=out['reason'], s=s0, d=d0)

@@ -28,6 +28,10 @@ class OffMapParams:
     min_size: float = 0.08      # m
     chunk_m: float = 0.35       # m
     max_bearing: float = math.radians(100.0)
+    align: bool = False         # 23 Dec: first fit the scan to the map's walls (below), then look for boxes
+    align_reach: float = 0.30   # m, only points this near a wall take part (a box does not pull the fit)
+    align_max_m: float = 0.15   # m and rad: a larger correction is not believed, the given pose is used
+    align_max_rad: float = math.radians(4.0)
 
 
 def grow(occ, cells):
@@ -43,11 +47,65 @@ def grow(occ, cells):
     return out
 
 
+def wall_distance(grid, reach):
+    """distance (m) from every cell to the nearest occupied cell, capped at reach"""
+    n = int(math.ceil(reach / grid.res))
+    occ, (R, C) = grid.occ, grid.occ.shape
+    D = np.full(occ.shape, float(reach))
+    for i in range(-n, n + 1):
+        for j in range(-n, n + 1):
+            d = math.hypot(i, j) * grid.res
+            if d < reach:
+                a = D[max(i, 0):R + min(i, 0), max(j, 0):C + min(j, 0)]
+                a[occ[max(-i, 0):R + min(-i, 0), max(-j, 0):C + min(-j, 0)] & (a > d)] = d
+    return D
+
+
 class OffMapDetector:
     def __init__(self, grid, p=None):
         self.p = p or OffMapParams()
         self.wall = type(grid)(grow(grid.occ, self.p.wall_tol / grid.res), grid.res, grid.ox, grid.oy)
         self.n_wall_points = 0
+        self.fix = (0.0, 0.0, 0.0)          # last correction (m, m, rad)
+        if self.p.align:
+            self.dist = wall_distance(grid, self.p.align_reach + 0.10)
+            self.gy, self.gx = np.gradient(self.dist, grid.res)
+
+    def align(self, r, a, pose, lidar_x, iters=4):
+        """small pose correction that puts the wall points on the map's walls (damped least squares on the distance to
+        the nearest wall). 22 Dec bags: AMCL is about 5 cm / 0.8 deg off, enough to make walls look like boxes."""
+        p, g = self.p, self.wall
+        k = np.arange(0, r.size, max(1, r.size // 240))
+        r, a = r[k], a[k]                                          # a = angle in the car frame
+        bx, by = lidar_x + r * np.cos(a), r * np.sin(a)
+        x, y, th = pose
+        W = np.diag([1 / 0.06 ** 2, 1 / 0.06 ** 2, 1 / 0.02 ** 2]) * 0.03 ** 2      # pose sigma / range sigma
+        d = np.zeros(3)
+        for _ in range(iters):
+            c, s = math.cos(th + d[2]), math.sin(th + d[2])
+            rx, ry = c * bx - s * by, s * bx + c * by
+            u = (x + d[0] + rx - g.ox) / g.res - 0.5
+            v = (y + d[1] + ry - g.oy) / g.res - 0.5
+            i, j = np.floor(v).astype(int), np.floor(u).astype(int)
+            ok = (i >= 0) & (j >= 0) & (i < self.dist.shape[0] - 1) & (j < self.dist.shape[1] - 1)
+            i, j, fv, fu = i[ok], j[ok], (v - np.floor(v))[ok], (u - np.floor(u))[ok]
+            w = ((1 - fv) * (1 - fu), (1 - fv) * fu, fv * (1 - fu), fv * fu)
+            at = lambda M: w[0] * M[i, j] + w[1] * M[i, j + 1] + w[2] * M[i + 1, j] + w[3] * M[i + 1, j + 1]
+            e = at(self.dist)
+            near = e < p.align_reach
+            if near.sum() < 60:
+                return pose
+            gx, gy, e = at(self.gx)[near], at(self.gy)[near], e[near]
+            J = np.stack([gx, gy, -gx * ry[ok][near] + gy * rx[ok][near]], axis=1)
+            h = 1.0 / np.maximum(1.0, e / 0.08)                    # Huber: far points count less
+            step = np.linalg.solve((J * h[:, None]).T @ J + near.sum() / 60.0 * W,
+                                   -(J * h[:, None]).T @ e - near.sum() / 60.0 * W @ d)
+            d = d + np.clip(step, -0.08, 0.08)
+        if math.hypot(d[0], d[1]) > p.align_max_m or abs(d[2]) > p.align_max_rad:
+            self.fix = (0.0, 0.0, 0.0)
+            return pose
+        self.fix = tuple(d)
+        return x + d[0], y + d[1], th + d[2]
 
     def __call__(self, scan, pose, lidar_x):
         """-> (x, y, r) arrays in the map frame; pose = rear axle (x, y, yaw) at the scan stamp"""
@@ -58,7 +116,10 @@ class OffMapDetector:
         with np.errstate(invalid='ignore'):
             ok = np.isfinite(r) & (r >= scan.range_min) & (r <= min(p.max_range, scan.range_max)) & \
                 (np.abs(a) <= p.max_bearing)
-        r, a = r[ok], a[ok] + pose[2]
+        r, a = r[ok], a[ok]
+        if p.align and r.size > 100:
+            pose = self.align(r, a, pose, lidar_x)
+        a = a + pose[2]
         lx, ly = pose[0] + lidar_x * math.cos(pose[2]), pose[1] + lidar_x * math.sin(pose[2])
         x, y = lx + r * np.cos(a), ly + r * np.sin(a)
         wall = self.wall.occupied(x, y)
@@ -116,7 +177,13 @@ def self_test():
     x, y, r = det(scan((3.5, 3.8, 0.2, 2.2)), pose, 0.215)      # across the whole lane
     gaps = np.sort(np.concatenate([y - r, y + r]))
     assert x.size >= 3 and gaps[0] < 0.45 and gaps[-1] > 1.95, (x, y, r)
-    print('PASS off_map_core: empty lane 0 boxes (also 8 cm pose error), box touching a wall seen, box across the lane covered')
+    bad = (pose[0], pose[1] + 0.07, math.radians(1.8))        # 7 cm + 1.8 deg off (22 Dec p95: 6 cm, 1.8 deg)
+    da = OffMapDetector(g, OffMapParams(align=True))
+    assert det(scan(None), bad, 0.215)[0].size > 0 and da(scan(None), bad, 0.215)[0].size == 0, 'align: walls stay walls'
+    assert -0.11 < da.fix[1] < -0.03 and -math.radians(2.5) < da.fix[2] < -math.radians(0.7), da.fix   # damped: part of it
+    x, y, r = da(scan((3.5, 3.8, 0.2, 0.8)), bad, 0.215)
+    assert x.size >= 1 and (y + r).max() > 0.75, 'align: the box at the wall is still seen'
+    print('PASS off_map_core: align: walls stay walls at a 7 cm + 1.8 deg pose error, empty lane 0 boxes (also 8 cm pose error), box touching a wall seen, box across the lane covered')
 
 
 if __name__ == '__main__':
