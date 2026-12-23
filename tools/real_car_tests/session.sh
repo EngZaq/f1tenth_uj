@@ -251,6 +251,8 @@ check_switches() {   # -> refuse (exit 2) on a value outside the allowed set
     case "${SESSION_PP_ARGS:-}" in *controller:=mpc*) [ "$SESSION_PP_IMPL" = python ] || die "controller:=mpc / mpc_shadow needs SESSION_PP_IMPL=python (the C++ port has no MPC)" ;; esac
     # 21 Dec: the reactive box speed (box_speed:=shadow / on) lives only in the Python driver too
     case "${SESSION_PP_ARGS:-}" in *box_speed:=*) [ "$SESSION_PP_IMPL" = python ] || die "box_speed needs SESSION_PP_IMPL=python (the C++ port has no box speed)" ;; esac
+    # 23 Dec: the fuzzy speed supervisor (fuzzy_speed:=shadow / on, AI project) lives only in the Python driver too
+    case "${SESSION_PP_ARGS:-}" in *fuzzy_speed:=*) [ "$SESSION_PP_IMPL" = python ] || die "fuzzy_speed needs SESSION_PP_IMPL=python (the C++ port has no fuzzy speed)" ;; esac
     case "$SESSION_JOY_COALESCE_MS" in ''|*[!0-9]*) die "SESSION_JOY_COALESCE_MS must be an integer 1..20 ms, got '$SESSION_JOY_COALESCE_MS'" ;; esac
     [ "$SESSION_JOY_COALESCE_MS" -ge 1 ] && [ "$SESSION_JOY_COALESCE_MS" -le 20 ] || die "SESSION_JOY_COALESCE_MS must be 1..20 ms (autorepeat 50 Hz = 20 ms), got '$SESSION_JOY_COALESCE_MS'"
 }

@@ -200,6 +200,8 @@ def validate(p):
     if not (math.isfinite(gr) and (gr == 0.0 or 0.8 <= gr <= 1.4)):
         raise ValueError('mpc_steer_gain_right %r: 0 (= mpc_steer_gain) or within [0.8, 1.4]' % (q['mpc_steer_gain_right'],))
     q['mpc_steer_gain_right'] = gr
+    if q['fuzzy_speed'] is True or q['fuzzy_speed'] is False:             # 23 Dec: -p fuzzy_speed:=on arrives as a bool
+        q['fuzzy_speed'] = 'on' if q['fuzzy_speed'] else 'off'
     if q['fuzzy_speed'] not in ('off', 'shadow', 'on'):                    # 23 Dec
         raise ValueError('fuzzy_speed %r: off, shadow or on' % (q['fuzzy_speed'],))
     q['box'] = box_params(q)                                               # 21 Dec
@@ -1146,7 +1148,9 @@ def self_test_23dec_fuzzy(wheelbase):
     fixed a_lat 2.5's, lap faster than fixed a_lat 2.0's, never above v_max_mps."""
     import steer_nn
     assert validate({}).fuzzy_speed == 'off' and Tracker(oval_path(4.0, 1.5), {}, wheelbase).fuzzy is None
-    for bad in ('maybe', True, 1):
+    # ROS parses -p fuzzy_speed:=on / off as YAML booleans
+    assert validate(dict(fuzzy_speed=True)).fuzzy_speed == 'on' and validate(dict(fuzzy_speed=False)).fuzzy_speed == 'off'
+    for bad in ('maybe', 'ON', 1):
         try:
             validate(dict(fuzzy_speed=bad))
             raise AssertionError('fuzzy_speed %r accepted' % (bad,))
@@ -1468,7 +1472,8 @@ def main_node():
             super().__init__('pure_pursuit_driver')
             vals = {}
             for k, v in DEFAULTS.items():
-                if isinstance(v, float):
+                # 23 Dec: ROS reads -p fuzzy_speed:=on / off as a YAML bool; validate() turns it into 'on' / 'off'
+                if isinstance(v, float) or k == 'fuzzy_speed':
                     self.declare_parameter(k, v, ParameterDescriptor(dynamic_typing=True))
                 else:
                     self.declare_parameter(k, v)
