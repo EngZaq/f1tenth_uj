@@ -58,6 +58,7 @@ import reactive_driver as rd  # noqa: E402
 from behavior_driver_core import BehaviorDriver, BehaviorDriverParams, PoseLimits  # noqa: E402  (vendored)
 from behavior_driver_core import pose_ok as pose_ok_fn  # noqa: E402  (vendored)
 from frenet_core import _build, xy_to_sd  # noqa: E402  (vendored)
+from swerve_core import WallDist  # noqa: E402  (vendored)
 from planner_driver_core import PlanDriver, PlanDriverParams  # noqa: E402  (vendored)
 from map_core import lane_room, load_map  # noqa: E402  (vendored)
 from guard_lite import guard_lite  # noqa: E402
@@ -75,7 +76,8 @@ BEHAVIOR_SOURCES = {
     'local_planner_core.py': 'af0fdb26ef47',
     'off_map_core.py': 'eb1cbaa50edb',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': 'cfd85d18081d',
+    'planner_driver_core.py': '66e0dc2cddd3',
+    'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
 }
@@ -115,6 +117,7 @@ DEFAULTS = dict(
     # the points of each candidate with 0.05 m offset steps, 'window' = as before (smallest room of the next 5 m).
     box_detector='shape', box_wall_tol_m=0.15, room_check='window',
     box_align=False,          # 23 Dec: fit each scan to the map's walls before looking for boxes (box_detector map)
+    box_on_line='stop',       # 23 Dec: 'around' = a box in the MIDDLE of the line is passed too (swerve_core)
     blocked_extra_m=0.0,      # 23 Dec: 0.05 = no stop-and-go at a gap that is just too small
     # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
@@ -198,11 +201,13 @@ def validate(p):
         if str(q['box_align']).lower() not in ('true', 'false'):
             raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
         q['box_align'] = str(q['box_align']).lower() == 'true'
-    for k, allowed in (('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
+    for k, allowed in (('box_on_line', ('stop', 'around')), ('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
         if q[k] not in allowed:
             raise ValueError('%s must be one of %s, got %r' % (k, allowed, q[k]))
         if q[k] != allowed[0] and not q['map_yaml']:
             raise ValueError('%s %s needs map_yaml' % (k, q[k]))
+    if q['box_on_line'] == 'around' and not (q['box_detector'] == 'map' and q['room_check'] == 'path'):
+        raise ValueError('box_on_line around needs box_detector map and room_check path')
     if not isinstance(q['speed_profile'], bool):
         if str(q['speed_profile']).lower() in ('true', 'false'):
             q['speed_profile'] = str(q['speed_profile']).lower() == 'true'
@@ -265,6 +270,17 @@ class NoFtg:
         return dict(speed=0.0, steer=0.0, latch=None, stop=None, selection='OFF')
 
 
+def around_params(pp, grid):
+    """box_on_line around (23 Dec): swerve_core's search + sizes nearer to the real car and box. The planner used 0.155 m
+    half-width (car: 0.0985) + 0.07 m on every box + circles of up to 0.35 m around it, which left no
+    way past a 0.30 m box on the line in most places. Now 0.125 + 0.04 + circles of 0.12 m; planned margin 0.13 m to a box, 0.22 m
+    from the line of travel to a wall, a swerve under way may be finished with 0.03 m of the margin left."""
+    pp.swerve, pp.wall_dist = True, WallDist(grid)
+    pp.half_width, pp.wall_margin, pp.inflate = 0.125, 0.095, 0.04
+    pp.margin, pp.swerve_margin_min, pp.swerve_ld = 0.13, 0.03, 0.5
+    pp.off_map.p.chunk_m = 0.12
+
+
 def build(q, path_x, path_y, closed=True, wheelbase=None):
     """Parameters + path -> BehaviorDriver (planner with this repo's Tracker and guard selection, FTG = this repo's
     reactive_driver in mode ftg, the FSM, the moving layer when moving is on)."""
@@ -288,6 +304,8 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           if q['box_detector'] == 'map' else None,
                           v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
+    if q['box_on_line'] == 'around':
+        around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
     # 22 Dec: with fallback_action stop FTG's command is never used, so it is not computed (~40 % of the tick)
     ftg = NoFtg() if q['fallback_action'] == 'stop' else rd.Driver(ftg_dict(q))
@@ -442,8 +460,12 @@ def self_test():
     assert q['box_detector'] == 'shape' and q['room_check'] == 'window', 'new box options off by default'
     import guard_lite as _gl
     _gl.self_test()
+    import swerve_core
+    swerve_core.self_test()
     assert q['blocked_extra_m'] == 0.0 and q['box_align'] is False, 'new 23 Dec options off by default'
-    for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x')):
+    assert q['box_on_line'] == 'stop', 'new 23 Dec options off by default'
+    for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x'),
+                dict(box_on_line='around'), dict(box_on_line='x'), dict(box_on_line='around', map_yaml='m.yaml')):
         try:
             validate(bad)
         except ValueError:
