@@ -74,9 +74,9 @@ BEHAVIOR_SOURCES = {
     'frenet_core.py': '2f279695f792',
     'map_core.py': 'efef98223fef',
     'local_planner_core.py': 'af0fdb26ef47',
-    'off_map_core.py': 'eb1cbaa50edb',
+    'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '7ab8a950b76b',
+    'planner_driver_core.py': 'c95642c51ddd',
     'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
@@ -117,6 +117,9 @@ DEFAULTS = dict(
     # the points of each candidate with 0.05 m offset steps, 'window' = as before (smallest room of the next 5 m).
     box_detector='shape', box_wall_tol_m=0.15, room_check='window',
     box_align=False,          # 23 Dec: fit each scan to the map's walls before looking for boxes (box_detector map)
+    # 23 Dec evening: scan-to-map fit for a large pose error (R2: walls 0.18-0.28 m off became boxes, BLOCKED 20 %).
+    # 'boxes' = place the boxes with it; 'drive' = the planner also uses the corrected pose for the car itself
+    pose_fit='off',
     free_line='plan',         # 23 Dec: 'race' = no box near the line: follow the race line itself (S2: AVOID in a hairpin)
     box_on_line='stop',       # 23 Dec: 'around' = a box in the MIDDLE of the line is passed too (swerve_core)
     blocked_extra_m=0.0,      # 23 Dec: 0.05 = no stop-and-go at a gap that is just too small
@@ -202,6 +205,10 @@ def validate(p):
         if str(q['box_align']).lower() not in ('true', 'false'):
             raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
         q['box_align'] = str(q['box_align']).lower() == 'true'
+    if q['pose_fit'] not in ('off', 'boxes', 'drive'):
+        raise ValueError("pose_fit must be off, boxes or drive, got %r" % (q['pose_fit'],))
+    if q['pose_fit'] != 'off' and not (q['box_detector'] == 'map' and q['box_align']):
+        raise ValueError('pose_fit needs box_detector map and box_align true')
     if q['free_line'] not in ('plan', 'race'):
         raise ValueError("free_line must be 'plan' or 'race', got %r" % (q['free_line'],))
     for k, allowed in (('box_on_line', ('stop', 'around')), ('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
@@ -303,11 +310,13 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           map_tol=q['map_tol_m'], room_check=q['room_check'],
                           blocked_extra=q['blocked_extra_m'],
                           offsets=FINE_OFFSETS if q['room_check'] == 'path' else None,
-                          off_map=OffMapDetector(grid, OffMapParams(wall_tol=q['box_wall_tol_m'], align=q['box_align']))
+                          off_map=OffMapDetector(grid, OffMapParams(wall_tol=q['box_wall_tol_m'], align=q['box_align'],
+                                                                     strong=q['pose_fit'] != 'off'))
                           if q['box_detector'] == 'map' else None,
                           v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
     pp.free_line = q['free_line'] == 'race'
+    pp.pose_fix = q['pose_fit'] == 'drive'
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
@@ -467,9 +476,10 @@ def self_test():
     import swerve_core
     swerve_core.self_test()
     assert q['blocked_extra_m'] == 0.0 and q['box_align'] is False, 'new 23 Dec options off by default'
-    assert q['free_line'] == 'plan' and q['box_on_line'] == 'stop', 'new 23 Dec options off by default'
+    assert q['pose_fit'] == 'off' and q['free_line'] == 'plan' and q['box_on_line'] == 'stop', 'new 23 Dec options off by default'
     for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x'),
-                dict(box_on_line='around'), dict(box_on_line='x'), dict(free_line='x'), dict(box_on_line='around', map_yaml='m.yaml')):
+                dict(box_on_line='around'), dict(box_on_line='x'), dict(free_line='x'), dict(pose_fit='x'),
+                dict(pose_fit='drive'), dict(box_on_line='around', map_yaml='m.yaml')):
         try:
             validate(bad)
         except ValueError:

@@ -61,6 +61,7 @@ class PlanDriverParams:
     offsets: tuple = None           # 22 Dec: sideways offsets to try (m); None = PlannerParams' 0.15 m steps
     blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
                                     # at a gap that is just too small: X3b, 22 Dec)
+    pose_fix: bool = False          # 23 Dec: drive on the pose the scan-to-map fit gives, not only find boxes with it
     free_line: bool = False         # 23 Dec (S2, opt-in): no box near the line = follow the race line itself
     # 23 Dec (opt-in): a box in the MIDDLE of the line
     wall_dist: object = None        # swerve_core.WallDist: walls exact in corners (swerve)
@@ -128,6 +129,7 @@ class PlanDriver:
         self.mem = EMPTY_MEMORY
         self.prev_plan = (np.zeros(0), np.zeros(0))
         self.last_offset = 0.0
+        self.fix = np.zeros(3)              # pose_fix: smoothed correction (m, m, rad) at the car
         self.free = True                    # free_line: on the race line, no box near it
         self.swerving = False
         self.kappa = line_curvature(path) if p.swerve else None
@@ -175,6 +177,16 @@ class PlanDriver:
             lane = np.where(d >= 0, d - r < left, -d - r < right)
             s, d, r = s[lane], d[lane], r[lane]
         return s, d, r
+
+    # -------------------------------------------------------------- 23 Dec: the pose the walls give
+    def fixed_pose(self, at_scan, pose):
+        """pose moved by the scan-to-map correction (off_map_core.align*), smoothed over about 3 scans so a single bad fit
+        does not kick the steering. The boxes are placed with the same correction: car and boxes agree."""
+        self.fix = 0.6 * self.fix + 0.4 * np.asarray(self.p.off_map.fix)
+        dx, dy, dth = self.fix
+        rx, ry = pose[0] - at_scan[0], pose[1] - at_scan[1]
+        c, s = np.cos(dth), np.sin(dth)
+        return float(at_scan[0] + dx + c * rx - s * ry), float(at_scan[1] + dy + s * rx + c * ry), float(pose[2] + dth)
 
     # -------------------------------------------------------------- 23 Dec: no box = the race line
     def on_free_line(self, s0, d0, os_, od, orr, pp):
@@ -226,6 +238,8 @@ class PlanDriver:
         if pose is None or scan is None or pose_at_scan is None:
             return dict(stop, publish=False, state='STOP', reason='NO_POSE' if pose is None else 'NO_SCAN')
         os_, od, orr = self.update_boxes(scan, pose_at_scan, now)
+        if p.pose_fix and p.off_map is not None:
+            pose = self.fixed_pose(pose_at_scan, pose)
         x, y, yaw = pose
         s0, d0 = xy_to_sd(self.path, x, y)
         s0, d0 = float(s0), float(d0)

@@ -32,6 +32,13 @@ class OffMapParams:
     align_reach: float = 0.30   # m, only points this near a wall take part (a box does not pull the fit)
     align_max_m: float = 0.15   # m and rad: a larger correction is not believed, the given pose is used
     align_max_rad: float = math.radians(4.0)
+    # 23 Dec evening (opt-in): on the new track the pose was 8 cm / 1.5 deg off (std), 19 cm / 3.6 deg (p95), and walls
+    # 0.18-0.28 m from the map's walls became boxes. strong = wide search first, then fine, little trust in the pose
+    strong: bool = False
+    strong_stages: tuple = ((0.60, 0.25, 5), (0.30, 0.08, 5))      # (reach m, Huber m, iterations)
+    strong_sigma: tuple = (0.15, math.radians(4.0))                 # expected pose error (m, rad)
+    strong_max: tuple = (0.40, math.radians(9.0))
+    strong_min_gain: float = 0.02   # the fit must put at least this much more of the scan on the walls
 
 
 def grow(occ, cells):
@@ -68,8 +75,50 @@ class OffMapDetector:
         self.n_wall_points = 0
         self.fix = (0.0, 0.0, 0.0)          # last correction (m, m, rad)
         if self.p.align:
-            self.dist = wall_distance(grid, self.p.align_reach + 0.10)
+            reach = max(s[0] for s in self.p.strong_stages) if self.p.strong else self.p.align_reach
+            self.dist = wall_distance(grid, reach + 0.10)
             self.gy, self.gx = np.gradient(self.dist, grid.res)
+
+    def align_strong(self, r, a, pose, lidar_x):
+        """align() for a large pose error: a wide stage, then a fine one. Kept only when clearly more of the scan lies on
+        the walls (within 0.08 m) than with the given pose; else align() as before."""
+        p, g = self.p, self.wall
+        k = np.arange(0, r.size, max(1, r.size // 240))
+        rk, ak = r[k], a[k]
+        bx, by = lidar_x + rk * np.cos(ak), rk * np.sin(ak)
+
+        def look(d):
+            c, s = math.cos(pose[2] + d[2]), math.sin(pose[2] + d[2])
+            rx, ry = c * bx - s * by, s * bx + c * by
+            u = np.clip((pose[0] + d[0] + rx - g.ox) / g.res - 0.5, 0, self.dist.shape[1] - 1.001)
+            v = np.clip((pose[1] + d[1] + ry - g.oy) / g.res - 0.5, 0, self.dist.shape[0] - 1.001)
+            i, j = v.astype(int), u.astype(int)
+            fv, fu = v - i, u - j
+            w = ((1 - fv) * (1 - fu), (1 - fv) * fu, fv * (1 - fu), fv * fu)
+            return rx, ry, lambda M: w[0] * M[i, j] + w[1] * M[i, j + 1] + w[2] * M[i + 1, j] + w[3] * M[i + 1, j + 1]
+        d = np.zeros(3)
+        sx, sy = p.strong_sigma
+        W = np.diag([1 / sx ** 2, 1 / sx ** 2, 1 / sy ** 2]) * 0.03 ** 2
+        e0 = look(d)[2](self.dist)
+        for reach, hub, iters in p.strong_stages:
+            for _ in range(iters):
+                rx, ry, at = look(d)
+                e = at(self.dist)
+                m = e < reach
+                if m.sum() < 60:
+                    return self.align(r, a, pose, lidar_x)
+                gx, gy, e = at(self.gx)[m], at(self.gy)[m], e[m]
+                J = np.stack([gx, gy, -gx * ry[m] + gy * rx[m]], axis=1)
+                h = 1.0 / np.maximum(1.0, e / hub)
+                A = (J * h[:, None]).T @ J + m.sum() / 60.0 * W
+                step = np.linalg.solve(A, -(J * h[:, None]).T @ e - m.sum() / 60.0 * W @ d)
+                d = d + np.clip(step, -0.10, 0.10)
+        e1 = look(d)[2](self.dist)
+        gain = np.mean(e1 < 0.08) - np.mean(e0 < 0.08)
+        if math.hypot(d[0], d[1]) > p.strong_max[0] or abs(d[2]) > p.strong_max[1] or gain < p.strong_min_gain:
+            return self.align(r, a, pose, lidar_x)
+        self.fix = tuple(d)
+        return pose[0] + d[0], pose[1] + d[1], pose[2] + d[2]
 
     def align(self, r, a, pose, lidar_x, iters=4):
         """small pose correction that puts the wall points on the map's walls (damped least squares on the distance to
@@ -94,6 +143,7 @@ class OffMapDetector:
             e = at(self.dist)
             near = e < p.align_reach
             if near.sum() < 60:
+                self.fix = (0.0, 0.0, 0.0)
                 return pose
             gx, gy, e = at(self.gx)[near], at(self.gy)[near], e[near]
             J = np.stack([gx, gy, -gx * ry[ok][near] + gy * rx[ok][near]], axis=1)
@@ -116,8 +166,13 @@ class OffMapDetector:
         with np.errstate(invalid='ignore'):
             ok = np.isfinite(r) & (r >= scan.range_min) & (r <= min(p.max_range, scan.range_max)) & \
                 (np.abs(a) <= p.max_bearing)
+        if p.align and p.strong:                # walls up to 10 m, all round: they fix the angle best
+            with np.errstate(invalid='ignore'):
+                far = np.isfinite(r) & (r >= scan.range_min) & (r <= min(10.0, scan.range_max))
+            if far.sum() > 100:
+                pose = self.align_strong(r[far], a[far], pose, lidar_x)
         r, a = r[ok], a[ok]
-        if p.align and r.size > 100:
+        if p.align and not p.strong and r.size > 100:
             pose = self.align(r, a, pose, lidar_x)
         a = a + pose[2]
         lx, ly = pose[0] + lidar_x * math.cos(pose[2]), pose[1] + lidar_x * math.sin(pose[2])
