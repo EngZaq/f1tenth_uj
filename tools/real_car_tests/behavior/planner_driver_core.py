@@ -13,7 +13,7 @@ BLOCKED (no free candidate) and DEAD_END latch speed 0 until the mux leaves AUTO
 
 The team code (Tracker, make_path, select) is passed in, so this file does not import the car repo.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import sys
 from pathlib import Path
@@ -58,6 +58,8 @@ class PlanDriverParams:
     room_check: str = 'window'      # 22 Dec: 'window' = the smallest room of the next room_ahead_m limits every
                                     # offset; 'path' = each candidate is checked against the room at its own points
     offsets: tuple = None           # 22 Dec: sideways offsets to try (m); None = PlannerParams' 0.15 m steps
+    blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
+                                    # at a gap that is just too small: X3b, 22 Dec)
     wall_map: object = None         # map_core.OccGrid; None = no map filter
     off_map: object = None          # 22 Dec: off_map_core.OffMapDetector; None = obstacle_detector_core + map filter
     map_tol: float = 0.10           # m, a box within its radius + map_tol of a map wall is that wall
@@ -127,6 +129,7 @@ class PlanDriver:
         self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
         self.mpc_offset_max = 0.0
         self.box_info = {}
+        self.was_blocked = False            # 23 Dec: after BLOCKED a path needs blocked_extra more room to drive on
 
     # -------------------------------------------------------------- boxes
     def update_boxes(self, scan, pose_at_scan, now):
@@ -153,7 +156,15 @@ class PlanDriver:
         if self.mem[0].size == 0:
             return np.zeros(0), np.zeros(0), np.zeros(0)
         s, d = xy_to_sd(self.path, self.mem[0], self.mem[1])
-        return np.atleast_1d(s), np.atleast_1d(d), self.mem[2]
+        s, d, r = np.atleast_1d(s), np.atleast_1d(d), self.mem[2]
+        if self.p.off_map is not None and self.p.room is not None:
+            # 23 Dec: a person or a thing behind the wall is off the map too, but not in the lane
+            L = self.path.length
+            q, per = (s % L, L) if self.path.closed else (s, None)
+            left, right = (np.interp(q, self.path.s, w, period=per) for w in self.p.room)
+            lane = np.where(d >= 0, d - r < left, -d - r < right)
+            s, d, r = s[lane], d[lane], r[lane]
+        return s, d, r
 
     # -------------------------------------------------------------- tick
     def step(self, scan, pose_at_scan, pose, v_meas, now, mux_mode='AUTO_ACTIVE', mux_fresh=True,
@@ -180,9 +191,12 @@ class PlanDriver:
             rk = dict(room=(p.room[0], p.room[1], p.half_width + p.wall_margin))
         else:
             pp = planner_params(p, *room_ahead(self.path, p.room[0], p.room[1], s0, p.room_ahead_m))
+        if self.was_blocked and p.blocked_extra > 0:
+            pp = replace(pp, margin=pp.margin + p.blocked_extra)
         res = plan(self.path, s0, d_start, self.last_offset, os_, od, orr, pp, slope0=slope, **rk)
         if res.index < 0 and stitched:
             res = plan(self.path, s0, d0, self.last_offset, os_, od, orr, pp, slope0=slope_car, **rk)
+        self.was_blocked = res.index < 0
         if res.index < 0:
             self.prev_plan = (np.zeros(0), np.zeros(0))
             if active and self.latch is None and p.latch_blocked:
