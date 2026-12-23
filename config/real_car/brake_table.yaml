@@ -26,15 +26,21 @@
 # 23 Dec 14:41 (Moatasem, after G3 20261223_142220: MPC 3.0, auto-resume): the car needed ~10 cm more to stop
 #   short of him (he stepped back). Clean 3.0 m/s stops: fired 2.09 / 2.27 m past the bumper, rest 2.06 / 2.21 m (EKF).
 #   Only the 3.0 m/s 15 A row + 0.10 m: 2.50 -> 2.60 m (Moatasem 14:43: the other rows are good).
+# 23 Dec 17:10 (Moatasem): 15 A rows BACK to the 22 Dec values 0.50 / 0.50 / 0.85 / 1.10 / 1.50 m with the arc guard as
+#   the race default. Today: the arc with the 2.60 m row stopped in the bends; replay of G2 (20261223_152617, ~13 laps
+#   at 3.0) on the arc: 1.50 m 0 false stops, 1.75 m 2, 2.00 m 9, 2.60 m 34. G3f (arc, 1.50 m, accel_mps2 1.5): 5 clean
+#   laps. 1.50 m is shorter than the ~2.2 m stop from 3.0: it does NOT stop in time for a person or a box at 3.0 -
+#   nobody on the track and an empty track above 1.0 m/s. The race-line guard (plan) moves its zone by the commanded
+#   steer before the car turns (false stops at the hose, 4 stops reproduced); off until fixed.
 length_is_total: true
 rows:
   - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.0, length_m: 0.65, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
-  - {current_a: 15, speed_mps: 1.5, length_m: 0.95, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 1.45, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 1.95, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
-  - {current_a: 15, speed_mps: 3.0, length_m: 2.60, source: "Moatasem 23 Dec 14:43: 13:40 row 2.50 + 0.10 m (G3 20261223_142220 at 3.0 m/s: needed ~10 cm more)"}
+  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 0.85, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 1.10, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 1.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
 d_brake_rows:
   - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
   - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}

@@ -162,7 +162,7 @@ SESSION_GUARD_LENGTH="${SESSION_GUARD_LENGTH:-brake_table}"   # brake_table (def
 # 23 Dec (Moatasem): default plan (the race line); it applies only in race with Pure Pursuit / MPC (the only driver
 # that publishes /pure_pursuit/plan), every other phase / driver stays arc. arc = the commanded-steer arc (22 Dec).
 SESSION_GUARD_PATH_USER="${SESSION_GUARD_PATH:-}"
-SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-plan}"        # plan (default, 23 Dec) | arc (commanded steer)
+SESSION_GUARD_PATH="${SESSION_GUARD_PATH:-arc}"         # arc (default again 23 Dec 17:10, Moatasem: G3f clean) | plan (zone moved by the commanded steer: false stops, off until fixed)
 guard_switches() {   # speed phase(map|race) -> the launch arguments of SESSION_GUARD_LENGTH / SESSION_GUARD_PATH
     local sw=""
     [ "$SESSION_GUARD_LENGTH" = brake_table ] || { echo ""; return 0; }
@@ -331,6 +331,7 @@ print('%.4f %.4f %.5f' % (x, y, math.atan2(pts[i + 1][1] - pts[i][1], pts[i + 1]
 PY
 }
 PP_RACE_DEFAULTS="-p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2"   # 14 Dec (F3): Moatasem 13 Dec, every race
+PP_RACE_PROFILE_DEFAULTS="-p accel_mps2:=1.5 -p a_accel_mps2:=1.5 -p a_lat_mps2:=2.0"   # 23 Dec 17:10 (Moatasem): Pure Pursuit / MPC race --profile = the G3f / 22 Dec settings (start ramp 1.5, profile accel 1.5, a_lat 2.0); SESSION_PP_ARGS after them wins
 # 17 Dec (P5): SESSION_PP_IMPL python (default: pure_pursuit_driver.py, the line exactly as before) | cpp
 # (f1tenth_pure_pursuit_cpp pure_pursuit_driver: same node name / parameters / topics, proven equal: P2);
 # SESSION_PP_HZ empty (default: python 20 Hz = its own default, nothing passed; cpp PP_CPP_HZ_DEFAULT) | 20..50 =
@@ -349,7 +350,7 @@ pp_cmd() {   # path_csv speed [profile] -> Pure Pursuit (no max_amcl_age_s overr
     local exe="python3 tools/real_car_tests/pure_pursuit_driver.py" hz
     [ "$SESSION_PP_IMPL" = cpp ] && exe="ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver"
     hz=$(pp_hz)
-    echo "$exe --ros-args -p path_csv:=$1 -p speed_mps:=$2${3:+ -p speed_profile:=true -p v_max_mps:=$2} $PP_RACE_DEFAULTS${hz:+ -p publish_hz:=$hz.0}${SESSION_PP_ARGS:+ $SESSION_PP_ARGS}"
+    echo "$exe --ros-args -p path_csv:=$1 -p speed_mps:=$2${3:+ -p speed_profile:=true -p v_max_mps:=$2 $PP_RACE_PROFILE_DEFAULTS} $PP_RACE_DEFAULTS${hz:+ -p publish_hz:=$hz.0}${SESSION_PP_ARGS:+ $SESSION_PP_ARGS}"
 }
 pp_say() { say "[pp] SESSION_PP_IMPL=$SESSION_PP_IMPL SESSION_PP_HZ=${SESSION_PP_HZ:-<unset>} -> $( [ "$SESSION_PP_IMPL" = cpp ] && echo 'C++ f1tenth_pure_pursuit_cpp' || echo 'Python pure_pursuit_driver.py') at $(h=$(pp_hz); echo "${h:-20} Hz${h:+ (publish_hz passed)}")"; }
 map_pub_cmd() {   # map_yaml -> the saved map on /map every 2 s (race without live SLAM; the mux's MAP_TTL is 8 s)
@@ -1135,8 +1136,8 @@ self_test() {
     out=$( DRY=1; EVID=/nonexistent; SESSION_RACE_DRIVER=wall; phase_race 0.5 /nonexistent 2>&1 ); [[ "$out" == *"must be pure_pursuit or behavior"* ]] || { echo "FAIL unknown race driver accepted: $out"; fail=1; }
     [[ "$(SESSION_BEHAVIOR_ARGS='-p moving:=true'; behavior_cmd /x.csv /m.yaml 0.5)" == *"blocked_action:=stop -p moving:=true" ]] || { echo "FAIL SESSION_BEHAVIOR_ARGS"; fail=1; }
     [ "$(pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd plain: $(pp_cmd /x.csv 0.7)"; fail=1; }
-    [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd profile"; fail=1; }
-    [ "$(SESSION_PP_ARGS='-p lookahead_gain_s:=0.65'; pp_cmd /x.csv 2.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p lookahead_gain_s:=0.65" ] || { echo "FAIL pp_cmd SESSION_PP_ARGS after the defaults"; fail=1; }
+    [ "$(pp_cmd /x.csv 1.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=1.0 -p speed_profile:=true -p v_max_mps:=1.0 -p accel_mps2:=1.5 -p a_accel_mps2:=1.5 -p a_lat_mps2:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2" ] || { echo "FAIL pp_cmd profile"; fail=1; }
+    [ "$(SESSION_PP_ARGS='-p lookahead_gain_s:=0.65'; pp_cmd /x.csv 2.0 1)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p accel_mps2:=1.5 -p a_accel_mps2:=1.5 -p a_lat_mps2:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p lookahead_gain_s:=0.65" ] || { echo "FAIL pp_cmd SESSION_PP_ARGS after the defaults"; fail=1; }
     want="nice -n 10 python3 tools/real_car_tests/reactive_driver.py --ros-args -p mode:=ftg -p speed_mps:=0.3 -p ftg_unknown_speed_mps:=0.2 -p compute_on_scan:=false -r __node:=ftg_shadow -r /exploration/drive:=/drive_shadow -r /reactive_driver/status:=/ftg_shadow/status"
     [ "$(ftg_cmd 0.3)" = "$want" ] || { echo "FAIL ftg_cmd 0.3"; echo " got  $(ftg_cmd 0.3)"; fail=1; }
     [[ "$(ftg_cmd 0.5)" == *"-p speed_mps:=0.5 -p ftg_unknown_speed_mps:=0.5 "* ]] || { echo "FAIL ftg 0.5 cap"; fail=1; }
@@ -1301,9 +1302,9 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=arc -> mux: guard_length_mode:=brake_table guard_brake_current_a:=5"* && "$out" == *"[launch]"*"slam:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs"* && "$out" != *guard_path_source* ]] || { echo "FAIL race dry run guard default (22 Dec brake_table): $out"; fail=1; }
     out=$( SESSION_GUARD_LENGTH=fixed; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=fixed"*"(none: fixed"* && "$out" != *guard_length_mode* ]] || { echo "FAIL race dry run guard fixed"; fail=1; }
     # 22 Dec B: the default in a fresh process with no SESSION_GUARD_* in the environment (map 0.5 dry run)
-    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" map 0.5 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=plan"*"(no PP plan here: arc)"* && "$out" == *"[launch]"*"guard_speed_dependent:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs:=python"* && "$out" != *guard_path_source* ]] || { echo "FAIL 22 Dec default guard brake_table (fresh process): $out"; fail=1; }
-    # 23 Dec: fresh process, race with Pure Pursuit -> guard_path_source:=plan by default; behavior -> arc; fixed -> no plan
-    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"guard_length_mode:=brake_table guard_brake_current_a:=5 guard_path_source:=plan ekf_inputs"* && "$out" == *"guard brake_table / plan (1.0 m/s -> 0.50 m)"* ]] || { echo "FAIL 23 Dec default guard plan in race (fresh process): $out"; fail=1; }
+    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" map 0.5 2>&1 ); [[ "$out" == *"[guard] SESSION_GUARD_LENGTH=brake_table SESSION_GUARD_PATH=arc"* && "$out" == *"[launch]"*"guard_speed_dependent:=false guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs:=python"* && "$out" != *guard_path_source* ]] || { echo "FAIL 22 Dec default guard brake_table (fresh process): $out"; fail=1; }
+    # 23 Dec 17:10: fresh process, race with Pure Pursuit -> the arc by default (no guard_path_source); plan only when set
+    out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 1.0 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"guard_length_mode:=brake_table guard_brake_current_a:=5 ekf_inputs"* && "$out" != *guard_path_source* && "$out" == *"guard brake_table / arc (1.0 m/s -> 0.50 m)"* ]] || { echo "FAIL 23 Dec 17:10 default guard arc in race (fresh process): $out"; fail=1; }
     if declare -F behavior_cmd >/dev/null; then
         out=$( env -u SESSION_GUARD_LENGTH -u SESSION_GUARD_PATH SESSION_RACE_DRIVER=behavior SESSION_DRY_RUN=1 SESSION_EVIDENCE="$t" bash "$HERE/session.sh" race 0.5 "$md" 2>&1 ); [[ "$out" == *"[launch]"*"guard_brake_current_a:=5 ekf_inputs"* && "$out" != *guard_path_source* ]] || { echo "FAIL 23 Dec behavior race keeps arc: $out"; fail=1; }
     fi
@@ -1314,19 +1315,19 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_race 1.0 "$md" 2>&1 )
     [[ "$out" == *"${rb}race 1.0 | driver pure_pursuit | steering PP | guard brake_table / arc (1.0 m/s -> 0.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner race 1.0: $out"; cf=1; }
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 3.0 "$md" --profile 2>&1 )
-    [[ "$out" == *"${rb}race 3.0 --profile | driver pure_pursuit | steering PP | guard brake_table / arc (3.0 m/s -> 2.60 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"* ]] || { echo "FAIL C banner race 3.0: $out"; cf=1; }
+    [[ "$out" == *"${rb}race 3.0 --profile | driver pure_pursuit | steering PP | guard brake_table / arc (3.0 m/s -> 1.50 m) | map maps_x/final | line path_x.csv | host ftenth-desktop"* ]] || { echo "FAIL C banner race 3.0: $out"; cf=1; }
     out=$( SESSION_ENV_SET=; SESSION_HOSTNAME=ftenth-desktop; DRY=1; EVID="$t"; phase_map 0.5 2>&1 )
     [[ "$out" == *"${rb}map 0.5 | driver wall follower | steering - | guard brake_table / arc (0.5 m/s -> 0.20 m) | map - | line - | host ftenth-desktop"$'\033[0m\n'"set: (no SESSION_* in the environment: every default)"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner map 0.5: $out"; cf=1; }
     out=$( SESSION_ENV_SET=$'SESSION_GUARD_PATH=plan\nSESSION_PP_ARGS=-p controller:=mpc'; SESSION_GUARD_PATH=plan SESSION_PP_ARGS='-p controller:=mpc'; SESSION_HOSTNAME=x; DRY=1; EVID="$t"; profile_report() { :; }; phase_race 2.0 "$md" --profile 2>&1 )
-    [[ "$out" == *"${rb}race 2.0 --profile | driver pure_pursuit | steering MPC | guard brake_table / plan (2.0 m/s -> 1.45 m) |"*$'\n'"set: SESSION_GUARD_PATH=plan"$'\n'"set: SESSION_PP_ARGS=-p controller:=mpc"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner MPC / plan / set lines: $out"; cf=1; }
+    [[ "$out" == *"${rb}race 2.0 --profile | driver pure_pursuit | steering MPC | guard brake_table / plan (2.0 m/s -> 0.85 m) |"*$'\n'"set: SESSION_GUARD_PATH=plan"$'\n'"set: SESSION_PP_ARGS=-p controller:=mpc"$'\n\033[1m[launch]'* ]] || { echo "FAIL C banner MPC / plan / set lines: $out"; cf=1; }
     out=$( SESSION_ENV_SET=x; SESSION_GUARD_LENGTH=fixed SESSION_DRIVER_ARGS='-p mode:=ftg'; DRY=1; EVID="$t"; phase_map 1.0 2>&1 )
     [[ "$out" == *"${rb}map 1.0 | driver FTG | steering - | guard fixed / arc (1.0 m/s -> 0.80 m) |"* ]] || { echo "FAIL C banner FTG / fixed: $out"; cf=1; }
-    [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 2.0)" = 1.26 ] && [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 1.5)" = 1.42 ] && [ "$(guard_len 2.5)" = 1.95 ] || { echo "FAIL C guard_len"; cf=1; }
+    [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 2.0)" = 1.26 ] && [ "$(SESSION_GUARD_LENGTH=fixed; guard_len 1.5)" = 1.42 ] && [ "$(guard_len 2.5)" = 1.10 ] || { echo "FAIL C guard_len"; cf=1; }
     [ "$(last_param controller '-p controller:=mpc -p x:=1 -p controller:=mpc_shadow' pp)" = mpc_shadow ] && [ "$(last_param controller '-p xcontroller:=mpc' pp)" = pp ] || { echo "FAIL C last_param"; cf=1; }
     out=$( SESSION_ENV_SET=x; DRY=1; EVID="$t"; phase_brake 1.0 5 2>&1 ); [[ "$out" == *"${rb}brake 1.0 | driver PS4 teleop"*"| guard - (teleop"* ]] || { echo "FAIL C banner brake: $out"; cf=1; }
     out=$( SESSION_RACE_DRIVER=behavior; behavior_cmd() { :; }; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver behavior | steering behavior (own)"* ]] || { echo "FAIL C banner behavior: $out"; cf=1; }
     out=$( SESSION_RACE_DRIVER=behavior; unset -f behavior_cmd; running_banner race 0.5 "" "$md" "$md/path/path_x.csv" 2>&1 ); [[ "$out" == *"driver pure_pursuit | steering PP"* ]] || { echo "FAIL C banner leftover SESSION_RACE_DRIVER without the behaviour driver: $out"; cf=1; }
-    [ $cf = 0 ] && echo "PASS: session.sh 22 Dec (C): RUNNING banner (bold, right before [launch]) for race 1.0 / race 3.0 --profile / map 0.5 with no SESSION_* set (guard brake_table / arc 0.50 / 2.60 / 0.20 m), MPC + plan + one set: line per variable, FTG + fixed (0.80 m), brake (teleop), behavior only where session.sh has it (a leftover SESSION_RACE_DRIVER elsewhere prints pure_pursuit); guard_len = physical_path_guard (fixed 1.5: 1.42 (1.425), 2.0: 1.26; brake_table 2.5: 1.95)."
+    [ $cf = 0 ] && echo "PASS: session.sh 22 Dec (C): RUNNING banner (bold, right before [launch]) for race 1.0 / race 3.0 --profile / map 0.5 with no SESSION_* set (guard brake_table / arc 0.50 / 1.50 / 0.20 m), MPC + plan + one set: line per variable, FTG + fixed (0.80 m), brake (teleop), behavior only where session.sh has it (a leftover SESSION_RACE_DRIVER elsewhere prints pure_pursuit); guard_len = physical_path_guard (fixed 1.5: 1.42 (1.425), 2.0: 1.26; brake_table 2.5: 1.10)."
     [ $cf = 0 ] || fail=1
     # 17 Dec (J): judge refuses while a supervisor / runner / bag recorder / the phase runs; passes when none does
     bash -c "exec -a 'python3 tools/real_car_tests/auto_supervisor.py --driver pure_pursuit' sleep 30" & local jp=$!
@@ -1355,7 +1356,7 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     out=$( DRY=1; EVID="$ke"; phase_race 1.0 2>&1 ); [[ "$out" == *"[map] $ke/maps_20261216c/final"*"path_20261216c.csv"*"length 2.00 m, 2 points"* ]] || { echo "FAIL K map report: $out"; fail=1; }
     local sw_fail=$fail
     # 17 Dec (P5): SESSION_PP_IMPL / SESSION_PP_HZ
-    [ "$(SESSION_PP_IMPL=cpp; pp_cmd /x.csv 2.0 1)" = "ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p publish_hz:=$PP_CPP_HZ_DEFAULT.0" ] || { echo "FAIL pp_cmd cpp: $(SESSION_PP_IMPL=cpp; pp_cmd /x.csv 2.0 1)"; sw_fail=1; }
+    [ "$(SESSION_PP_IMPL=cpp; pp_cmd /x.csv 2.0 1)" = "ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver --ros-args -p path_csv:=/x.csv -p speed_mps:=2.0 -p speed_profile:=true -p v_max_mps:=2.0 -p accel_mps2:=1.5 -p a_accel_mps2:=1.5 -p a_lat_mps2:=2.0 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p publish_hz:=$PP_CPP_HZ_DEFAULT.0" ] || { echo "FAIL pp_cmd cpp: $(SESSION_PP_IMPL=cpp; pp_cmd /x.csv 2.0 1)"; sw_fail=1; }
     [ "$(SESSION_PP_IMPL=cpp SESSION_PP_HZ=20 SESSION_PP_ARGS='-p publish_hz:=30.0'; pp_cmd /x.csv 0.7)" = "ros2 run f1tenth_pure_pursuit_cpp pure_pursuit_driver --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p publish_hz:=20.0 -p publish_hz:=30.0" ] || { echo "FAIL pp_cmd cpp hz / args order"; sw_fail=1; }
     [ "$(SESSION_PP_HZ=40; pp_cmd /x.csv 0.7)" = "python3 tools/real_car_tests/pure_pursuit_driver.py --ros-args -p path_csv:=/x.csv -p speed_mps:=0.7 -p lookahead_gain_s:=0.8 -p lookahead_max_m:=2.2 -p publish_hz:=40.0" ] || { echo "FAIL pp_cmd python hz"; sw_fail=1; }
     for bad in "SESSION_PP_IMPL=rust" "SESSION_PP_HZ=19" "SESSION_PP_HZ=51" "SESSION_PP_HZ=4x"; do
