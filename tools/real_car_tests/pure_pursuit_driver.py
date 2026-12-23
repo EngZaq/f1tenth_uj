@@ -94,7 +94,16 @@ DEFAULTS = dict(
     mpc_steer_gain_right=0.0,
     box_speed='off', box_a_brake_mps2=2.0, box_d_stop_m=0.7, box_range_m=4.0, box_corridor_m=0.30,
     box_t_react_s=0.30, box_map_yaml='', scan_topic='/scan',
+    fuzzy_speed='off',
 )
+# 23 Dec (opt-in, default fuzzy_speed off = today's driver, unchanged): the fuzzy speed supervisor of the AI project
+#   (fuzzy_speed.py: two Mamdani systems, 12 rules written from the car's measured grip, tracking error and AMCL
+#   numbers). Every tick it scales the speed profile's target by 0.6-1.05 (never above v_max_mps, or speed_mps without
+#   a profile) from three inputs: the sideways acceleration the plan asks for over the next 0.5 s of the line
+#   (max of v_plan^2 |curvature|), |xte| and AMCL std_xy; rate limited (down 2.0, up 0.5 per s); it starts at 1.0 or
+#   below and resets while inactive or stopped. With the MPC, the MPC's speed preview gets the same scale.
+#   fuzzy_speed shadow = computed and in the status (fuzzy_scale, fuzzy_raw, fuzzy_demand, fuzzy_rule), not applied.
+#   Steering, every stop check, the mux, the guard and the box speed are untouched (the box cap still applies after).
 # 21 Dec (opt-in, default box_speed off = today's driver, unchanged): reactive box speed (behavior/box_speed_core.py).
 #   The LiDAR box detector + map filter of the behaviour planner; a box ON the line (|lateral| - r < box_corridor_m)
 #   within box_range_m caps the speed at sqrt(2 a (gap - d_stop - v t_react)): the car races at the profile speed
@@ -147,6 +156,7 @@ DEFAULTS = dict(
 #   lookahead_min_m 0.6 and max_xte_m 0.4 it never binds: sqrt(2) x 0.4 = 0.57 < 0.6).
 # 14 Dec (H3): publish_hz (the tick timer) is validated in (10, 50] Hz; nothing else limits it in this file (one
 #   TF lookup + one nearest-point search per tick); -p publish_hz:=40 halves the wait for a fresh pose.
+FUZZY_LOOKAHEAD_S = 0.5  # 23 Dec fuzzy_speed: the demand input looks this long ahead (at least 0.5 m)
 MOVING_MPS = 0.1         # |v| above this = moving (the AMCL_STALE check counts only then)
 STAND_RESET_S = 0.5      # |v| <= MOVING_MPS this long ends a motion; the next motion restarts the AMCL age clock
 STOPS = ('NO_POSE', 'POSE_STALE', 'XTE_TOO_LARGE', 'HEADING_ERROR_TOO_LARGE', 'AMCL_COVARIANCE_TOO_LARGE',
@@ -190,6 +200,8 @@ def validate(p):
     if not (math.isfinite(gr) and (gr == 0.0 or 0.8 <= gr <= 1.4)):
         raise ValueError('mpc_steer_gain_right %r: 0 (= mpc_steer_gain) or within [0.8, 1.4]' % (q['mpc_steer_gain_right'],))
     q['mpc_steer_gain_right'] = gr
+    if q['fuzzy_speed'] not in ('off', 'shadow', 'on'):                    # 23 Dec
+        raise ValueError('fuzzy_speed %r: off, shadow or on' % (q['fuzzy_speed'],))
     q['box'] = box_params(q)                                               # 21 Dec
     if q['lookahead_min_m'] > q['lookahead_max_m']:
         raise ValueError('lookahead_min_m %.2f > lookahead_max_m %.2f' % (q['lookahead_min_m'], q['lookahead_max_m']))
@@ -358,6 +370,17 @@ class Tracker:
                                     steer_right=p.max_steer_right_rad * self.mpc_gr, xte_stop=1e9, herr_stop=1e9,
                                     bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s,
                                     **dict(mpc_core.CAR_TUNING, r_du=p.mpc_r_du))
+        self.fuzzy = None                           # 23 Dec (AI project): fuzzy speed supervisor
+        if self.p.fuzzy_speed != 'off':
+            from fuzzy_speed import FuzzySpeed
+            self.fuzzy = FuzzySpeed()
+            kap = np.asarray(path['kappa'], float)
+            if not np.any(kap):                     # as the MPC: a path without a curvature column
+                dyaw = np.diff(np.unwrap(np.append(path['yaw'], path['yaw'][0])))
+                kap = np.convolve(dyaw / np.maximum(path['seg'], 1e-6), np.ones(5) / 5, mode='same')
+            vplan = self.profile if self.profile is not None else np.full(path['n'], self.p.speed_mps)
+            self.a_plan = np.asarray(vplan, float) ** 2 * np.abs(kap)     # sideways acceleration the plan asks for
+            self.mpc_v0 = None if self.mpc is None else np.array(self.mpc.ln.v, float)
 
     def motion_age(self, v, now):
         """seconds since the current motion started (None while standing); a motion ends only after STAND_RESET_S
@@ -418,6 +441,23 @@ class Tracker:
                 break
             acc += P['seg'][i]
             best = max(best, abs(float(P['kappa'][j])))
+            if acc >= dist:
+                break
+            i = j
+        return best
+
+    def demand_ahead(self, k, dist):
+        """23 Dec fuzzy_speed: max sideways acceleration the plan asks for (v_plan^2 |kappa|) from index k over the next
+        dist metres of arc"""
+        P = self.path
+        n = P['n']
+        best, acc, i = float(self.a_plan[k]), 0.0, k
+        for _ in range(n):
+            j = (i + 1) % n if P['closed'] else min(i + 1, n - 1)
+            if j == i:
+                break
+            acc += P['seg'][i]
+            best = max(best, float(self.a_plan[j]))
             if acc >= dist:
                 break
             i = j
@@ -486,8 +526,22 @@ class Tracker:
             self.active_since = None
         elif self.active_since is None:
             self.active_since = now
+        fz = {}
+        if self.fuzzy is not None:                  # 23 Dec (AI project): fuzzy speed supervisor (fuzzy_speed.py)
+            if active and reason is None:
+                a_dem = self.demand_ahead(k, max(0.5, v * FUZZY_LOOKAHEAD_S))
+                scale = self.fuzzy.update(a_dem, abs(xte), std_xy if std_xy is not None else 0.0, now)
+            else:
+                a_dem, scale = None, self.fuzzy.reset()
+            fz = dict(fuzzy_speed=p.fuzzy_speed, fuzzy_scale=round(scale, 3), fuzzy_raw=round(self.fuzzy.raw, 3),
+                      fuzzy_demand=None if a_dem is None else round(a_dem, 2), fuzzy_rule=self.fuzzy.top_rule())
+            if p.fuzzy_speed == 'on':
+                v_cap = p.v_max_mps if self.profile is not None else p.speed_mps
+                v_target = min(v_target * scale, v_cap)
+                if self.mpc is not None:
+                    self.mpc.ln.v = np.minimum(self.mpc_v0 * scale, v_cap)
         speed = min(v_target, p.accel_mps2 * (now - self.active_since)) if active else 0.0
-        extra = {}
+        extra = dict(fz)
         if self.mpc is not None:                    # 16 Dec: MPC steering, PP's everything else
             steer_pp = steer
             steer_mpc = None
@@ -504,7 +558,7 @@ class Tracker:
             else:
                 self.mpc.reset()                    # its delay pipe only knows commands the car really got
             self.last_steer = steer
-            extra = dict(controller=p.controller, steer_pp=steer_pp, steer_mpc=steer_mpc,
+            extra.update(controller=p.controller, steer_pp=steer_pp, steer_mpc=steer_mpc,
                          mpc_offset_rad=round(self.mpc.bias, 4), yaw_rate=yaw_rate)
         if self.box is not None:                    # 21 Dec: lowers the speed only; steering untouched
             vcap, binfo = self.box.cap(k, v, now)
@@ -540,11 +594,17 @@ class Tracker:
 # ---------------------------------------------------------------- kinematic bicycle simulation
 
 def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_delay_s=0.1, steer_tau_s=0.08,
-             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0, steer_offset=0.0, steer_gain=1.0, steer_gain_right=None):
+             speed_tau_s=0.3, start=(0.0, 0.0, 0.0), noise=None, dropout=None, seed=0, steer_offset=0.0, steer_gain=1.0, steer_gain_right=None,
+             plant=None, amcl_std=None):
     """Kinematic bicycle (rear axle), integration 5 ms, control every dt_ctrl, steering: transport delay
     steer_delay_s + first-order lag steer_tau_s; speed: first-order lag speed_tau_s.
     start = (along m, left m, yaw deg) offset from path point 0. noise = (xy_std m, yaw_std deg, corr s): Gauss-Markov
-    pose error (AMCL-like). dropout = (t0, t1): no pose in [t0, t1). -> dict of arrays + metrics"""
+    pose error (AMCL-like). dropout = (t0, t1): no pose in [t0, t1).
+    plant (23 Dec, AI project): a steering model with step(command, v, dt) -> turn rate, called every integration step
+    with the driver's command, in place of the delay / lag / gain / offset above (steer_nn.NNPlant = the learned car,
+    the digital twin; steer_nn.PhysPlant = the best physics model). None = unchanged.
+    amcl_std (23 Dec): (xy m, yaw deg), or a function of t giving it, reported to the tracker as the AMCL covariance
+    (its checks and fuzzy_speed see it); None = no covariance, as before. -> dict of arrays + metrics"""
     rng = np.random.default_rng(seed)
     tr = Tracker(path, params, wheelbase)
     P = path
@@ -575,7 +635,11 @@ def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_dela
             age = t - dropout[0] + dt_ctrl
         else:
             age = 0.02
-        r = tr.step(meas, v, t, pose_age=age, yaw_rate=v * math.tan(delta) / wheelbase)
+        if amcl_std is None:
+            r = tr.step(meas, v, t, pose_age=age, yaw_rate=v * math.tan(delta) / wheelbase)
+        else:
+            sd = amcl_std(t) if callable(amcl_std) else amcl_std
+            r = tr.step(meas, v, t, pose_age=age, std_xy=sd[0], std_yaw_deg=sd[1], yaw_rate=v * math.tan(delta) / wheelbase)
         if r['publish']:
             cmd_speed, cmd_steer = r['speed'], r['steer']
             last_pub = t
@@ -587,6 +651,14 @@ def simulate(path, params, wheelbase, T=None, laps=2.0, dt_ctrl=0.05, steer_dela
         #   right turns (None = steer_gain)
         target_delta = (steer_gain if c_ > 0 or steer_gain_right is None else steer_gain_right) * c_ + steer_offset
         for _ in range(nsub):
+            if plant is not None:                            # 23 Dec: the turn rate from a steering model (steer_nn)
+                v += (cmd_speed - v) * dt / speed_tau_s
+                yr = plant.step(cmd_steer, v, dt)
+                delta = math.atan(yr * wheelbase / v) if v > 0.05 else 0.0     # its bicycle angle (logs, gyro)
+                x += v * math.cos(th) * dt
+                y += v * math.sin(th) * dt
+                th = wrap(th + yr * dt)
+                continue
             delta += (target_delta - delta) * dt / steer_tau_s
             v += (cmd_speed - v) * dt / speed_tau_s
             x += v * math.cos(th) * dt
@@ -1067,6 +1139,50 @@ def self_test_23dec_gain(wheelbase):
               both['xte_rms'], both['xte_max'], sides['xte_rms'], sides['xte_max']))
 
 
+def self_test_23dec_fuzzy(wheelbase):
+    """23 Dec fuzzy_speed (AI project): off (default) builds no supervisor; shadow computes it and puts it in the status
+    but sends exactly what off sends; on, on the 22 Dec GA line with GA-5's settings, mpc_steer_gain 1.15, base a_lat
+    2.5 and the learned car as the plant (steer_nn.NNPlant, the digital twin): 3 laps without a stop, max XTE below
+    fixed a_lat 2.5's, lap faster than fixed a_lat 2.0's, never above v_max_mps."""
+    import steer_nn
+    assert validate({}).fuzzy_speed == 'off' and Tracker(oval_path(4.0, 1.5), {}, wheelbase).fuzzy is None
+    for bad in ('maybe', True, 1):
+        try:
+            validate(dict(fuzzy_speed=bad))
+            raise AssertionError('fuzzy_speed %r accepted' % (bad,))
+        except ValueError:
+            pass
+    path = load_path(HERE / 'testdata/path_20261222_ga.csv')
+    q0 = dict(controller='mpc', speed_mps=3.0, accel_mps2=1.5, speed_profile=True, v_max_mps=3.0, a_lat_mps2=2.5,
+              a_accel_mps2=1.5, lookahead_gain_s=0.8, lookahead_max_m=2.2, max_xte_m=0.6, max_heading_err_deg=45.0,
+              mpc_steer_gain=1.15)
+
+    def run(fz, a_lat, laps=3.0):
+        q = dict(q0, a_lat_mps2=a_lat, fuzzy_speed=fz)
+        o, tr = simulate(path, q, wheelbase, laps=laps, plant=steer_nn.NNPlant(wheelbase=wheelbase),
+                         noise=(0.015, 0.3, 0.3), seed=0)
+        L = path['length']
+        m = o['s'] >= 0.3 * L
+        laps_t = [float(o['t'][np.nonzero(o['s'] >= n * L)[0][0]]) for n in (1, 2, 3) if np.any(o['s'] >= n * L)]
+        return o, tr, dict(done=bool(o['s'][-1] >= (laps - 0.01) * L), stops=sum(1 for r in o['reason'] if r),
+                           mx=float(np.abs(o['xte_true'][m]).max()), lap=float(np.mean(np.diff(laps_t))),
+                           vmax=float(o['v'].max()))
+
+    o_off, _, _ = run('off', 2.5, laps=1.0)
+    o_sh, tr_sh, _ = run('shadow', 2.5, laps=1.0)
+    assert np.array_equal(o_off['cmd_steer'], o_sh['cmd_steer']) and np.array_equal(o_off['v'], o_sh['v'])
+    r = tr_sh.step((float(path['x'][40]), float(path['y'][40]), float(path['yaw'][40])), 2.0, 100.0)
+    assert r['fuzzy_speed'] == 'shadow' and 0.6 <= r['fuzzy_scale'] <= 1.05 and r['fuzzy_rule'] is not None, r
+    _, _, f25 = run('off', 2.5)
+    _, _, f20 = run('off', 2.0)
+    o_on, _, fz = run('on', 2.5)
+    assert fz['done'] and fz['stops'] == 0 and fz['vmax'] <= 3.0 + 1e-6, fz
+    assert fz['mx'] < f25['mx'] and fz['lap'] < f20['lap'], (fz, f25, f20)
+    print('PASS 23 Dec fuzzy_speed (off = no supervisor, shadow = the same commands; GA line, GA-5 settings, gain 1.15, '
+          'learned car: fixed a_lat 2.0 lap %.2f s max XTE %.3f m; fixed 2.5 %.2f s %.3f m; fuzzy on 2.5 %.2f s %.3f m)'
+          % (f20['lap'], f20['mx'], f25['lap'], f25['mx'], fz['lap'], fz['mx']))
+
+
 def self_test_21dec_box(wheelbase, verbose=True):
     """21 Dec box_speed: oval (straights 12 m), box (0.30 m) on the line at x 8; car already at race speed at x 0.
     on: PP and MPC at 1.0 / 2.0 / 3.0 m/s brake to rest before the box (range 6 m above 2 m/s); steering unchanged;
@@ -1139,6 +1255,7 @@ def self_test():
     self_test_20dec_mpc(wheelbase)
     self_test_21dec_box(wheelbase)
     self_test_23dec_gain(wheelbase)
+    self_test_23dec_fuzzy(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))
