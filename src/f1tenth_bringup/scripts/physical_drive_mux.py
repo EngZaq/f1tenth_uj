@@ -743,9 +743,9 @@ def self_test_guard_length():
     assert tt.length_is_total and not tab.length_is_total
     total_want = {}
     for a, v, L, ext in ((5.0, 0.5, 0.20, False), (5.0, 1.0, 0.50, False), (5.0, 1.5, 0.50, False),
-                         (5.0, 2.0, 0.50 * (2.0 / 1.5) ** 2, True), (15.0, 0.5, 0.20, False), (15.0, 0.7, 0.245, False),
-                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.75, False), (15.0, 1.75, 0.925, False),
-                         (15.0, 2.0, 1.10, False), (15.0, 2.5, 1.60, False), (15.0, 3.0, 2.30, False)):   # 23 Dec rows
+                         (5.0, 2.0, 0.50 * (2.0 / 1.5) ** 2, True), (15.0, 0.5, 0.20, False), (15.0, 0.7, 0.3185, False),
+                         (15.0, 1.0, 0.65, False), (15.0, 1.5, 0.95, False), (15.0, 1.75, 1.20, False),
+                         (15.0, 2.0, 1.45, False), (15.0, 2.5, 1.95, False), (15.0, 3.0, 2.50, False)):   # 23 Dec 13:40
         kw, st = guard_call('brake_table', 'arc', tt, a, v, 0.0, None, None, True, 2.2)
         assert abs(st['length_m'] - L) < 1e-4 and st['length_extrapolated'] == ext, (a, v, st)
         assert abs(kw['lookahead_travel_m'] - L) < 1e-9, (a, v, kw)

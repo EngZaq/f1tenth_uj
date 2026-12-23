@@ -18,15 +18,20 @@
 #   1.83-2.01 m); 2.83 m/s 1.66 m, 2.06 m/s 1.27 m (AMCL); about 2.1 m/s^2 + 0.1 s -> 3.0: 2.3, 2.5: 1.6, 2.0: 1.1,
 #   1.5: 0.69 -> 0.75 (the bends of the 3.0 race run at 1.3-1.5 m/s). Same day: session.sh guard path default plan
 #   (the race line), so the longer rows do not reach the walls in the bends.
+# 23 Dec 13:40 (Moatasem, after G3a 20261223_134033: MPC 2.0, a person stepped in from the side): the guard fired
+#   with the person 0.93 m past the bumper (1.05 m from the LiDAR); 2.00 m/s -> rest 0.98 m (EKF), 1.1 s; the bumper
+#   would have reached his spot. 15 A rows = measured brake distance + v x 0.1 s (detection / latency) + 0.25 m:
+#   1.0: 0.30 -> 0.65, 1.5: 0.55 -> 0.95, 2.0: 0.98 -> 1.45, 2.5: ~1.45 -> 1.95, 3.0: ~1.95 -> 2.50 m.
+#   A step-in closer than the brake distance cannot be stopped by any length: walk-ins only at <= 1.0 m/s.
 length_is_total: true
 rows:
   - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.5, length_m: 0.75, source: "Moatasem 23 Dec: ~2.1 m/s^2 + 0.1 s = 0.69 m (bend speed of the 3.0 race)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 1.10, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 1.60, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
-  - {current_a: 15, speed_mps: 3.0, length_m: 2.30, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
+  - {current_a: 15, speed_mps: 1.0, length_m: 0.65, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
+  - {current_a: 15, speed_mps: 1.5, length_m: 0.95, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 1.45, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 1.95, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 2.50, source: "Moatasem 23 Dec 13:40: brake distance + v x 0.1 s + 0.25 m (G3a 2.0 m/s -> 0.98 m; 22 Dec 2.96 m/s -> 1.6-2.0 m)"}
 d_brake_rows:
   - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
   - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}
