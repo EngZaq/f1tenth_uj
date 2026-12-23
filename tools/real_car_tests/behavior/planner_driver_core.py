@@ -22,8 +22,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from follow_core import EMPTY_MEMORY, confirm_obstacles, remember_obstacles, speed_command, stitch_start  # noqa: E402
-from frenet_core import xy_to_sd  # noqa: E402
-from local_planner_core import PlannerParams, frenet_slope, plan  # noqa: E402
+from frenet_core import sd_to_xy, xy_to_sd  # noqa: E402
+from local_planner_core import PlannerParams, PlanResult, frenet_slope, plan  # noqa: E402
 from swerve_core import line_curvature, swerve  # noqa: E402
 from obstacle_detector_core import DetectorParams, detect  # noqa: E402
 from map_core import on_map_wall, room_ahead, room_max  # noqa: E402
@@ -61,6 +61,7 @@ class PlanDriverParams:
     offsets: tuple = None           # 22 Dec: sideways offsets to try (m); None = PlannerParams' 0.15 m steps
     blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
                                     # at a gap that is just too small: X3b, 22 Dec)
+    free_line: bool = False         # 23 Dec (S2, opt-in): no box near the line = follow the race line itself
     # 23 Dec (opt-in): a box in the MIDDLE of the line
     wall_dist: object = None        # swerve_core.WallDist: walls exact in corners (swerve)
     swerve: bool = False            # a box ON the line: swerve_core's search instead of plan()
@@ -127,6 +128,7 @@ class PlanDriver:
         self.mem = EMPTY_MEMORY
         self.prev_plan = (np.zeros(0), np.zeros(0))
         self.last_offset = 0.0
+        self.free = True                    # free_line: on the race line, no box near it
         self.swerving = False
         self.kappa = line_curvature(path) if p.swerve else None
         self.latch = None
@@ -174,6 +176,31 @@ class PlanDriver:
             s, d, r = s[lane], d[lane], r[lane]
         return s, d, r
 
+    # -------------------------------------------------------------- 23 Dec: no box = the race line
+    def on_free_line(self, s0, d0, os_, od, orr, pp):
+        """No box near the line: the follower gets the race line, as in a race without the planner, also when it cuts a
+        bend. S2 (23 Dec): Pure Pursuit cut the far hairpin by 0.39 m; the return to the line planned from there needed
+        too much steering, so an offset was kept and |d| > 0.25 m counted as AVOID (0.5 m/s) with no box there.
+        After a box the car first comes back on the planned path (to 0.15 m), then the race line takes over."""
+        if np.size(os_):
+            rel = np.asarray(os_, float) - s0
+            if self.path.closed:
+                rel = (rel + self.path.length / 2) % self.path.length - self.path.length / 2
+            near = (rel > -0.6) & (rel < pp.horizon + 0.5) & (np.abs(od) - orr < pp.half_width + pp.margin + 0.35)
+            if near.any():
+                self.free = False
+                return False
+        self.free = self.free or abs(d0) <= 0.15
+        return self.free
+
+    def line_result(self, s0):
+        """the race line from 0.5 m behind the car to the horizon, as a plan with offset 0"""
+        s = s0 + np.arange(-0.5, self.pp.horizon, 0.1)
+        if not self.path.closed:
+            s = s[(s >= 0) & (s <= self.path.length)]
+        x, y = sd_to_xy(self.path, s, np.zeros(s.size))
+        return PlanResult(0, 0.0, 0.0, np.asarray(x), np.asarray(y), s, np.zeros(s.size), 1, 1)
+
     # -------------------------------------------------------------- 23 Dec: a box on the line
     swerve_why = None
 
@@ -216,7 +243,10 @@ class PlanDriver:
         if self.was_blocked and p.blocked_extra > 0:
             pp = replace(pp, margin=pp.margin + p.blocked_extra)
         res = None
-        if p.swerve and p.room is not None and self.need_swerve(s0, d0, os_, od, orr, pp):
+        free = p.free_line and self.on_free_line(s0, d0, os_, od, orr, pp)
+        if free:
+            res, stitched, self.swerving = self.line_result(s0), False, False
+        elif p.swerve and p.room is not None and self.need_swerve(s0, d0, os_, od, orr, pp):
             prev = self.prev_plan if self.swerving else None
             keep = p.half_width + p.wall_margin
             # a swerve under way (or a stop beside the box) may be finished with a smaller margin to the box
@@ -242,8 +272,9 @@ class PlanDriver:
                 self.latch = 'BLOCKED'
             return dict(stop, latch=self.latch, state='BLOCKED', reason='BLOCKED', s=s0, d=d0, n_obs=int(os_.size))
         self.last_offset = res.offset
-        self.prev_plan = (res.s, res.d)
-        avoiding = abs(res.offset) > 1e-6 or abs(d0) > 0.25
+        # the next plan starts at the car, not on the line, if a box appears while the car cuts a bend
+        self.prev_plan = (np.zeros(0), np.zeros(0)) if free else (res.s, res.d)
+        avoiding = not free and (abs(res.offset) > 1e-6 or abs(d0) > 0.25)
         v_line = self.line_speed(s0, os_, od, orr, v_meas)          # 22 Dec; = speed_mps with the defaults
         v_cmd = speed_command(None, v_line, avoiding, min(p.v_avoid, p.speed_mps))
         if p.accel_up > 0:
@@ -254,7 +285,7 @@ class PlanDriver:
         self.tracker.path = self.make_path(res.x, res.y, closed=False)
         self.tracker.idx = None
         if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
-            self.tracker.mpc.ln = self.mpc_reference(res.s, res.d, v_cmd, v_meas)
+            self.tracker.mpc.ln = self.mpc_reference([] if free else res.s, [] if free else res.d, v_cmd, v_meas)
         tp = self.tracker.p
         if p.swerve_ld > 0 and self.swerving and v_meas is not None and v_meas < 1.0:
             # 23 Dec: a shorter lookahead cuts the corner of a short swerve less (box corner side)
