@@ -96,6 +96,9 @@ DEFAULTS = dict(
     box_t_react_s=0.30, box_map_yaml='', scan_topic='/scan',
     fuzzy_speed='off',
 )
+# 24 Dec (SIMULATION ONLY): controller ann = the steering network of ann_steer.py (AI project) in the MPC's place, with
+#   the MPC's parameters (mpc_steer_gain, limits); the ROS node refuses it. With fuzzy_speed on, a neural network steers
+#   and a fuzzy system sets the speed. python3 sim_ann_fuzzy.py compares it with the MPC.
 # 23 Dec (opt-in, default fuzzy_speed off = today's driver, unchanged): the fuzzy speed supervisor of the AI project
 #   (fuzzy_speed.py: two Mamdani systems, 12 rules written from the car's measured grip, tracking error and AMCL
 #   numbers). Every tick it scales the speed profile's target by 0.6-1.05 (never above v_max_mps, or speed_mps without
@@ -187,8 +190,8 @@ def validate(p):
     if not (math.isfinite(v) and 0.0 <= v <= 0.6):
         raise ValueError('steer_delay_s %r outside [0, 0.6]' % (q['steer_delay_s'],))
     q['steer_delay_s'] = v
-    if q['controller'] not in ('pp', 'mpc', 'mpc_shadow'):                    # 16 Dec
-        raise ValueError('controller %r: pp, mpc or mpc_shadow' % (q['controller'],))
+    if q['controller'] not in ('pp', 'mpc', 'mpc_shadow', 'ann'):             # 16 Dec; 24 Dec: ann (simulation only)
+        raise ValueError('controller %r: pp, mpc, mpc_shadow or ann' % (q['controller'],))
     for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
                       ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5),
                       ('mpc_r_du', 1.0, 200.0), ('mpc_steer_gain', 0.8, 1.4)):
@@ -354,7 +357,7 @@ class Tracker:
             from map_core import load_map
             self.box = BoxSpeed(path, self.p.box, load_map(self.p.box_map_yaml) if self.p.box_map_yaml else None)
         self.mpc = None
-        if self.p.controller in ('mpc', 'mpc_shadow'):   # 16 Dec
+        if self.p.controller in ('mpc', 'mpc_shadow', 'ann'):   # 16 Dec; 24 Dec: ann = ann_steer.py in the MPC's place
             p = self.p
             v = self.profile if self.profile is not None else np.full(path['n'], p.speed_mps)
             self.mpc_gl = p.mpc_steer_gain                                    # 23 Dec: left (and right if no right)
@@ -366,8 +369,14 @@ class Tracker:
             if not np.any(kap):                     # a path without a curvature column: from the heading
                 dyaw = np.diff(np.unwrap(np.append(path['yaw'], path['yaw'][0])))
                 kap = np.convolve(dyaw / np.maximum(path['seg'], 1e-6), np.ones(5) / 5, mode='same')
-            self.mpc = mpc_core.MPC(mpc_core.Path(path['x'], path['y'], path['yaw'], kap, v),
-                                    p=model, delay=p.mpc_delay_s, dt=dt, N=int(round(p.mpc_horizon_s / dt)),
+            line = mpc_core.Path(path['x'], path['y'], path['yaw'], kap, v)
+            if p.controller == 'ann':
+                from ann_steer import AnnSteer
+                self.mpc = AnnSteer(line, dt=dt, delay=p.mpc_delay_s, tau=p.mpc_tau_s, wheelbase=self.L,
+                                    steer_left=p.max_steer_left_rad * self.mpc_gl,
+                                    steer_right=p.max_steer_right_rad * self.mpc_gr, bias_max=p.mpc_offset_max_rad)
+            else:
+                self.mpc = mpc_core.MPC(line, p=model, delay=p.mpc_delay_s, dt=dt, N=int(round(p.mpc_horizon_s / dt)),
                                     tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad * self.mpc_gl,
                                     steer_right=p.max_steer_right_rad * self.mpc_gr, xte_stop=1e9, herr_stop=1e9,
                                     bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s,
@@ -553,7 +562,7 @@ class Tracker:
                 # 23 Dec: the MPC's angle is what the car gets; the command = that / the gain of that side (1.0: unchanged)
                 u = float(out[0])
                 steer_mpc = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, u / (self.mpc_gl if u > 0 else self.mpc_gr)))
-                if p.controller == 'mpc':
+                if p.controller in ('mpc', 'ann'):
                     steer = steer_mpc
                 else:                               # mpc_shadow: PP drives, the MPC is told what was really sent
                     self.mpc.correct_last(steer * (self.mpc_gl if steer > 0 else self.mpc_gr))
@@ -1187,6 +1196,30 @@ def self_test_23dec_fuzzy(wheelbase):
           % (f20['lap'], f20['mx'], f25['lap'], f25['mx'], fz['lap'], fz['mx']))
 
 
+def self_test_24dec_ann(wheelbase):
+    """24 Dec controller ann (AI project, simulation only): the steering network of ann_steer.py + fuzzy_speed on, on the
+    22 Dec GA line it never saw, with GA-5's settings on the learned car: 3 laps without a stop, max XTE and lap time
+    close to the MPC's; pp stays the default."""
+    import ann_steer
+    import steer_nn
+    ann_steer.self_test()
+    assert validate({}).controller == 'pp' and Tracker(oval_path(4.0, 1.5), {}, wheelbase).mpc is None
+    path = load_path(HERE / 'testdata/path_20261222_ga.csv')
+    L, r = path['length'], {}
+    for c in ('mpc', 'ann'):
+        q = dict(controller=c, speed_mps=3.0, accel_mps2=1.5, speed_profile=True, v_max_mps=3.0, a_lat_mps2=2.5,
+                 a_accel_mps2=1.5, lookahead_gain_s=0.8, lookahead_max_m=2.2, max_xte_m=0.6, max_heading_err_deg=45.0,
+                 mpc_steer_gain=1.15, fuzzy_speed='on')
+        o, _ = simulate(path, q, wheelbase, laps=3.0, plant=steer_nn.NNPlant(wheelbase=wheelbase),
+                        noise=(0.015, 0.3, 0.3), seed=0)
+        t = [float(o['t'][np.nonzero(o['s'] >= n * L)[0][0]]) for n in (1, 3) if np.any(o['s'] >= n * L)]
+        assert o['s'][-1] >= 2.99 * L and not any(o['reason']) and len(t) == 2, (c, o['s'][-1] / L)
+        r[c] = ((t[1] - t[0]) / 2, float(np.abs(o['xte_true'][o['s'] >= 0.3 * L]).max()))
+    assert r['ann'][1] < r['mpc'][1] + 0.04 and abs(r['ann'][0] - r['mpc'][0]) < 0.3, r
+    print('PASS 24 Dec controller ann (network steers, fuzzy sets the speed, 22 Dec GA line, learned car: lap %.2f s max '
+          'XTE %.3f m; MPC + fuzzy %.2f s %.3f m)' % (r['ann'] + r['mpc']))
+
+
 def self_test_21dec_box(wheelbase, verbose=True):
     """21 Dec box_speed: oval (straights 12 m), box (0.30 m) on the line at x 8; car already at race speed at x 0.
     on: PP and MPC at 1.0 / 2.0 / 3.0 m/s brake to rest before the box (range 6 m above 2 m/s); steering unchanged;
@@ -1260,6 +1293,7 @@ def self_test():
     self_test_21dec_box(wheelbase)
     self_test_23dec_gain(wheelbase)
     self_test_23dec_fuzzy(wheelbase)
+    self_test_24dec_ann(wheelbase)
     # parameters
     try:
         validate(dict(speed_mps=3.01))
@@ -1482,6 +1516,8 @@ def main_node():
                     vals[k] = float(vals[k])
             if not vals['path_csv']:
                 raise SystemExit('pure_pursuit_driver: -p path_csv:=<race_path.py CSV> is required')
+            if vals['controller'] == 'ann':          # 24 Dec: never on the car: tested in simulation only
+                raise SystemExit('pure_pursuit_driver: controller:=ann is for simulation only (sim_ann_fuzzy.py)')
             self.tr = Tracker(load_path(vals['path_csv']), vals)
             p = self.tr.p
             self.tfb = Buffer(cache_time=Duration(seconds=10.0))
