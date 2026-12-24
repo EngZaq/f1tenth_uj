@@ -916,8 +916,10 @@ class AutoStart:
 
 
 def loc_check_on(driver, max_m):
-    """21 Dec (B1): the check runs with --driver pure_pursuit (AMCL) and arm_scan_check_m > 0"""
-    return driver == 'pure_pursuit' and float(max_m) > 0.0
+    """21 Dec (B1): the check runs with the drivers that follow the AMCL pose and arm_scan_check_m > 0. 24 Dec: also with
+    behavior. 23 Dec: 4 runs were armed after the car was carried back to the tape, AMCL still 4.4-5.3 m further on: the
+    planner saw every wall as a box and stood in STOP. This check refuses those 4 starts (replayed)"""
+    return driver in ('pure_pursuit', 'behavior') and float(max_m) > 0.0
 
 
 def arm_scan_check(fm, scan, amcl, max_m=ARM_SCAN_CHECK_M, max_deg=ARM_SCAN_CHECK_DEG, scan_age=0.0,
@@ -1094,6 +1096,7 @@ def self_test_21dec_loc():
     blind = arm_scan_check(fm, ([float('inf')] * len(scan[0]), scan[1], scan[2]), truth, laser=laser)
     assert not blind['ok'] and 'usable' in blind['text']
     assert loc_check_on('pure_pursuit', 0.15) and not loc_check_on('pure_pursuit', 0.0) and \
+        loc_check_on('behavior', 0.15) and not loc_check_on('behavior', 0.0) and \
         not loc_check_on('reactive', 0.15)
     # state machine: a failed check refuses the options press (event LOCALIZATION_MISMATCH, no AUTO request)
     m = AutoHold()
@@ -2080,7 +2083,7 @@ def main_run(args):
             'AMCL or an input is missing (--arm-scan-check-m / SESSION_ARM_SCAN_CHECK_M 0 = off)%s'
             % (AMCL_TOPIC, ARM_FIT_ALONG_M, ARM_FIT_ACROSS_M, ARM_FIT_YAW_DEG, args.arm_scan_check_m,
                args.arm_scan_check_deg, '' if node.loc.has_map() else '. NO /map YET (map_republisher?)')
-            if loc_on else 'off (%s)' % ('driver %s: no AMCL' % args.driver if args.driver != 'pure_pursuit'
+            if loc_on else 'off (%s)' % ('driver %s: no AMCL' % args.driver if args.driver not in ('pure_pursuit', 'behavior')
                                         else 'arm_scan_check_m 0')))
         bad = auto_problems(st, drv, n_exp, conv, steer_issue, timeout_ok, speed_max, gain, gate, args.driver)
         if bad:
