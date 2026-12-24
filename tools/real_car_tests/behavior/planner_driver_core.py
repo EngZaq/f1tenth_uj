@@ -59,6 +59,8 @@ class PlanDriverParams:
     room_check: str = 'window'      # 22 Dec: 'window' = the smallest room of the next room_ahead_m limits every
                                     # offset; 'path' = each candidate is checked against the room at its own points
     offsets: tuple = None           # 22 Dec: sideways offsets to try (m); None = PlannerParams' 0.15 m steps
+    clear_scans: int = 0            # 24 Dec: > 0: a remembered box the laser looks straight through in this many scans
+                                    # is forgotten at once (0 = as before: kept memory_s whatever the laser sees)
     blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
                                     # at a gap that is just too small: X3b, 22 Dec)
     pose_fix: bool = False          # 23 Dec: drive on the pose the scan-to-map fit gives, not only find boxes with it
@@ -127,6 +129,8 @@ class PlanDriver:
         self.tracker, self.make_path, self.select = tracker, make_path, select
         self.prev_xy = (np.zeros(0), np.zeros(0))
         self.mem = EMPTY_MEMORY
+        self.thru = {}                      # clear_scans: (x, y) of a remembered box -> scans in a row seen through
+        self.n_cleared = 0
         self.prev_plan = (np.zeros(0), np.zeros(0))
         self.last_offset = 0.0
         self.fix = np.zeros(3)              # pose_fix: smoothed correction (m, m, rad) at the car
@@ -165,6 +169,8 @@ class PlanDriver:
         ok = confirm_obstacles(*self.prev_xy, mx, my, self.p.confirm_tol)
         self.prev_xy = (mx, my)
         self.mem = remember_obstacles(self.mem, mx[ok], my[ok], mr[ok], now, self.p.memory_s, self.p.confirm_tol)
+        if self.p.clear_scans > 0 and self.mem[0].size:
+            self.forget_seen_through(scan, pose_at_scan, now)
         if self.mem[0].size == 0:
             return np.zeros(0), np.zeros(0), np.zeros(0)
         s, d = xy_to_sd(self.path, self.mem[0], self.mem[1])
@@ -178,6 +184,43 @@ class PlanDriver:
             s, d, r = s[lane], d[lane], r[lane]
         return s, d, r
 
+    # -------------------------------------------------------------- 24 Dec: a remembered box must still be there
+    def forget_seen_through(self, scan, pose, now):
+        """Drop remembered boxes the laser now looks straight through. 22 Dec laps without a box: the detector took a wall
+        for a box in 0.1-1.6 % of the scans, the 2 s memory made 2-7 % of them. Only proof counts: beams aimed at the
+        middle of the box that come back from clearly behind it, in clear_scans scans in a row. A silent beam, something
+        in front, out of view or out of range prove nothing, so the box is kept (the memory's own job, F20)."""
+        p, (mx, my, mr, mt) = self.p, self.mem
+        if p.off_map is not None and p.off_map.p.align:
+            pose = tuple(np.asarray(pose, float) + np.asarray(p.off_map.fix, float))    # where the boxes were placed from
+        x, y, th = pose
+        lx, ly = x + p.lidar_x * math.cos(th), y + p.lidar_x * math.sin(th)
+        rng = np.asarray(scan.ranges, float)
+        inc, a0 = float(scan.angle_increment), float(scan.angle_min)
+        keep, thru = np.ones(mx.size, bool), {}
+        for i in range(mx.size):
+            if mt[i] >= now:                                # seen in this scan
+                continue
+            key = (float(mx[i]), float(my[i]))
+            n = self.thru.get(key, 0)
+            dist = math.hypot(mx[i] - lx, my[i] - ly)
+            b = (math.atan2(my[i] - ly, mx[i] - lx) - th + math.pi) % (2 * math.pi) - math.pi
+            if 0.3 < dist <= p.detector.max_detect_range and abs(b) <= math.radians(100.0):
+                half = math.atan2(min(0.10, max(0.04, float(mr[i]) - p.inflate)), dist)
+                k0, k1 = int(math.ceil((b - half - a0) / inc)), int(math.floor((b + half - a0) / inc))
+                q = rng[max(0, k0):max(0, k1 + 1)]
+                with np.errstate(invalid='ignore'):
+                    q = q[np.isfinite(q) & (q >= scan.range_min) & (q <= scan.range_max)]
+                if q.size >= 4:
+                    n = n + 1 if np.mean(q > dist + 0.12) >= 0.9 else 0
+            if n >= p.clear_scans:
+                keep[i] = False
+                self.n_cleared += 1
+            else:
+                thru[key] = n
+        self.thru = thru
+        self.mem = (mx[keep], my[keep], mr[keep], mt[keep])
+
     # -------------------------------------------------------------- 23 Dec: the pose the walls give
     def fixed_pose(self, at_scan, pose):
         """pose moved by the scan-to-map correction (off_map_core.align*), smoothed over about 3 scans so a single bad fit
@@ -189,7 +232,7 @@ class PlanDriver:
         return float(at_scan[0] + dx + c * rx - s * ry), float(at_scan[1] + dy + s * rx + c * ry), float(pose[2] + dth)
 
     # -------------------------------------------------------------- 23 Dec: no box = the race line
-    def on_free_line(self, s0, d0, os_, od, orr, pp):
+    def on_free_line(self, s0, d0, os_, od, orr, pp, slope=0.0):
         """No box near the line: the follower gets the race line, as in a race without the planner, also when it cuts a
         bend. S2 (23 Dec): Pure Pursuit cut the far hairpin by 0.39 m; the return to the line planned from there needed
         too much steering, so an offset was kept and |d| > 0.25 m counted as AVOID (0.5 m/s) with no box there.
@@ -202,6 +245,12 @@ class PlanDriver:
             if near.any():
                 self.free = False
                 return False
+        # 24 Dec: this far off the line the follower refuses the race line and the car would stand still for good
+        # (22 Dec 14:45, a start 0.43 m beside the line): come back on a planned path instead, as after a box
+        t = self.tracker.p
+        if abs(d0) > t.max_xte_m - 0.05 or abs(math.degrees(math.atan(slope))) > t.max_heading_err_deg - 5.0:
+            self.free = False
+            return False
         self.free = self.free or abs(d0) <= 0.15
         return self.free
 
@@ -257,7 +306,7 @@ class PlanDriver:
         if self.was_blocked and p.blocked_extra > 0:
             pp = replace(pp, margin=pp.margin + p.blocked_extra)
         res = None
-        free = p.free_line and self.on_free_line(s0, d0, os_, od, orr, pp)
+        free = p.free_line and self.on_free_line(s0, d0, os_, od, orr, pp, slope_car)
         if free:
             res, stitched, self.swerving = self.line_result(s0), False, False
         elif p.swerve and p.room is not None and self.need_swerve(s0, d0, os_, od, orr, pp):

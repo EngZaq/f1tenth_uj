@@ -76,7 +76,7 @@ BEHAVIOR_SOURCES = {
     'local_planner_core.py': 'af0fdb26ef47',
     'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': 'c95642c51ddd',
+    'planner_driver_core.py': '8292414d0873',
     'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
@@ -122,6 +122,9 @@ DEFAULTS = dict(
     pose_fit='off',
     free_line='plan',         # 23 Dec: 'race' = no box near the line: follow the race line itself (S2: AVOID in a hairpin)
     box_on_line='stop',       # 23 Dec: 'around' = a box in the MIDDLE of the line is passed too (swerve_core)
+    # 24 Dec: 3 = a remembered box the laser looks straight through in 3 scans in a row is forgotten; 0 = as before
+    # (every box is kept 2 s, also a wall that looked like a box for a moment)
+    box_clear_scans=0,
     blocked_extra_m=0.0,      # 23 Dec: 0.05 = no stop-and-go at a gap that is just too small
     # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
@@ -229,6 +232,10 @@ def validate(p):
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    n = float(q['box_clear_scans'])                                        # 24 Dec
+    if n not in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+        raise ValueError('box_clear_scans %r must be 0 (off) or 2 to 10' % (q['box_clear_scans'],))
+    q['box_clear_scans'] = int(n)
     v = float(q['speed_mps'])                                              # 22 Dec: race speeds
     if v > FTG_MAX_MPS:
         if v > RACE_CEILING:
@@ -317,6 +324,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
     pp.free_line = q['free_line'] == 'race'
     pp.pose_fix = q['pose_fit'] == 'drive'
+    pp.clear_scans = q['box_clear_scans']
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
@@ -404,6 +412,52 @@ def self_test_22dec_race():
           % ' / '.join('%.2f' % c for c in caps))
 
 
+def self_test_24dec_false_stop():
+    """24 Dec: a remembered box is forgotten when the laser looks through it (box_clear_scans), kept when something hides
+    it or the laser is silent; free_line race comes back from far beside the line instead of standing still"""
+    assert validate({})['box_clear_scans'] == 0, 'box_clear_scans off by default'
+    for bad in (1, -1, 11, 2.5):
+        try:
+            validate(dict(box_clear_scans=bad))
+        except ValueError:
+            continue
+        raise AssertionError('accepted box_clear_scans %r' % bad)
+    xs, pose, ghost = np.arange(-1.0, 12.0, 0.05), (0.0, 0.0, 0.0), (3.0, 0.0)
+
+    def left(clear, after, silent=False):
+        """boxes remembered 6 scans (0.3 s) after the box is replaced by `after`"""
+        pl = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, box_clear_scans=clear)), xs, np.zeros_like(xs),
+                   closed=False, wheelbase=0.26).planner
+        for k in range(10):
+            sc = rd.raycast(_corridor(2.2, box=ghost if k < 4 else after), pose)
+            if k >= 4 and silent:
+                r = np.array(sc.ranges, float)
+                r[np.abs(sc.angle_min + sc.angle_increment * np.arange(r.size)) < 0.15] = np.inf
+                sc.ranges = r
+            pl.update_boxes(sc, pose, 0.05 * k)
+            assert k != 3 or pl.mem[0].size == 1, 'the box is remembered while it is there'
+        return int((np.hypot(pl.mem[0] - ghost[0], pl.mem[1] - ghost[1]) < 0.4).sum())
+    assert left(0, None) == 1, 'default: kept 2 s, as before'
+    assert left(3, None) == 0, 'box_clear_scans 3: seen through = forgotten'
+    assert left(3, ghost) == 1, 'a real box stays'
+    assert left(3, (1.5, 0.0)) == 1, 'a box hidden behind another one is kept'
+    assert left(3, None, silent=True) == 1, 'silent beams prove nothing: kept'
+
+    def beside(d, **kw):
+        bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, fallback_action='stop', free_line='race', **kw)), xs,
+                   np.zeros_like(xs), closed=False, wheelbase=0.26)
+        for k in range(30):
+            p = (0.0, d, 0.0)
+            o = bd.step(rd.raycast(_corridor(2.2), p), 0.05 * k, p, p, 0.3, 0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02,
+                        std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+        return o
+    assert beside(0.05)['state'] == 'FOLLOW' and beside(0.05)['speed'] > 0.2
+    o = beside(0.45)                       # more than max_xte_m 0.4 from the line
+    assert o['speed'] > 0.1 and o['used'] == 'planner', ('0.45 m beside the line: stands still', o)
+    print('PASS 24 Dec false stops: a box seen through is forgotten in 3 scans, a real / hidden / silent one is kept; '
+          'free_line race drives back from 0.45 m beside the line (%s)' % o['state'])
+
+
 def self_test():
     probs = sources_problems()
     assert not probs, 'vendored behaviour files differ from BEHAVIOR_SOURCES: %s' % probs
@@ -485,6 +539,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('accepted %r' % (bad,))
+    self_test_24dec_false_stop()
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)
@@ -544,6 +599,18 @@ def _pose_of(msg):
     return (p.position.x, p.position.y, _yaw_q(p.orientation))
 
 
+def _stamp(msg):
+    return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+
+def stamped_odom(odom):
+    """odom_at(t): odometry pose at a STAMP, interpolated, as the TF buffer gives it to the node"""
+    st = np.array([_stamp(m) for _, m in odom])
+    P = np.array([_pose_of(m) for _, m in odom])
+    P[:, 2] = np.unwrap(P[:, 2])
+    return lambda t: tuple(float(np.interp(t, st, P[:, k])) for k in range(3))
+
+
 def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
     """Step the behaviour driver on a recorded run (data = {topic: [(t, msg)]}) at every recorded AUTO_ACTIVE scan.
     Pose = the latest AMCL pose (q['amcl_pose_topic']) composed with the odometry (odom_topic) at the scan stamp, as
@@ -555,19 +622,18 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
     spd = data.get(q['speed_topic']) or []
     if not scans or not amcl or not odom:
         raise SystemExit('replay needs %s, %s and %s in the bag' % (q['scan_topic'], q['amcl_pose_topic'], odom_topic))
-    ot = [t for t, _ in odom]
+    # 23 Dec: the AMCL correction needs the odometry at the AMCL STAMP. The record time is 53-89 ms later (R1): at 1 m/s and
+    # 1 rad/s that alone is 5-9 cm and 3-5 deg, and walls became boxes that the car never saw (R1: 16 % -> 0 %).
     at = [t for t, _ in amcl]
     vt = [t for t, _ in spd]
     st_t, st_v = rd.status_series(data)
     bd = build(q, path_x, path_y, closed=True)
 
-    def odom_at(t):
-        i = max(0, bisect.bisect_right(ot, t) - 1)
-        return _pose_of(odom[i][1])
+    odom_at = stamped_odom(odom)
     corr = []
     for t, m in amcl:
         c = m.pose.covariance
-        corr.append((ppd.correction(_pose_of(m), odom_at(t)),
+        corr.append((ppd.correction(_pose_of(m), odom_at(_stamp(m))),
                      math.sqrt(max(c[0], c[7], 0.0)), math.degrees(math.sqrt(max(c[35], 0.0)))))
     rows, t0 = [], scans[0][0]
     amcl_age_of = AmclAge()
@@ -579,7 +645,7 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
         if k < 0:
             continue
         C, sxy, syaw = corr[k]
-        pose = ppd.compose(C, odom_at(t))
+        pose = ppd.compose(C, odom_at(_stamp(sc)))
         i = bisect.bisect_right(vt, t) - 1
         v = spd[i][1].twist.twist.linear.x if i >= 0 else 0.0
         r = bd.step(sc, t, pose, pose, v, t, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=sxy, std_yaw_deg=syaw,
