@@ -5334,7 +5334,8 @@ def drive_session(args, p, prof, r, node):
                     (w['status'] or {}).get('reason'), w.get('erpm')))
     finally:
         # Each cleanup step is guarded: a failure in one must not skip the zero or the bag stop.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl+C must not cut the zero short
+        for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # a second Ctrl+C (25 Dec: or stop / a lost SSH)
+            signal.signal(sg, signal.SIG_IGN)                       # must not cut the zero or the bag close short
         try:
             # Zero for at least min_post_stop_zero_s whatever happened above.
             t_zero = time.monotonic() + float(r['min_post_stop_zero_s'])

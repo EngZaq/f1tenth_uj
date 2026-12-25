@@ -2244,7 +2244,8 @@ def main_run(args):
                                                                  (mux or {}).get('reason'), dst.get('stop') or
                                                                  dst.get('selection')))
         finally:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # 25 Dec: stop / pkill / a lost SSH while the
+                signal.signal(sg, signal.SIG_IGN)                       # bag closes must not cut the closing short
             t_zero = time.monotonic() + 1.0
             while time.monotonic() < t_zero:
                 try:

@@ -657,10 +657,46 @@ env_up() {
 
 PKILL_LIST="joy_node pure_pursuit amcl t1b_stop_converter bmi160 static_transform_publisher vesc_driver vesc_to_odom rf2o slam_toolbox physical_drive_mux richbeam real_car_test.launch ekf_node ekf_shadow_inputs ekf_inputs_node ps4_link_node reactive_driver odom_consistency_monitor map_republisher behavior_driver"
 
+finish_run() {   # 25 Dec: a supervisor / runner that still runs is asked to finish (one SIGTERM = the same end as q: STOP,
+                 # bag closed, events + summary written) and waited for, BEFORE Ctrl-C / pkill. 23 Dec 154451 and 163135:
+                 # no supervisor_events.csv / status.jsonl (pkill -f pure_pursuit also matches "--driver pure_pursuit")
+    local n="${SESSION_FINISH_S:-30}" i pids   # 23 Dec: 39 runs closed in 1.7-6.2 s
+    pids=$(pids_for 'auto_supervisor\.py --driver'; pids_for 'run_test\.py --test')
+    [ -n "$pids" ] || return 0
+    pids=$(echo $pids)
+    printf '\033[31mTHE RUN IS STILL OPEN (pid %s): closing it first, as q does (max %s s). Do not press anything.\033[0m\n' "$pids" "$n"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null
+    for i in $(seq 1 "$n"); do
+        # shellcheck disable=SC2086
+        kill -0 $pids 2>/dev/null || { echo "  run closed after ~$i s"; return 0; }
+        sleep 1
+    done
+    echo "  the run did not close in $n s: killed, check its bag"
+    # shellcheck disable=SC2086
+    kill -KILL $pids 2>/dev/null   # it ignores SIGTERM while it closes, so pkill below would not end a hung one
+    return 1
+}
+
+battery_note() {   # 25 Dec: Jetson battery reminder from the uptime. 23 Dec: 4 power losses at 94 / 105 / 97 / 103 min
+                   # after boot, each cut the running bag. SESSION_BATTERY_MIN (default 75, 0 = off). Prints only.
+    local lim="${SESSION_BATTERY_MIN:-75}" up
+    [[ "$lim" =~ ^[0-9]+$ ]] || lim=75
+    [ "$lim" = 0 ] && return 0
+    up=$(cut -d. -f1 "${SESSION_UPTIME_FILE:-/proc/uptime}" 2>/dev/null); [[ "$up" =~ ^[0-9]+$ ]] || return 0
+    up=$((up / 60))
+    if [ "$up" -ge "$lim" ]; then
+        printf '\a\033[31mJETSON BATTERY: %s min since boot (limit %s). SWAP IT BEFORE THIS RUN: on 23 Dec it died at 94-105 min.\033[0m\n' "$up" "$lim"
+    else
+        echo "[battery] Jetson up $up min; swap its battery at $lim min"
+    fi
+}
+
 do_clean() {
     say "clean: pkill -f each of: $PKILL_LIST; sleep 3; ros2 daemon stop; preflight.sh clean"
     [ "$DRY" = 1 ] && return 0
     local p
+    finish_run
     for p in $PKILL_LIST; do pkill -f "$p" 2>/dev/null && echo "  killed: $p"; done
     sleep 3
     ros2 daemon stop >/dev/null 2>&1
@@ -668,6 +704,7 @@ do_clean() {
 }
 
 do_stop() {
+    finish_run
     if use_tmux && tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
         local w
         for w in $(tmux list-windows -t "$TMUX_SESSION" -F '#W'); do tmux send-keys -t "$TMUX_SESSION:$w" C-c; done
@@ -1416,6 +1453,24 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     ( SESSION_START=yes; check_switches ) >/dev/null 2>&1 && { echo "FAIL 23 Dec SESSION_START=yes accepted"; f23=1; }
     [ $f23 = 0 ] && echo "PASS: session.sh 23 Dec: SESSION_LINE ga (default) takes the one maps_<date>*_ga folder of the newest date and the path_*_ga.csv of a folder (else its centre line), centre the other; SESSION_START_S (metres along the closed line, interpolated, heading of the segment) / SESSION_START_POSE (x y yaw_deg) -> AMCL seed with std 0.15 m / 8 deg (tape: unchanged), bad / out-of-range / both refused; SESSION_START=auto (AMCL seeded at the tape, run passes --start-locate <the race line>; with START_S / POSE or another value refused); the race phase saves SESSION_R1 (toggle default) / SESSION_AUTO_RESUME (0 default) and run passes --r1-mode / --auto-resume (old state files: toggle / 0); bad values refused; guard plan default in race with Pure Pursuit only (behavior / map: arc; fixed: none)."
     [ $f23 = 0 ] || fail=1
+    # 25 Dec: battery reminder, finish_run (a fake runner that needs 2 s to close is waited for)
+    local f25=0 fk="$t/f25"; mkdir -p "$fk"
+    echo "4440.5 1.0" > "$fk/up"; [[ "$(SESSION_BATTERY_MIN=75 SESSION_UPTIME_FILE="$fk/up" battery_note)" == "[battery] Jetson up 74 min"* ]] || { echo "FAIL 25 Dec battery 74 min"; f25=1; }
+    echo "4500.0 1.0" > "$fk/up"; [[ "$(SESSION_BATTERY_MIN=75 SESSION_UPTIME_FILE="$fk/up" battery_note)" == *"SWAP IT BEFORE THIS RUN"* ]] || { echo "FAIL 25 Dec battery 75 min"; f25=1; }
+    [ -z "$(SESSION_BATTERY_MIN=0 SESSION_UPTIME_FILE="$fk/up" battery_note)" ] || { echo "FAIL 25 Dec battery off"; f25=1; }
+    printf 'import signal, sys, time\ndef h(*a):\n    time.sleep(2)\n    open(sys.argv[1], "a").write("closed\\n")\n    sys.exit(0)\nsignal.signal(signal.SIGTERM, h)\nopen(sys.argv[1] + ".up", "w").close()\ntime.sleep(60)\n' > "$fk/fake.py"
+    local fp fo
+    python3 "$fk/fake.py" "$fk/log" & fp=$!
+    for _ in $(seq 1 50); do [ -e "$fk/log.up" ] && break; sleep 0.1; done
+    fo=$( pids_for() { case "$1" in auto*) kill -0 "$fp" 2>/dev/null && echo "$fp" ;; esac; }; SESSION_FINISH_S=10 finish_run ); wait "$fp" 2>/dev/null
+    [[ "$fo" == *"run closed after"* ]] && [ "$(cat "$fk/log" 2>/dev/null)" = closed ] || { echo "FAIL 25 Dec finish_run: $fo"; f25=1; }
+    python3 -c 'import signal, time, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], "w").close(); time.sleep(60)' "$fk/hung.up" & fp=$!
+    for _ in $(seq 1 50); do [ -e "$fk/hung.up" ] && break; sleep 0.1; done
+    fo=$( pids_for() { case "$1" in auto*) echo "$fp" ;; esac; }; SESSION_FINISH_S=2 finish_run ); wait "$fp" 2>/dev/null
+    [[ "$fo" == *"did not close in 2 s: killed"* ]] && ! kill -0 "$fp" 2>/dev/null || { echo "FAIL 25 Dec finish_run on a hung run: $fo"; f25=1; }
+    [ -z "$( pids_for() { :; }; finish_run )" ] || { echo "FAIL 25 Dec finish_run with no run"; f25=1; }
+    [ $f25 = 0 ] && echo "PASS: session.sh 25 Dec: Jetson battery reminder from the uptime (75 min default, 0 = off); stop / clean ask an open run to close as q does and wait for it before Ctrl-C / pkill (nothing printed when no run is open)."
+    [ $f25 = 0 ] || fail=1
     rm -rf "$t"
     [ $fail = 0 ] && echo "PASS: session.sh: AUTO launch lines = the 6 Dec ones (1.0 / 0.5 exact, 0.7), 1.2 AUTO refused; 12 Dec: race 1.5 line exact (vesc_t3_erpm13880, guard true, slam false), map / ftg-shadow 1.5 and race 2.0 / 1.6 refused; brake lines (+ odom_source:=ekf) and files (1.0 / 12 A exact, 1.5, 2.0, 2.5; 17 Dec 3.0 / 15 A exact), 20 A / 3.0 m/s at 5 A / 3.5 refused; every config file present; PP without the age override; joy deadzone 0.0. 11 Dec: race = the 6 Dec line + slam:=false and map_republisher; PP --profile (speed_profile, v_max = speed; profile minimum reported: R 0.5 -> 0.87, R 1.0 flat); ftg shadow line exact (0.2 cap at 0.3, = speed from 0.5), node info check flags /exploration/drive, foreign subscriptions and clients; PKILL_LIST + map_republisher / behavior_driver; 25 W + jetson_clocks check (25 W pinned passes; 15 W, an unpinned core / GPU, no nvpmodel refused with sudo nvpmodel -m <25W ID> + sudo jetson_clocks); judge waits for metadata.yaml + recorder exit before any replay (another dir's recorder does not block). 13 Dec: power gate (25 W + all 6 cores pinned; 5 of 6 refused) on map / race / brake / ftg-shadow, refused with exit 2 and the exact fix before anything starts; ftg shadow under nice -n 10 with compute_on_scan false. 13 Dec: race 2.0 only with --profile (line exact: vesc_t3_erpm18510, 15 A converter file, guard_decel_mps2:=2.2), 2.0 refused without --profile, in map / ftg-shadow and above 2.0; every other AUTO line unchanged (5 A). 17 Dec: race 2.5 / 3.0 --profile = the 2.0 line with the speed's VESC file (vesc_t3_erpm23140 / 27750), 15 A, guard_decel 2.2; refused without --profile, in map / ftg-shadow and above 3.0. No ROS."
     return $fail
@@ -1430,6 +1485,7 @@ case "$cmd" in
 esac
 [ "$DRY" = 1 ] && echo "(print only: nothing is started)"
 host_guard "$cmd"
+case "$cmd" in map|race|brake|ftg-shadow|run) [ "$DRY" = 1 ] || battery_note ;; esac   # 25 Dec
 case "$cmd" in
     clean) env_up; do_clean ;;
     map) [ "$DRY" = 1 ] || env_up; phase_map "$@" ;;
