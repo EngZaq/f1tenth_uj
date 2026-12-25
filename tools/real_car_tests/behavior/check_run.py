@@ -7,6 +7,10 @@ Reads the behaviour status topic (/behavior_driver/status, or /behavior_shadow/s
   states while moving, pose age p95, tick gap max, top speed, NO_POSE / DEAD_END / FALLBACK counts, and for box runs
   the distance at which the box was first seen, the speed at 1 m from it, the closest passing gap and the order of
   states (FOLLOW -> AVOID -> RETURN -> FOLLOW). Ends with PASS or FAIL per line of the gate.
+25 Dec: s1 and lap are gates for a track WITHOUT a box, so they now fail on any STOP / BLOCKED while the mux is in
+AUTO_ACTIVE (also when the car stopped and never moved again) and lap also needs FOLLOW >= 99 %. Before, lap said PASS for
+20261223_174729 (117 of 178 active ticks in STOP). Boxes that did not change the drive are printed, not failed.
+Reads .db3 and .db3.zstd (unpacked to a temporary folder, the run folder is not changed; needs the zstd program or the zstandard module).
 Standard library + numpy only; no ROS needed.
 """
 import argparse
@@ -14,17 +18,51 @@ import glob
 import json
 import os
 import sqlite3
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 
 import numpy as np
 
 
 def rows(path):
-    files = [path] if path.endswith('.db3') else sorted(glob.glob(os.path.join(path, '**', '*.db3'), recursive=True))
+    if path.endswith(('.db3', '.db3.zstd')):
+        files = [path]
+    else:
+        files = sorted(glob.glob(os.path.join(path, '**', '*.db3'), recursive=True))
+        files += [f for f in sorted(glob.glob(os.path.join(path, '**', '*.db3.zstd'), recursive=True))
+                  if f[:-len('.zstd')] not in files]
     if not files:
-        sys.exit('no .db3 under %s' % path)
+        sys.exit('no .db3 or .db3.zstd under %s' % path)
+    tmp = tempfile.mkdtemp(prefix='check_run_') if any(f.endswith('.zstd') for f in files) else None
+    try:
+        return read_rows(path, [unpack(f, tmp, i) if f.endswith('.zstd') else f for i, f in enumerate(files)])
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def unpack(f, tmp, i):
+    out = os.path.join(tmp, '%d.db3' % i)
+    if shutil.which('zstd'):
+        p = subprocess.run(['zstd', '-dqf', f, '-o', out], capture_output=True, text=True)
+        if p.returncode:
+            sys.exit('%s: cannot unpack: %s' % (f, p.stderr.strip()))
+        return out
+    try:
+        import zstandard
+    except ImportError:
+        sys.exit('%s: needs the zstd program (sudo apt install zstd) or the Python module zstandard' % f)
+    with open(f, 'rb') as a, open(out, 'wb') as b:
+        r = zstandard.ZstdDecompressor().stream_reader(a, read_across_frames=True)      # rosbag2 writes several frames
+        shutil.copyfileobj(r, b, 1 << 20)
+    return out
+
+
+def read_rows(path, files):
     out, topic = [], None
     for f in files:
         db = sqlite3.connect(f)
@@ -73,10 +111,19 @@ def main():
                                            ('%.3f' % age.max()) if age.size else '-'))
     print('tick gap max %s s' % (('%.3f' % gap.max()) if gap.size else '-'))
     print('top speed %.2f m/s; NO_POSE/POSE_STALE while moving %d, DEAD_END %d, FALLBACK %d' % (vmax, no_pose, dead, fb))
+    act = [d for d in S if d.get('mux_mode') == 'AUTO_ACTIVE']
+    halt = sum(1 for d in act if d.get('state') in ('STOP', 'BLOCKED'))
+    boxed = sum(1 for d in act if (d.get('n_boxes') or 0) > 0)
+    print('AUTO_ACTIVE: %d ticks, STOP / BLOCKED in %d, a box in memory in %d (%.1f %%)' % (
+        len(act), halt, boxed, 100.0 * boxed / max(1, len(act))))
+    if a.gate != 'box' and boxed:
+        print('note: boxes on a track without a box. Harmless only if no line below fails; keep the run for Ahmad')
     checks = []
-    if a.gate == 's1':
-        checks += [('FOLLOW >= 95 %', 100.0 * c.get('FOLLOW', 0) / len(mv) >= 95.0)]
-    else:
+    if a.gate != 'box':
+        need = 95.0 if a.gate == 's1' else 99.0      # lap: R2 and R2F2 (23 Dec) slowed down for nothing at FOLLOW 97 %
+        checks += [('FOLLOW >= %.0f %%' % need, 100.0 * c.get('FOLLOW', 0) / len(mv) >= need),
+                   ('no STOP / BLOCKED while AUTO_ACTIVE', bool(act) and halt == 0)]
+    if a.gate != 's1':
         checks += [('no FALLBACK while moving', fb == 0)]
     checks += [('pose age p95 <= 0.10 s', age.size > 0 and np.percentile(age, 95) <= 0.10),
                ('tick gap max < 0.20 s', gap.size > 0 and gap.max() < 0.20),
