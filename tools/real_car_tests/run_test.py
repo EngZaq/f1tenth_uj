@@ -2502,7 +2502,7 @@ def self_test_28nov_hidraw(cfg, tp):
             pad4 = Ps4Pad(cfg)
             lk = setup(pad4)
             assert lk['heartbeat'] == 'hidraw' and lk['heartbeat_device'] == str(node), lk
-            assert lk['hid_device'] == hid and lk['heartbeat_ttl_s'] == 0.10 and pad4.link.source == 'hidraw', lk
+            assert lk['hid_device'] == hid and lk['heartbeat_ttl_s'] == float(cfg['hidraw_ttl_s']) and pad4.link.source == 'hidraw', lk
             os.write(wfd, bytes([0x01] + [0] * 9))
             t_w = time.time() + 1.0
             while pad4.link.count < 1 and time.time() < t_w:
