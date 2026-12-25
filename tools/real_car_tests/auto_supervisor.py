@@ -1727,8 +1727,8 @@ def check_bags(run_dir, wait_s=rt.BAG_EXIT_WAIT_S):
 
 def self_test_14dec_link():
     """14 Dec (G3): --ps4-link-source cpp gives the supervisor the same CONTROLLER_LOST events as python: AUTO_ACTIVE
-    with R1 held and joy_node autorepeating, then the hidraw reports stop (0.12 s) -> CONTROLLER_LOST 'PS4_LINK_LOST(no
-    report for 0.10 s)' at the same tick for LinkWatch (python) and RosLinkWatch (cpp, /ps4/hidraw_link messages);
+    with R1 held and joy_node autorepeating, then the hidraw reports stop -> CONTROLLER_LOST 'PS4_LINK_LOST(no
+    report for 0.20 s)' at the same tick for LinkWatch (python) and RosLinkWatch (cpp, /ps4/hidraw_link messages);
     the C++ node dead (no message) -> CONTROLLER_LOST as well (fail-safe)."""
     cfg = vp.load_ps4()
     ttl = float(cfg['hidraw_ttl_s'])
@@ -1766,10 +1766,10 @@ def self_test_14dec_link():
         return [(round(e['mono'], 3), e['detail']) for e in lost]
     py = drive('python', 0.5)
     cpp = drive('cpp', 0.5)
-    assert py and cpp and py[0] == cpp[0] and py[0][1] == 'PS4_LINK_LOST(no report for 0.10 s)', (py, cpp)
+    assert py and cpp and py[0] == cpp[0] and py[0][1] == 'PS4_LINK_LOST(no report for 0.20 s)', (py, cpp)
     assert abs(py[0][0] - (0.498 + ttl)) <= 0.021, py                  # within one 50 Hz supervisor tick
     dead = drive('cpp', 2.0, stop_msgs_at=0.5)                          # ps4_link_node dead, reports would go on
-    assert dead and dead[0][1].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.1'), dead
+    assert dead and dead[0][1].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.2'), dead
     cw = ClockWatch()
     assert cw.step(1000.0, 5.0) is None and cw.step(1000.02, 5.02) is None and cw.step(1000.09, 5.04) is None
     j = cw.step(1000.543, 5.06)                                      # 13 Dec 150706: +0.433 s step
