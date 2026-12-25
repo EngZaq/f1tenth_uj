@@ -63,6 +63,8 @@ class PlanDriverParams:
                                     # is forgotten at once (0 = as before: kept memory_s whatever the laser sees)
     blocked_extra: float = 0.0      # 23 Dec, m: BLOCKED -> driving again needs this much more margin (no stop-and-go
                                     # at a gap that is just too small: X3b, 22 Dec)
+    mpc_box_pp: bool = False        # 25 Dec: controller mpc steers only on the free race line; on a planned path (a box, the
+                                    # way back) Pure Pursuit steers and the MPC is told what was sent
     pose_fix: bool = False          # 23 Dec: drive on the pose the scan-to-map fit gives, not only find boxes with it
     free_line: bool = False         # 23 Dec (S2, opt-in): no box near the line = follow the race line itself
     # 23 Dec (opt-in): a box in the MIDDLE of the line
@@ -144,6 +146,7 @@ class PlanDriver:
         self.v_prev = None                  # 22 Dec: (t, last speed command) for accel_up
         self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
         self.mpc_offset_max = 0.0
+        self.steer_by = 'pp'                # 25 Dec: who steered this tick (status)
         self.box_info = {}
         self.was_blocked = False            # 23 Dec: after BLOCKED a path needs blocked_extra more room to drive on
 
@@ -348,7 +351,11 @@ class PlanDriver:
         self.tracker.path = self.make_path(res.x, res.y, closed=False)
         self.tracker.idx = None
         if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
-            self.tracker.mpc.ln = self.mpc_reference([] if free else res.s, [] if free else res.d, v_cmd, v_meas)
+            on_line = free or p.mpc_box_pp                          # 25 Dec: mpc_box_pp = the MPC only ever sees the race line
+            self.tracker.mpc.ln = self.mpc_reference([] if on_line else res.s, [] if on_line else res.d, v_cmd, v_meas)
+            if p.mpc_box_pp:
+                self.tracker.p.controller = 'mpc' if free else 'mpc_shadow'
+            self.steer_by = 'mpc' if self.tracker.p.controller == 'mpc' else 'pp'
         tp = self.tracker.p
         if p.swerve_ld > 0 and self.swerving and v_meas is not None and v_meas < 1.0:
             # 23 Dec: a shorter lookahead cuts the corner of a short swerve less (box corner side)

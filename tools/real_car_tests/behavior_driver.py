@@ -76,7 +76,7 @@ BEHAVIOR_SOURCES = {
     'local_planner_core.py': 'af0fdb26ef47',
     'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '8292414d0873',
+    'planner_driver_core.py': 'c378dc1d5738',
     'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
@@ -92,7 +92,8 @@ STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 # run the 15 Dec car setup (-p ftg_pursuit_max_dist_m:=0.6 -p ftg_wall_push_m:=1.0 ...).
 FTG_KEYS = tuple(k for k in rd.DEFAULTS if k.startswith('ftg_') and k != 'ftg_unknown_speed_mps')
 MPC_KEYS = ('controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
-            'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s')
+            'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s',
+            'mpc_steer_gain', 'mpc_steer_gain_right')      # 25 Dec: Zaid's steering gains (1.0 / 0.0 = off, as in the PP driver)
 DEFAULTS = dict(
     path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
     amcl_pose_topic='/amcl_shadow/pose', speed_topic='/odom_vesc_observe', scan_topic='/scan',
@@ -130,6 +131,9 @@ DEFAULTS = dict(
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
     # its steering-offset estimate, as in pure_pursuit_driver.
     **{k: ppd.DEFAULTS[k] for k in MPC_KEYS},
+    # 25 Dec (opt-in): with controller mpc: 'pp' = the MPC steers only on the free race line, Pure Pursuit steers around a
+    # box and back to the line; 'mpc' = as before (the MPC steers everywhere). 'pp' needs free_line race.
+    mpc_box='mpc',
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
 TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_right_rad', 'lookahead_base_m',
@@ -138,7 +142,7 @@ TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_righ
                 'status_ttl_s', 'speed_ttl_s',
                 # 22 Dec: MPC steering on the planned path (controller mpc); the MPC options are pure_pursuit_driver's
                 'controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
-                'mpc_ref_x_m')
+                'mpc_ref_x_m', 'mpc_steer_gain', 'mpc_steer_gain_right')
 
 
 class AmclAge:
@@ -204,6 +208,10 @@ def validate(p):
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
     if q['controller'] not in ('pp', 'mpc'):                               # 22 Dec
         raise ValueError('controller must be pp or mpc, got %r' % (q['controller'],))
+    if q['mpc_box'] not in ('mpc', 'pp'):                                  # 25 Dec
+        raise ValueError('mpc_box must be mpc or pp, got %r' % (q['mpc_box'],))
+    if q['mpc_box'] == 'pp' and not (q['controller'] == 'mpc' and q['free_line'] == 'race'):
+        raise ValueError('mpc_box pp needs controller mpc and free_line race')
     if not isinstance(q['box_align'], bool):
         if str(q['box_align']).lower() not in ('true', 'false'):
             raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
@@ -325,6 +333,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     pp.free_line = q['free_line'] == 'race'
     pp.pose_fix = q['pose_fit'] == 'drive'
     pp.clear_scans = q['box_clear_scans']
+    pp.mpc_box_pp = q['mpc_box'] == 'pp'
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
@@ -458,6 +467,42 @@ def self_test_24dec_false_stop():
           'free_line race drives back from 0.45 m beside the line (%s)' % o['state'])
 
 
+def self_test_25dec():
+    """25 Dec: unknown -p names are refused; Zaid's steering gains reach the planner's MPC; mpc_box pp = the MPC steers on
+    the free line and Pure Pursuit around a box; defaults unchanged"""
+    a = ['--ros-args', '-r', '__node:=x', '-p', 'path_csv:=/a.csv', '-p', 'free_line:=race', '-p', 'use_sim_time:=true']
+    assert unknown_ros_params(a) == [] and unknown_ros_params(a + ['-p', 'fre_line:=race']) == ['fre_line']
+    assert unknown_ros_params(['--ros-args', '-p', 'behavior_driver:speed_mps:=1.0']) == []
+    d = validate({})
+    assert d['controller'] == 'pp' and d['mpc_box'] == 'mpc' and d['mpc_steer_gain'] == 1.0 and d['mpc_steer_gain_right'] == 0.0
+    for bad in (dict(mpc_box='x'), dict(mpc_box='pp'), dict(mpc_box='pp', controller='mpc')):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % (bad,))
+    xs = np.arange(-1.0, 12.0, 0.05)
+
+    def drive(box, **kw):
+        bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, free_line='race', fallback_action='stop', **kw)), xs,
+                   np.zeros_like(xs), closed=False, wheelbase=0.26)
+        by = []
+        for k in range(20):
+            o = bd.step(rd.raycast(_corridor(2.2, box=box), (0.0, 0.05, 0.0)), 0.05 * k, (0.0, 0.05, 0.0), (0.0, 0.05, 0.0),
+                        0.3, 0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+            by.append(bd.planner.steer_by)
+        return bd, by[-1], o
+    bd, by, o = drive(None, controller='mpc', mpc_box='pp', mpc_steer_gain=1.055, mpc_steer_gain_right=1.24)
+    assert by == 'mpc' and o['speed'] > 0 and (bd.planner.tracker.mpc_gl, bd.planner.tracker.mpc_gr) == (1.055, 1.24), (by, o)
+    bd, by, o = drive((3.0, -0.3), controller='mpc', mpc_box='pp')
+    assert by == 'pp' and o['state'] == 'AVOID' and o['used'] == 'planner', (by, o)
+    steer = o['steer']
+    assert abs(drive((3.0, -0.3))[2]['steer'] - steer) < 1e-9, 'around a box: exactly the Pure Pursuit command'
+    assert drive((3.0, -0.3), controller='mpc')[1] == 'mpc', 'mpc_box mpc: as before'
+    print('PASS 25 Dec: unknown parameters refused; MPC gains reach the planner; mpc_box pp: MPC on the free line, Pure '
+          'Pursuit around a box')
+
+
 def self_test():
     probs = sources_problems()
     assert not probs, 'vendored behaviour files differ from BEHAVIOR_SOURCES: %s' % probs
@@ -540,6 +585,7 @@ def self_test():
             continue
         raise AssertionError('accepted %r' % (bad,))
     self_test_24dec_false_stop()
+    self_test_25dec()
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)
@@ -980,6 +1026,7 @@ def main_node():
             self.pub.publish(out)
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items()}
             st.update(n_boxes=int(self.bd.planner.mem[0].size), n_on_wall=self.bd.planner.n_on_wall,
+                      steer_by=self.bd.planner.steer_by,
                       map_sha12=self.map_sha,
                       pose_source=src, pose_age_s=None if age is None else round(age, 3), mux_mode=mux_mode,
                       mux_fresh=fresh, v_meas=round(v, 3), amcl_age_eff_s=None if amcl_age is None else round(amcl_age, 3),
@@ -998,6 +1045,18 @@ def main_node():
         node.tf_exec.shutdown(timeout_sec=1.0)
         node.destroy_node()
         rclpy.try_shutdown()
+
+
+def unknown_ros_params(argv):
+    """25 Dec: names given with -p / --param that this node does not have. ROS 2 ignores them without a word: on 23 Dec
+    free_line:=race was passed to a version that did not know it and three runs tested nothing."""
+    out = []
+    for a, b in zip(argv, argv[1:]):
+        if a in ('-p', '--param') and ':=' in b:
+            k = b.split(':=', 1)[0].rsplit(':', 1)[-1]
+            if k not in DEFAULTS and k != 'use_sim_time' and not k.startswith('qos_overrides.'):
+                out.append(k)
+    return out
 
 
 def main():
@@ -1030,6 +1089,11 @@ def main():
     if pre:
         print('behavior_driver.py: unknown argument(s) %s; use --self-test, --replay or --ros-args -p path_csv:=<csv>'
               % ' '.join(pre))
+        return 2
+    bad = unknown_ros_params(sys.argv[1:])
+    if bad:
+        print('behavior_driver.py: unknown parameter(s) %s: wrong name, or this branch is older than the command. '
+              'Node not started.' % ', '.join(bad))
         return 2
     main_node()
     return 0
