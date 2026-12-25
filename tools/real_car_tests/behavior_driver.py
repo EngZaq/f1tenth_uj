@@ -81,7 +81,7 @@ BEHAVIOR_SOURCES = {
     'local_planner_core.py': 'af0fdb26ef47',
     'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '09c87e5ba05d',
+    'planner_driver_core.py': '2ba9433f3019',
     'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
@@ -142,6 +142,9 @@ DEFAULTS = dict(
     # and the box, not to the car; Pure Pursuit only where that shift would not clear the box. 'pp' / 'anchor' need
     # free_line race.
     mpc_box='mpc',
+    # 25 Dec night (opt-in): speed at a box. 'fixed' = v_avoid_mps, as before; 'space' = from the free room beside the car, the
+    # bend of the path, the braking distance and the wall check (planner_driver_core.space_cap), up to box_v_max_mps.
+    box_speed_mode='fixed', box_v_max_mps=3.0,
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
 TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_right_rad', 'lookahead_base_m',
@@ -220,6 +223,14 @@ def validate(p):
         raise ValueError('mpc_box must be mpc, pp or anchor, got %r' % (q['mpc_box'],))
     if q['mpc_box'] != 'mpc' and not (q['controller'] == 'mpc' and q['free_line'] == 'race'):
         raise ValueError('mpc_box pp / anchor needs controller mpc and free_line race')
+    if q['box_speed_mode'] not in ('fixed', 'space'):                       # 25 Dec
+        raise ValueError('box_speed_mode must be fixed or space, got %r' % (q['box_speed_mode'],))
+    if q['box_speed_mode'] == 'space' and not (q['controller'] == 'mpc' and q['mpc_box'] == 'anchor' and q['box_on_line'] == 'around' and
+                                               q['free_line'] == 'race' and q['box_a_brake_mps2'] > 0):
+        raise ValueError('box_speed_mode space needs controller mpc, mpc_box anchor, box_on_line around, free_line race and '
+                         'box_a_brake_mps2 > 0 (with Pure Pursuit 1 of 40 simulated laps touched a wall, 25 Dec)')
+    if not 0.5 <= float(q['box_v_max_mps']) <= RACE_CEILING:
+        raise ValueError('box_v_max_mps %r outside 0.5..%g' % (q['box_v_max_mps'], RACE_CEILING))
     if not isinstance(q['box_align'], bool):
         if str(q['box_align']).lower() not in ('true', 'false'):
             raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
@@ -343,6 +354,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     pp.clear_scans = q['box_clear_scans']
     pp.mpc_box_pp = q['mpc_box'] == 'pp'
     pp.mpc_anchor = q['mpc_box'] == 'anchor'
+    pp.space_speed, pp.space_v_max, pp.space_a_lat = q['box_speed_mode'] == 'space', q['box_v_max_mps'], q['a_lat_mps2']
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
@@ -474,6 +486,28 @@ def self_test_24dec_false_stop():
     assert o['speed'] > 0.1 and o['used'] == 'planner', ('0.45 m beside the line: stands still', o)
     print('PASS 24 Dec false stops: a box seen through is forgotten in 3 scans, a real / hidden / silent one is kept; '
           'free_line race drives back from 0.45 m beside the line (%s)' % o['state'])
+
+
+def self_test_25dec_space_speed():
+    """25 Dec night (patch Y): the speed at a box comes from the free room; off by default, only with the anchored MPC"""
+    d = validate({})
+    assert d['box_speed_mode'] == 'fixed' and not build(d, np.arange(-1.0, 12.0, 0.05), np.zeros(260), closed=False).planner.p.space_speed
+    for bad in (dict(box_speed_mode='x'), dict(box_speed_mode='space'), dict(box_v_max_mps=0.2), dict(box_v_max_mps=3.5)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % (bad,))
+    xs = np.arange(-1.0, 12.0, 0.05)
+    pl = build(d, xs, np.zeros_like(xs), closed=False, wheelbase=0.26).planner
+    pl.p.box_a_brake, s0 = 1.0, 2.0
+    s, none = s0 + np.arange(0.0, 7.0, 0.1), np.zeros(0)
+    cap = lambda gap, ahead, dd=0.0: pl.space_cap(s0, dd, s, np.full(s.size, dd), np.array([s0 + ahead]), np.array([gap + dd]),
+                                                  np.array([0.15]), 1.0)
+    assert math.isinf(pl.space_cap(s0, 0.0, s, np.zeros(s.size), none, none, none, 1.0)), 'no box: no limit'
+    v = [cap(g, 0.3) for g in (0.30, 0.45, 0.55, 0.65)]             # box centre beside the path
+    assert v[0] == 0.5 and all(b > a for a, b in zip(v, v[1:])) and 0.9 < v[1] < 2.2 and v[3] <= 3.0, v
+    assert cap(0.30, 3.0) > cap(0.30, 1.5) > cap(0.30, 0.3), 'far from the box: only slow enough to brake in time'
 
 
 def self_test_25dec():
@@ -608,6 +642,7 @@ def self_test():
         raise AssertionError('accepted %r' % (bad,))
     self_test_24dec_false_stop()
     self_test_25dec()
+    self_test_25dec_space_speed()
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)
@@ -1048,7 +1083,7 @@ def main_node():
             self.pub.publish(out)
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items()}
             st.update(n_boxes=int(self.bd.planner.mem[0].size), n_on_wall=self.bd.planner.n_on_wall,
-                      steer_by=self.bd.planner.steer_by,
+                      steer_by=self.bd.planner.steer_by, **self.bd.planner.space_info,
                       map_sha12=self.map_sha,
                       pose_source=src, pose_age_s=None if age is None else round(age, 3), mux_mode=mux_mode,
                       mux_fresh=fresh, v_meas=round(v, 3), amcl_age_eff_s=None if amcl_age is None else round(amcl_age, 3),

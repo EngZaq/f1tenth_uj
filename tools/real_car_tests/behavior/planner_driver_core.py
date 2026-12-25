@@ -67,6 +67,16 @@ class PlanDriverParams:
                                     # way back) Pure Pursuit steers and the MPC is told what was sent
     mpc_anchor: bool = False        # 25 Dec evening: the MPC also steers around a box, on a shift tied to the race line and the
                                     # box (anchored_shift), not to the car
+    # 25 Dec night (opt-in): the speed at a box from the free space, the bend, the braking distance and the wall check
+    space_speed: bool = False       # False = v_avoid, a fixed speed, as before
+    space_v_max: float = 3.0        # m/s, never faster than this beside a box or on the way around it
+    space_v_min: float = 0.5        # m/s, the speed for the tightest gap the planner accepts
+    space_a_lat: float = 2.0        # m/s^2 on the path around the box
+    space_table: tuple = ((0.5, 1.0, 1.5, 2.0, 3.0), (0.08, 0.14, 0.20, 0.26, 0.36))   # m/s, free m beside the car it needs
+    space_exit: float = 0.07        # m per (1/m x (m/s)^2): extra room where a fast bend ends (23 Dec, s 4-7 m of the GA line)
+    space_lag: float = 0.35         # s, steering delay (about 0.33 s measured): moving sideways the car is lag x speed x slope off
+    space_lock: float = 0.3         # above this share of the steering lock the speed goes down, to space_v_min at 0.9 of it
+    car_half: float = 0.0985        # m, the real half width of the car
     pose_fix: bool = False          # 23 Dec: drive on the pose the scan-to-map fit gives, not only find boxes with it
     free_line: bool = False         # 23 Dec (S2, opt-in): no box near the line = follow the race line itself
     # 23 Dec (opt-in): a box in the MIDDLE of the line
@@ -149,6 +159,8 @@ class PlanDriver:
         self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
         self.mpc_offset_max = 0.0
         self.steer_by = 'pp'                # 25 Dec: who steered this tick (status)
+        self.base_kappa = None              # 25 Dec: space_speed: curvature of the race line, smoothed
+        self.space_info = {}                # 25 Dec: space_speed: what sets the speed (status)
         self.shift = None                   # 25 Dec: mpc_anchor: dict(s1, s2, s3, s4, d), unwrapped s
         self.box_info = {}
         self.was_blocked = False            # 23 Dec: after BLOCKED a path needs blocked_extra more room to drive on
@@ -345,7 +357,14 @@ class PlanDriver:
         self.prev_plan = (np.zeros(0), np.zeros(0)) if free else (res.s, res.d)
         avoiding = not free and (abs(res.offset) > 1e-6 or abs(d0) > 0.25)
         v_line = self.line_speed(s0, os_, od, orr, v_meas)          # 22 Dec; = speed_mps with the defaults
-        v_cmd = speed_command(None, v_line, avoiding, min(p.v_avoid, p.speed_mps))
+        sh3 = None
+        if p.space_speed:                                           # 25 Dec: instead of v_avoid
+            if p.mpc_anchor and getattr(self.tracker, 'mpc', None) is not None:
+                sh3 = self.anchored_shift(s0, free, res, os_, od, orr, pp)
+            on = sh3 is not None and sh3[0] and len(sh3[1]) > 1     # the path the car will really follow
+            v_cmd = min(v_line, self.space_cap(s0, d0, *((sh3[1], sh3[2]) if on else (res.s, res.d)), os_, od, orr, v_meas))
+        else:
+            v_cmd = speed_command(None, v_line, avoiding, min(p.v_avoid, p.speed_mps))
         if p.accel_up > 0:
             if self.v_prev is not None and active:
                 v_cmd = min(v_cmd, self.v_prev[1] + p.accel_up * max(0.0, now - self.v_prev[0]))
@@ -356,7 +375,7 @@ class PlanDriver:
         if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
             on_line = free or p.mpc_box_pp                          # 25 Dec: mpc_box_pp = the MPC only ever sees the race line
             if p.mpc_anchor:
-                ok, sr, dr = self.anchored_shift(s0, free, res, os_, od, orr, pp)
+                ok, sr, dr = sh3 if sh3 is not None else self.anchored_shift(s0, free, res, os_, od, orr, pp)
                 self.tracker.mpc.ln = self.mpc_reference(sr, dr, v_cmd, v_meas)
                 self.tracker.p.controller = 'mpc' if ok else 'mpc_shadow'
             else:
@@ -377,6 +396,17 @@ class PlanDriver:
         if not out['publish']:
             return dict(stop, publish=False, state='STOP', reason=out['reason'], s=s0, d=d0)
         steer, sel, g, checks = self.select(scan, out['speed'] if out['speed'] > 0 else p.speed_mps, out['steer'])
+        if p.space_speed and sel == 'DEAD_END' and out['speed'] > p.space_v_min:
+            # the wall check looks further ahead at a higher speed: drive slower before calling it a dead end
+            for v_try in (max(p.space_v_min, 0.6 * out['speed']), p.space_v_min):
+                steer, sel, g, checks = self.select(scan, v_try, out['steer'])
+                if sel != 'DEAD_END':
+                    out = dict(out, speed=v_try)
+                    self.v_prev = (now, v_try)
+                    self.space_info['space_by'] = 'guard'
+                    break
+        if sel == 'DEAD_END' and p.space_speed:
+            self.v_prev = (now, 0.0)                                # driving again starts from standstill
         if sel == 'DEAD_END' and active and self.latch is None and p.latch_blocked:
             self.latch = 'DEAD_END'
         if sel == 'DEAD_END' and not p.latch_blocked:
@@ -389,6 +419,69 @@ class PlanDriver:
                     guard=g.get('reason'), state='STOP' if self.latch else state, reason=self.latch,
                     offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'],
                     **self.box_info)
+
+    # -------------------------------------------------------------- 25 Dec night: speed from the space (patch Y)
+    def space_cap(self, s0, d0, sp, dp, os_, od, orr, v_meas):
+        """-> highest speed now (m/s) for the path (sp, dp) around the boxes. At every point of the next metres: the free room
+        beside the car (space_table, more where a fast bend ends), and the bend of the path itself (space_a_lat). Then
+        backwards: slow enough now to be at that speed there (box_a_brake, box_t_react). inf = no box, the race line."""
+        p = self.p
+        self.space_info = {}
+        sp, dp = np.asarray(sp, float), np.asarray(dp, float)
+        if sp.size < 3:
+            return math.inf
+        L, closed = self.path.length, self.path.closed
+        s = np.arange(0.0, min(6.0, float(sp[-1] - s0)), 0.1)
+        if s.size < 3:
+            return math.inf
+        d = np.interp(s0 + s, sp, dp)
+        x, y = sd_to_xy(self.path, np.mod(s0 + s, L) if closed else np.clip(s0 + s, 0, L), d)
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        room = np.full(s.size, 9.0)
+        near = np.zeros(s.size, bool)
+        if np.size(os_):
+            bx, by = sd_to_xy(self.path, np.mod(np.asarray(os_, float), L) if closed else np.asarray(os_, float), np.asarray(od, float))
+            dist = np.hypot(x[:, None] - np.asarray(bx)[None, :], y[:, None] - np.asarray(by)[None, :]) - np.asarray(orr, float)[None, :]
+            room = dist.min(1) - p.car_half
+            near = room < 1.0
+        off = np.abs(d) > 0.04
+        if not (near.any() or off.any()):
+            return math.inf
+        if p.wall_dist is not None:
+            wall = np.asarray(p.wall_dist(x, y), float) - p.car_half
+            room = np.where(near | off, np.minimum(room, wall), room)
+        if self.base_kappa is None:
+            k = np.asarray(line_curvature(self.path), float)
+            self.base_kappa = np.convolve(np.r_[k[-5:], k, k[:5]], np.ones(11) / 11.0, 'valid') if closed else k
+        kb = np.interp(np.mod(s0 + s, L) if closed else s0 + s, self.path.s, self.base_kappa)
+        n = 7                                                     # 0.6 m: the search moves in steps, the car does not
+        dm = np.convolve(np.pad(d, n // 2, mode='edge'), np.ones(n) / n, 'valid')
+        kp = kb + np.gradient(np.gradient(dm, 0.1), 0.1)
+        kp = np.convolve(np.pad(kp, n // 2, mode='edge'), np.ones(n) / n, 'valid')
+        sb = np.mod(s0 + s - 2.5, L) if closed else np.clip(s0 + s - 2.5, 0, L)
+        kback = np.interp(sb, self.path.s, self.base_kappa)
+        turn = np.maximum(0.0, np.abs(kback) - np.abs(kb))          # a bend that has just ended
+        vg = np.linspace(p.space_v_min, p.space_v_max, 26)
+        slope = np.abs(np.gradient(dm, 0.1))
+        slope = np.array([slope[max(0, i - 8):i + 4].max() for i in range(slope.size)])       # it lasts 0.8 m after the move
+        need = np.interp(vg, p.space_table[0], p.space_table[1])[None, :] + p.space_exit * turn[:, None] * vg[None, :] ** 2 \
+            + p.space_lag * slope[:, None] * np.maximum(0.0, vg - p.space_v_min)[None, :]
+        fits = need <= room[:, None]
+        fits[:, 0] = True
+        v_room = vg[fits.shape[1] - 1 - np.argmax(fits[:, ::-1], axis=1)]
+        v_bend = np.maximum(p.space_v_min, np.sqrt(p.space_a_lat / np.maximum(np.abs(kp), 1e-3)))
+        if p.kappa_left and p.kappa_right:                          # near full lock nothing is left to correct with
+            use = np.where(kp > 0, kp / p.kappa_left, -kp / p.kappa_right)
+            v_bend = p.space_v_min + (v_bend - p.space_v_min) * np.clip((0.9 - use) / (0.9 - p.space_lock), 0.0, 1.0)
+        act = near | off
+        v_pt = np.where(act, np.minimum(np.minimum(v_room, v_bend), p.space_v_max), np.inf)
+        a = p.box_a_brake if p.box_a_brake > 0 else 1.0
+        ahead = np.maximum(0.0, s - p.box_front - max(0.0, float(v_meas or 0.0)) * p.box_t_react)
+        cap = np.sqrt(v_pt ** 2 + 2.0 * a * ahead)
+        i = int(np.argmin(cap))
+        self.space_info = dict(space_cap_mps=round(float(cap[i]), 2), space_room_m=round(float(room[i]), 2),
+                               space_by='room' if v_room[i] <= v_bend[i] else 'bend', space_at_m=round(float(s[i]), 1))
+        return float(cap[i])
 
     # -------------------------------------------------------------- 25 Dec evening: a shift the MPC can follow
     def anchored_shift(self, s0, free, res, os_, od, orr, pp):
@@ -506,7 +599,7 @@ class PlanDriver:
             v = min(v, float(np.interp(s0 % L if self.path.closed else s0, ps, pv,
                                        period=L if self.path.closed else None)))
         self.box_info = {}
-        if p.box_a_brake > 0 and np.size(os_):
+        if p.box_a_brake > 0 and np.size(os_) and not p.space_speed:
             ahead = np.asarray(os_, float) - s0
             if self.path.closed:
                 ahead = np.mod(ahead, self.path.length)
