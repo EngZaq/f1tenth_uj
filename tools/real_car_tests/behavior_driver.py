@@ -42,12 +42,17 @@ fields.
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
 from pathlib import Path
 
-import numpy as np
+# 25 Dec: numpy with one thread, as pure_pursuit_driver (20 Dec). It must be set before numpy is imported: here numpy came
+# first, so the limit never reached the planner. An explicit value in the environment wins.
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 VENDOR = HERE / 'behavior'
@@ -76,7 +81,7 @@ BEHAVIOR_SOURCES = {
     'local_planner_core.py': 'af0fdb26ef47',
     'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': 'c378dc1d5738',
+    'planner_driver_core.py': '09c87e5ba05d',
     'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
@@ -132,7 +137,10 @@ DEFAULTS = dict(
     # its steering-offset estimate, as in pure_pursuit_driver.
     **{k: ppd.DEFAULTS[k] for k in MPC_KEYS},
     # 25 Dec (opt-in): with controller mpc: 'pp' = the MPC steers only on the free race line, Pure Pursuit steers around a
-    # box and back to the line; 'mpc' = as before (the MPC steers everywhere). 'pp' needs free_line race.
+    # box and back to the line; 'mpc' = as before (the MPC steers everywhere, on the planner's own path: it fails, see
+    # anchored_shift); 'anchor' (25 Dec evening) = the MPC steers everywhere, around a box on a shift tied to the race line
+    # and the box, not to the car; Pure Pursuit only where that shift would not clear the box. 'pp' / 'anchor' need
+    # free_line race.
     mpc_box='mpc',
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
@@ -208,10 +216,10 @@ def validate(p):
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
     if q['controller'] not in ('pp', 'mpc'):                               # 22 Dec
         raise ValueError('controller must be pp or mpc, got %r' % (q['controller'],))
-    if q['mpc_box'] not in ('mpc', 'pp'):                                  # 25 Dec
-        raise ValueError('mpc_box must be mpc or pp, got %r' % (q['mpc_box'],))
-    if q['mpc_box'] == 'pp' and not (q['controller'] == 'mpc' and q['free_line'] == 'race'):
-        raise ValueError('mpc_box pp needs controller mpc and free_line race')
+    if q['mpc_box'] not in ('mpc', 'pp', 'anchor'):                                  # 25 Dec
+        raise ValueError('mpc_box must be mpc, pp or anchor, got %r' % (q['mpc_box'],))
+    if q['mpc_box'] != 'mpc' and not (q['controller'] == 'mpc' and q['free_line'] == 'race'):
+        raise ValueError('mpc_box pp / anchor needs controller mpc and free_line race')
     if not isinstance(q['box_align'], bool):
         if str(q['box_align']).lower() not in ('true', 'false'):
             raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
@@ -334,6 +342,7 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
     pp.pose_fix = q['pose_fit'] == 'drive'
     pp.clear_scans = q['box_clear_scans']
     pp.mpc_box_pp = q['mpc_box'] == 'pp'
+    pp.mpc_anchor = q['mpc_box'] == 'anchor'
     if q['box_on_line'] == 'around':
         around_params(pp, grid)
     planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
@@ -499,8 +508,21 @@ def self_test_25dec():
     steer = o['steer']
     assert abs(drive((3.0, -0.3))[2]['steer'] - steer) < 1e-9, 'around a box: exactly the Pure Pursuit command'
     assert drive((3.0, -0.3), controller='mpc')[1] == 'mpc', 'mpc_box mpc: as before'
+    # anchor: the MPC steers around the box too, and its path does not move with the car
+    bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, free_line='race', fallback_action='stop', controller='mpc',
+                             mpc_box='anchor')), xs, np.zeros_like(xs), closed=False, wheelbase=0.26)
+    top, sh = [], None
+    for k in range(40):
+        y = 0.05 if k < 20 else -0.10                     # the car is suddenly 0.15 m further from the detour
+        o = bd.step(rd.raycast(_corridor(2.2, box=(3.0, -0.3)), (0.0, y, 0.0)), 0.05 * k, (0.0, y, 0.0), (0.0, y, 0.0), 0.3,
+                    0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+        sh = bd.planner.shift
+        if k in (19, 39):
+            assert o['used'] == 'planner' and bd.planner.steer_by == 'mpc' and sh and sh['d'] > 0.05, (o, sh)
+            top.append((sh['s2'], sh['s3'], sh['d']))
+    assert max(abs(a - b) for a, b in zip(*top)) < 0.10, ('the shift moved with the car', top)
     print('PASS 25 Dec: unknown parameters refused; MPC gains reach the planner; mpc_box pp: MPC on the free line, Pure '
-          'Pursuit around a box')
+          'Pursuit around a box; mpc_box anchor: the MPC steers around the box, its path stays when the car moves sideways')
 
 
 def self_test():

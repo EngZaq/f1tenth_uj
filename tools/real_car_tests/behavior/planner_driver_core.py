@@ -65,6 +65,8 @@ class PlanDriverParams:
                                     # at a gap that is just too small: X3b, 22 Dec)
     mpc_box_pp: bool = False        # 25 Dec: controller mpc steers only on the free race line; on a planned path (a box, the
                                     # way back) Pure Pursuit steers and the MPC is told what was sent
+    mpc_anchor: bool = False        # 25 Dec evening: the MPC also steers around a box, on a shift tied to the race line and the
+                                    # box (anchored_shift), not to the car
     pose_fix: bool = False          # 23 Dec: drive on the pose the scan-to-map fit gives, not only find boxes with it
     free_line: bool = False         # 23 Dec (S2, opt-in): no box near the line = follow the race line itself
     # 23 Dec (opt-in): a box in the MIDDLE of the line
@@ -147,6 +149,7 @@ class PlanDriver:
         self.mpc_base = None                # 22 Dec: the MPC's own race line (controller mpc)
         self.mpc_offset_max = 0.0
         self.steer_by = 'pp'                # 25 Dec: who steered this tick (status)
+        self.shift = None                   # 25 Dec: mpc_anchor: dict(s1, s2, s3, s4, d), unwrapped s
         self.box_info = {}
         self.was_blocked = False            # 23 Dec: after BLOCKED a path needs blocked_extra more room to drive on
 
@@ -352,7 +355,12 @@ class PlanDriver:
         self.tracker.idx = None
         if getattr(self.tracker, 'mpc', None) is not None:          # 22 Dec: MPC steers on the planned offset
             on_line = free or p.mpc_box_pp                          # 25 Dec: mpc_box_pp = the MPC only ever sees the race line
-            self.tracker.mpc.ln = self.mpc_reference([] if on_line else res.s, [] if on_line else res.d, v_cmd, v_meas)
+            if p.mpc_anchor:
+                ok, sr, dr = self.anchored_shift(s0, free, res, os_, od, orr, pp)
+                self.tracker.mpc.ln = self.mpc_reference(sr, dr, v_cmd, v_meas)
+                self.tracker.p.controller = 'mpc' if ok else 'mpc_shadow'
+            else:
+                self.tracker.mpc.ln = self.mpc_reference([] if on_line else res.s, [] if on_line else res.d, v_cmd, v_meas)
             if p.mpc_box_pp:
                 self.tracker.p.controller = 'mpc' if free else 'mpc_shadow'
             self.steer_by = 'mpc' if self.tracker.p.controller == 'mpc' else 'pp'
@@ -381,6 +389,64 @@ class PlanDriver:
                     guard=g.get('reason'), state='STOP' if self.latch else state, reason=self.latch,
                     offset=res.offset, L=res.L, s=s0, d=d0, n_obs=int(os_.size), desired=out['steer'],
                     **self.box_info)
+
+    # -------------------------------------------------------------- 25 Dec evening: a shift the MPC can follow
+    def anchored_shift(self, s0, free, res, os_, od, orr, pp):
+        """-> (ok, s, d): sideways reference for the MPC, tied to the race line and the box: 0 -> d before the box, d beside it,
+        back to 0 after it. The planner still decides (side, how far, stop); its own path starts at the car when the car is off
+        it, so an MPC on that path sees no error and never comes back. Same idea as ForzaETH's Spliner (arXiv 2403.11784,
+        6.4: points on the race line before and after the obstacle, one beside it). ok False = no safe shift: PP steers."""
+        L, closed = self.path.length, self.path.closed
+        sh = self.shift
+        near = np.zeros(0, int)
+        if np.size(os_):
+            rel = np.asarray(os_, float) - s0
+            if closed:
+                rel = (rel + L / 2) % L - L / 2
+            near = np.flatnonzero((rel > -1.0) & (rel < pp.horizon + 0.5) & (np.abs(od) - orr < pp.half_width + pp.margin + 0.35))
+        if sh is not None:
+            u = (s0 - sh['s1'] + L / 2) % L - L / 2 if closed else s0 - sh['s1']       # car, metres after s1
+            if u > sh['s4'] - sh['s1'] or (not near.size and u < 0):                      # passed, or the box is gone
+                sh = None
+        if near.size and not free:
+            rr = rel[near]
+            b0, b1 = float((rr - orr[near]).min()), float((rr + orr[near]).max())
+            ahead = rr + orr[near] > -0.05
+            ds = np.asarray(res.d, float)
+            ps = np.asarray(res.s, float) - s0
+            if ahead.any() and ps.size > 1:
+                q = np.clip(rr[ahead], ps[0], ps[-1])
+                v = np.interp(q, ps, ds)
+                want = float(v[np.argmax(np.abs(v))])
+                if sh is None or want * sh['d'] < 0 or abs(want) > abs(sh['d']) + 0.05 or \
+                        abs((s0 + b0 - 0.25 - sh['s2'] + L / 2) % L - L / 2) > 0.30 or \
+                        abs((s0 + b1 + 0.15 - sh['s3'] + L / 2) % L - L / 2) > 0.30:
+                    k = np.interp((s0 + np.linspace(0.0, max(b1, 0.1) + 1.5, 20)) % L, self.path.s, np.abs(line_curvature(self.path)))
+                    room = max(0.30, min(pp.kappa_max_left, pp.kappa_max_right) - float(np.percentile(k, 60)))
+                    ramp = max(0.8, math.pi * math.sqrt(max(abs(want), 0.02) / (2.0 * 0.6 * room)))
+                    s2 = max(b0 - 0.25, 0.3)
+                    s1 = s2 - ramp
+                    if sh is not None and want * sh['d'] > 0:            # an update of a running shift keeps its start
+                        s1 = min(s1, (sh['s1'] - s0 + L / 2) % L - L / 2)
+                    s3 = max(b1 + 0.15, s2)
+                    sh = dict(s1=s0 + s1, s2=s0 + s2, s3=s0 + s3, s4=s0 + s3 + ramp, d=want)
+        self.shift = sh
+        if sh is None:
+            return True, [], []
+        off = (s0 - sh['s1'] + L / 2) % L - L / 2 if closed else s0 - sh['s1']
+        u = off + np.arange(-0.2, 8.0, 0.05)
+        w2, w3, w4 = sh['s2'] - sh['s1'], sh['s3'] - sh['s1'], sh['s4'] - sh['s1']
+        up = 0.5 - 0.5 * np.cos(np.pi * np.clip(u / max(w2, 1e-6), 0, 1))
+        dn = 0.5 + 0.5 * np.cos(np.pi * np.clip((u - w3) / max(w4 - w3, 1e-6), 0, 1))
+        d = sh['d'] * np.minimum(up, dn)
+        s = s0 + np.arange(-0.2, 8.0, 0.05)
+        ok = True
+        if near.size:                       # the shift itself must clear every box
+            rn = rel[near]
+            dd = np.interp(rn, s - s0, d)
+            ahead = rn > 0
+            ok = bool(np.all(np.abs(od[near] - dd)[ahead] - orr[near][ahead] >= pp.half_width + 0.02))
+        return ok, s, d
 
     # -------------------------------------------------------------- 22 Dec: MPC on the planned path
     def mpc_reference(self, s_plan, d_plan, v_cmd, v_meas=None):
