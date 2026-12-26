@@ -196,7 +196,7 @@ Sensors stays first when it exists):
   More than one Sony gamepad = refused.
 - Opened **read-only**, never written, no ioctl / feature report: the controller stays in reduced mode 0x01 (10-byte
   reports), joy_node (evdev) is unaffected. Report length / id counts go to `runner_summary.json` `ps4_link.reports`.
-- No report for `hidraw_ttl_s` 0.10 s = `PS4_LINK_LOST` = `CONTROLLER_LOST` -> brake. Controller check 1/4 (hands off
+- No report for `hidraw_ttl_s` 0.20 s (0.10 s until 26 Dec) = `PS4_LINK_LOST` = `CONTROLLER_LOST` -> brake. Controller check 1/4 (hands off
   1.5 s) refuses < `hidraw_min_rate_hz` 50 reports/s (measured 28 Nov: 198/s).
 - Source in the START line (`heartbeat=hidraw:/dev/hidrawM ttl=0.10s rate=198Hz`) and `run_info.json`
   (`teleop_ps4.heartbeat`, `ps4.link`).

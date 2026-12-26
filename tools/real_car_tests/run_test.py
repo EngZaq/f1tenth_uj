@@ -2297,7 +2297,7 @@ def self_test_28nov(p, world):
     # brake onset bound: runner zero + mux tick (0.05 s) + converter tick (0.02 s) < 0.3 s
     assert (t_zero - t_last) + 0.05 + 0.02 < 0.3, t_zero - t_last
     # hidraw heartbeat (28 Nov): joy_node keeps autorepeating R1 + stick up with fresh stamps, the hidraw reports stop
-    # -> CONTROLLER_LOST + zero (brake) within hidraw_ttl_s 0.10 s + one runner tick
+    # -> CONTROLLER_LOST + zero (brake) within hidraw_ttl_s (0.20 s since 26 Dec) + one runner tick
     hlw = LinkWatch(float(cfg['hidraw_ttl_s']), 'hidraw', min_rate=float(cfg['hidraw_min_rate_hz']))
     hpad = Ps4Pad(cfg, hlw)
     mh = Machine(tp, p, live=False, ground_ok=True)
@@ -2424,7 +2424,7 @@ def self_test_28nov_hidraw(cfg, tp):
     controller-check rate, START line). Fake /proc, /sys and /dev trees in TMPDIR; nothing real opened."""
     import shutil
     import tempfile
-    assert float(cfg['hidraw_ttl_s']) == 0.10 and float(cfg['hidraw_min_rate_hz']) == 50.0, cfg
+    assert float(cfg['hidraw_ttl_s']) == 0.20 and float(cfg['hidraw_min_rate_hz']) == 50.0, cfg
     hid = '0005:054C:09CC.0003'
     sysfs = '/devices/platform/bus@0/3610000.usb/usb1/1-3/1-3:1.0/bluetooth/hci0/hci0:256/%s/input/input12' % hid
     devs = ('I: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name="Wireless Controller"\nP: Phys=x\n'
@@ -2502,7 +2502,7 @@ def self_test_28nov_hidraw(cfg, tp):
             pad4 = Ps4Pad(cfg)
             lk = setup(pad4)
             assert lk['heartbeat'] == 'hidraw' and lk['heartbeat_device'] == str(node), lk
-            assert lk['hid_device'] == hid and lk['heartbeat_ttl_s'] == 0.10 and pad4.link.source == 'hidraw', lk
+            assert lk['hid_device'] == hid and lk['heartbeat_ttl_s'] == float(cfg['hidraw_ttl_s']) and pad4.link.source == 'hidraw', lk
             os.write(wfd, bytes([0x01] + [0] * 9))
             t_w = time.time() + 1.0
             while pad4.link.count < 1 and time.time() < t_w:
@@ -2622,7 +2622,7 @@ def _link_sim(reports, t_end, msg_hz=100.0, msg_off=(), open_false=(), path='/de
 
 def self_test_14dec_link(cfg):
     """14 Dec (G4): RosLinkWatch (C++ ps4_link_node messages) against LinkWatch on the same report schedules:
-    fresh 600 Hz, a 0.12 s report gap (lost at ttl, recovery), a 0.12 s message gap (node stuck = LinkWatch reader
+    fresh 600 Hz, a 0.24 s report gap (lost at ttl, recovery), a 0.24 s message gap (node stuck = LinkWatch reader
     stuck), device closed; the same transitions within one message period (10 ms, the node's publish period)."""
     ttl = float(cfg['hidraw_ttl_s'])
     rows = []
@@ -2666,17 +2666,20 @@ def self_test_14dec_link(cfg):
     assert [x[1] for x in tl] == ['OK'] and same(tl, tr), (tl, tr)
     assert rw.count == 601 and abs(rw.max_gap - 1 / 600.0) < 1e-6 and lw.problem(0.5) is None
     assert rw.stats()['reports'] == {'10 bytes id 0x01': 601} and rw.stats()['events'] == 601
-    # report gap 0.12 s (0.50 -> 0.62): lost at 0.50 + ttl with LinkWatch's text, back at the next report / message
-    gap = [r for r in rep600 if not 0.5 < r < 0.62]
-    tl, tr, lw, rw = run('report gap 0.12 s', gap, 1.0)
+    # report gap 0.24 s (0.50 -> 0.74): lost at 0.50 + ttl with LinkWatch's text, back at the next report / message
+    gap = [r for r in rep600 if not 0.5 < r < 0.74]
+    tl, tr, lw, rw = run('report gap 0.24 s', gap, 1.0)
     assert [x[1] for x in tl] == ['OK', 'LOST', 'OK'] and same(tl, tr), (tl, tr)
-    assert tl[1][0] == tr[1][0] and abs(tl[1][0] - 0.6) <= 0.0015, (tl, tr)
-    assert tl[1][2] == tr[1][2] == 'PS4_LINK_LOST(no report for 0.10 s)', (tl, tr)
-    assert abs(rw.max_gap - 0.12) < 2e-3 and abs(lw.max_gap - 0.12) < 2e-3, (rw.max_gap, lw.max_gap)
-    # message gap 0.12 s (node stuck): RosLinkWatch lost at 0.50 + ttl (no message), = LinkWatch with its reader stuck
-    tl, tr, lw, rw = run('message gap 0.12 s', rep600, 1.0, msg_off=[(0.5, 0.62)])
+    assert tl[1][0] == tr[1][0] and abs(tl[1][0] - 0.7) <= 0.0015, (tl, tr)
+    assert tl[1][2] == tr[1][2] == 'PS4_LINK_LOST(no report for 0.20 s)', (tl, tr)
+    assert abs(rw.max_gap - 0.24) < 2e-3 and abs(lw.max_gap - 0.24) < 2e-3, (rw.max_gap, lw.max_gap)
+    # 26 Dec: a gap like the 23 Dec stops (0.195 s) no longer stops the car
+    tl, tr, lw, rw = run('report gap 0.195 s', [r for r in rep600 if not 0.5 < r < 0.695], 1.0)
+    assert [x[1] for x in tl] == ['OK'] and same(tl, tr), (tl, tr)
+    # message gap 0.24 s (node stuck): RosLinkWatch lost at 0.50 + ttl (no message), = LinkWatch with its reader stuck
+    tl, tr, lw, rw = run('message gap 0.24 s', rep600, 1.0, msg_off=[(0.5, 0.74)])
     assert [x[1] for x in tr] == ['OK', 'LOST', 'OK'] and same(tl, tr), (tl, tr)
-    assert tr[1][2].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.10 s)'), tr
+    assert tr[1][2].startswith('PS4_LINK_LOST(no /ps4/hidraw_link message for 0.20 s)'), tr
     # device closed at 0.5 (open false): lost at once (next message); LinkWatch latches 'device closed'
     tl, tr, lw, rw = run('open false', [r for r in rep600 if r < 0.5], 1.0, open_false=[(0.5, 2.0)])
     assert [x[1] for x in tl] == ['OK', 'LOST'] and same(tl, tr), (tl, tr)
@@ -2702,8 +2705,10 @@ def self_test_14dec_link(cfg):
         pad.update(t, [0, 0, 0, 0, 0, 1] + [0] * 7, [0.0] * 6, 0.002)
         rw3.on_msg(json.dumps(dict(path='/dev/hidraw2', open=True, count=k + 1, last_report_mono_ns=int(t * 1e9),
                                    max_gap_ms=20.0, reports={}, error=None)), t + 0.001)
-    assert pad.held(0.105) and pad.problem(0.199) is None, pad.problem(0.199)
-    assert pad.problem(0.20).startswith('PS4_LINK_LOST(no report') and not pad.held(0.20), pad.problem(0.20)
+    for t in (0.12, 0.14, 0.16, 0.18, 0.20, 0.22, 0.24, 0.26, 0.28):    # joy_node goes on (autorepeat), the reports do not
+        pad.update(t, [0, 0, 0, 0, 0, 1] + [0] * 7, [0.0] * 6, 0.002)
+    assert pad.held(0.105) and pad.problem(0.299) is None, pad.problem(0.299)
+    assert pad.problem(0.301).startswith('PS4_LINK_LOST(no report') and not pad.held(0.301), pad.problem(0.301)
     # F1: clock_info from a fake timedatectl + clock.json; missing tools / file never raise
     import tempfile as _tf
     td = Path(_tf.mkdtemp(prefix='clock_14dec_'))
@@ -2766,7 +2771,7 @@ def self_test_14dec_link(cfg):
         fmt = ' '.join('%s@%.3f' % (x[1], x[0]) for x in tl), ' '.join('%s@%.3f' % (x[1], x[0]) for x in tr)
         print('      %-26s LinkWatch %s | C++ %s' % ((name,) + fmt))
     print('PASS: 14 Dec ps4 link cpp (RosLinkWatch): same transitions as LinkWatch within one 10 ms message period on')
-    print('      fresh / 0.12 s report gap (lost at ttl, same text) / 0.12 s message gap (node stuck = reader stuck) /')
+    print('      fresh / 0.24 s report gap (lost at ttl, same text) / 0.24 s message gap (node stuck = reader stuck) /')
     print('      device closed; recovery after a reopen (LinkWatch latches); wrong path and bad JSON fail safe;')
     print('      --ps4-hidraw-path discovery (path / refused) and ps4_link_setup source cpp (RosLinkWatch) / python.')
 
@@ -5334,7 +5339,8 @@ def drive_session(args, p, prof, r, node):
                     (w['status'] or {}).get('reason'), w.get('erpm')))
     finally:
         # Each cleanup step is guarded: a failure in one must not skip the zero or the bag stop.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl+C must not cut the zero short
+        for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # a second Ctrl+C (25 Dec: or stop / a lost SSH)
+            signal.signal(sg, signal.SIG_IGN)                       # must not cut the zero or the bag close short
         try:
             # Zero for at least min_post_stop_zero_s whatever happened above.
             t_zero = time.monotonic() + float(r['min_post_stop_zero_s'])

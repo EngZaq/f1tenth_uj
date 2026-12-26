@@ -7,6 +7,10 @@ Reads the behaviour status topic (/behavior_driver/status, or /behavior_shadow/s
   states while moving, pose age p95, tick gap max, top speed, NO_POSE / DEAD_END / FALLBACK counts, and for box runs
   the distance at which the box was first seen, the speed at 1 m from it, the closest passing gap and the order of
   states (FOLLOW -> AVOID -> RETURN -> FOLLOW). Ends with PASS or FAIL per line of the gate.
+25 Dec: s1 and lap are gates for a track WITHOUT a box, so they now fail on any STOP / BLOCKED while the mux is in
+AUTO_ACTIVE (also when the car stopped and never moved again) and lap also needs FOLLOW >= 99 %. Before, lap said PASS for
+20261223_174729 (117 of 178 active ticks in STOP). Boxes that did not change the drive are printed, not failed.
+Reads .db3 and .db3.zstd (unpacked to a temporary folder, the run folder is not changed; needs the zstd program or the zstandard module).
 Standard library + numpy only; no ROS needed.
 """
 import argparse
@@ -14,17 +18,51 @@ import glob
 import json
 import os
 import sqlite3
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 
 import numpy as np
 
 
 def rows(path):
-    files = [path] if path.endswith('.db3') else sorted(glob.glob(os.path.join(path, '**', '*.db3'), recursive=True))
+    if path.endswith(('.db3', '.db3.zstd')):
+        files = [path]
+    else:
+        files = sorted(glob.glob(os.path.join(path, '**', '*.db3'), recursive=True))
+        files += [f for f in sorted(glob.glob(os.path.join(path, '**', '*.db3.zstd'), recursive=True))
+                  if f[:-len('.zstd')] not in files]
     if not files:
-        sys.exit('no .db3 under %s' % path)
+        sys.exit('no .db3 or .db3.zstd under %s' % path)
+    tmp = tempfile.mkdtemp(prefix='check_run_') if any(f.endswith('.zstd') for f in files) else None
+    try:
+        return read_rows(path, [unpack(f, tmp, i) if f.endswith('.zstd') else f for i, f in enumerate(files)])
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def unpack(f, tmp, i):
+    out = os.path.join(tmp, '%d.db3' % i)
+    if shutil.which('zstd'):
+        p = subprocess.run(['zstd', '-dqf', f, '-o', out], capture_output=True, text=True)
+        if p.returncode:
+            sys.exit('%s: cannot unpack: %s' % (f, p.stderr.strip()))
+        return out
+    try:
+        import zstandard
+    except ImportError:
+        sys.exit('%s: needs the zstd program (sudo apt install zstd) or the Python module zstandard' % f)
+    with open(f, 'rb') as a, open(out, 'wb') as b:
+        r = zstandard.ZstdDecompressor().stream_reader(a, read_across_frames=True)      # rosbag2 writes several frames
+        shutil.copyfileobj(r, b, 1 << 20)
+    return out
+
+
+def read_rows(path, files):
     out, topic = [], None
     for f in files:
         db = sqlite3.connect(f)
@@ -52,6 +90,8 @@ def main():
     ap.add_argument('run')
     ap.add_argument('--gate', choices=('s1', 'lap', 'box'), default='lap')
     ap.add_argument('--v', type=float, default=None, help='race speed of the run (lap/box: top speed shown against it)')
+    ap.add_argument('--want', choices=('around', 'stop'), default=None,
+                    help='box gate: the car must go around the box / must stop before it (default: either)')
     a = ap.parse_args()
     topic, files, S = rows(a.run)
     mv = [d for d in S if (d.get('v_meas') or 0) > 0.3]
@@ -71,10 +111,19 @@ def main():
                                            ('%.3f' % age.max()) if age.size else '-'))
     print('tick gap max %s s' % (('%.3f' % gap.max()) if gap.size else '-'))
     print('top speed %.2f m/s; NO_POSE/POSE_STALE while moving %d, DEAD_END %d, FALLBACK %d' % (vmax, no_pose, dead, fb))
+    act = [d for d in S if d.get('mux_mode') == 'AUTO_ACTIVE']
+    halt = sum(1 for d in act if d.get('state') in ('STOP', 'BLOCKED'))
+    boxed = sum(1 for d in act if (d.get('n_boxes') or 0) > 0)
+    print('AUTO_ACTIVE: %d ticks, STOP / BLOCKED in %d, a box in memory in %d (%.1f %%)' % (
+        len(act), halt, boxed, 100.0 * boxed / max(1, len(act))))
+    if a.gate != 'box' and boxed:
+        print('note: boxes on a track without a box. Harmless only if no line below fails; keep the run for Ahmad')
     checks = []
-    if a.gate == 's1':
-        checks += [('FOLLOW >= 95 %', 100.0 * c.get('FOLLOW', 0) / len(mv) >= 95.0)]
-    else:
+    if a.gate != 'box':
+        need = 95.0 if a.gate == 's1' else 99.0      # lap: R2 and R2F2 (23 Dec) slowed down for nothing at FOLLOW 97 %
+        checks += [('FOLLOW >= %.0f %%' % need, 100.0 * c.get('FOLLOW', 0) / len(mv) >= need),
+                   ('no STOP / BLOCKED while AUTO_ACTIVE', bool(act) and halt == 0)]
+    if a.gate != 's1':
         checks += [('no FALLBACK while moving', fb == 0)]
     checks += [('pose age p95 <= 0.10 s', age.size > 0 and np.percentile(age, 95) <= 0.10),
                ('tick gap max < 0.20 s', gap.size > 0 and gap.max() < 0.20),
@@ -90,6 +139,12 @@ def main():
             if st and (not order or order[-1] != st):
                 order.append(st)
         print('state order: %s' % ' -> '.join(order[:12]))
+        went_around = any(order[i:i + 3] == ['AVOID', 'RETURN', 'FOLLOW'] for i in range(len(order)))   # 23 Dec: anywhere
+        i_box = next((i for i, d in enumerate(S) if (d.get('n_boxes') or 0) > 0 and (d.get('v_meas') or 0) > 0.1), None)
+        # stopped = standing with a STOP state after the car had been driving with a box in view (23 Dec: a STOP
+        # anywhere in the bag, e.g. before arming, counted before)
+        stopped = i_box is not None and any(d.get('state') == 'STOP' and abs(d.get('v_meas') or 0) < 0.05
+                                            for d in S[i_box:])
         if seen:
             first = seen[0]
             near = [d for d in seen if d['box_gap_m'] <= 1.0]
@@ -98,14 +153,16 @@ def main():
             print('box first seen at %.2f m (speed then %.2f m/s); speed at 1 m from it %s m/s; lowest cap %.2f m/s' % (
                 first['box_gap_m'], first.get('v_meas') or 0, '%.2f' % v_at_1 if v_at_1 is not None else '-',
                 min(d.get('box_cap_mps') or 9 for d in seen)))
-            went_around = 'AVOID' in order and order[-1] == 'FOLLOW' and 'RETURN' in order
-            stopped = any(d.get('state') == 'STOP' for d in S)
             print('went around: %s; stopped before the box: %s' % (went_around, stopped))
             checks += [('box seen', True), ('slowed to <= 1.0 m/s within 1 m of the box',
-                                             v_at_1 is not None and v_at_1 <= 1.0 + 1e-6),
-                       ('went around and back to FOLLOW, or stopped', went_around or stopped)]
+                                             v_at_1 <= 1.0 + 1e-6 if v_at_1 is not None else stopped)]
         else:
-            checks.append(('box seen (box_gap_m in the status)', False))
+            # 23 Dec: without --profile there is no box_gap_m; n_boxes says whether the planner had a box
+            print('no box_gap_m in the status (run without --profile); went around: %s; stopped before the box: %s' % (
+                went_around, stopped))
+            checks.append(('box seen (n_boxes while moving)', i_box is not None))
+        checks.append({'around': ('went around and back to FOLLOW', went_around), 'stop': ('stopped before the box', stopped),
+                       None: ('went around and back to FOLLOW, or stopped', went_around or stopped)}[a.want])
     print()
     for name, ok in checks:
         print('%s  %s' % ('PASS' if ok else 'FAIL', name))

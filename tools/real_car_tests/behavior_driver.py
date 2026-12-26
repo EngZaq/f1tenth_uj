@@ -42,12 +42,17 @@ fields.
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
 from pathlib import Path
 
-import numpy as np
+# 25 Dec: numpy with one thread, as pure_pursuit_driver (20 Dec). It must be set before numpy is imported: here numpy came
+# first, so the limit never reached the planner. An explicit value in the environment wins.
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 VENDOR = HERE / 'behavior'
@@ -58,8 +63,10 @@ import reactive_driver as rd  # noqa: E402
 from behavior_driver_core import BehaviorDriver, BehaviorDriverParams, PoseLimits  # noqa: E402  (vendored)
 from behavior_driver_core import pose_ok as pose_ok_fn  # noqa: E402  (vendored)
 from frenet_core import _build, xy_to_sd  # noqa: E402  (vendored)
+from swerve_core import WallDist  # noqa: E402  (vendored)
 from planner_driver_core import PlanDriver, PlanDriverParams  # noqa: E402  (vendored)
 from map_core import lane_room, load_map  # noqa: E402  (vendored)
+from guard_lite import guard_lite  # noqa: E402
 from motion_core import MovingParams  # noqa: E402  (vendored)
 from off_map_core import OffMapDetector, OffMapParams  # noqa: E402  (vendored)
 
@@ -71,15 +78,18 @@ BEHAVIOR_SOURCES = {
     'follow_core.py': '4af4ea0af463',
     'frenet_core.py': '2f279695f792',
     'map_core.py': 'efef98223fef',
-    'local_planner_core.py': 'f1a754ac454e',
-    'off_map_core.py': 'deff8895778b',
+    'local_planner_core.py': 'af0fdb26ef47',
+    'off_map_core.py': '156dd07c4e03',
     'obstacle_detector_core.py': '853d8791a331',
-    'planner_driver_core.py': '84faf88ac277',
+    'planner_driver_core.py': '2ba9433f3019',
+    'swerve_core.py': '99d0704d4f74',
     'tracker_core.py': 'f5cfb3c1bf92',
     'motion_core.py': '65ea3fb1a80a',
 }
 SPEED_CEILING = 1.5      # = reactive_driver's ceiling (the FTG fallback refuses more); the mux cap is the real limit
-FINE_OFFSETS = tuple(round(0.05 * k, 2) for k in range(-12, 13))     # m, room_check 'path'
+# m, room_check 'path'; 23 Dec: out to 1.2 m (the GA line runs near a wall: the free side is wider than 0.6 m)
+FINE_OFFSETS = tuple([-1.2, -1.1, -1.0, -0.9, -0.8, -0.7] + [round(0.05 * k, 2) for k in range(-12, 13)]
+                     + [0.7, 0.8, 0.9, 1.0, 1.1, 1.2])
 RACE_CEILING = 3.0       # 22 Dec: speed_mps above 1.0 (up to 3.0) only with speed_profile + box speed + fallback stop
 FTG_MAX_MPS = 1.0        # 22 Dec: the FTG fallback never above this, whatever the race speed
 STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
@@ -87,7 +97,8 @@ STEER_CEILING = 0.40     # = mux MAX_STEER_CEILING
 # run the 15 Dec car setup (-p ftg_pursuit_max_dist_m:=0.6 -p ftg_wall_push_m:=1.0 ...).
 FTG_KEYS = tuple(k for k in rd.DEFAULTS if k.startswith('ftg_') and k != 'ftg_unknown_speed_mps')
 MPC_KEYS = ('controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
-            'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s')
+            'mpc_ref_x_m', 'yaw_rate_topic', 'yaw_rate_ttl_s',
+            'mpc_steer_gain', 'mpc_steer_gain_right')      # 25 Dec: Zaid's steering gains (1.0 / 0.0 = off, as in the PP driver)
 DEFAULTS = dict(
     path_csv='', map_frame='amcl_map', odom_frame='odom', base_frame='base_link',
     amcl_pose_topic='/amcl_shadow/pose', speed_topic='/odom_vesc_observe', scan_topic='/scan',
@@ -111,10 +122,29 @@ DEFAULTS = dict(
     # (off_map_core; sees a box that stands at a wall), 'shape' = as before. room_check 'path' = wall room checked at
     # the points of each candidate with 0.05 m offset steps, 'window' = as before (smallest room of the next 5 m).
     box_detector='shape', box_wall_tol_m=0.15, room_check='window',
+    box_align=False,          # 23 Dec: fit each scan to the map's walls before looking for boxes (box_detector map)
+    # 23 Dec evening: scan-to-map fit for a large pose error (R2: walls 0.18-0.28 m off became boxes, BLOCKED 20 %).
+    # 'boxes' = place the boxes with it; 'drive' = the planner also uses the corrected pose for the car itself
+    pose_fit='off',
+    free_line='plan',         # 23 Dec: 'race' = no box near the line: follow the race line itself (S2: AVOID in a hairpin)
+    box_on_line='stop',       # 23 Dec: 'around' = a box in the MIDDLE of the line is passed too (swerve_core)
+    # 24 Dec: 3 = a remembered box the laser looks straight through in 3 scans in a row is forgotten; 0 = as before
+    # (every box is kept 2 s, also a wall that looked like a box for a moment)
+    box_clear_scans=0,
+    blocked_extra_m=0.0,      # 23 Dec: 0.05 = no stop-and-go at a gap that is just too small
     # 22 Dec: controller mpc = the team's MPC (pure_pursuit_driver's Tracker, same tuning) steers on the planner's path
     # (the race line shifted by the planned offset), PP stays the default. The gyro yaw rate (yaw_rate_topic) feeds
     # its steering-offset estimate, as in pure_pursuit_driver.
     **{k: ppd.DEFAULTS[k] for k in MPC_KEYS},
+    # 25 Dec (opt-in): with controller mpc: 'pp' = the MPC steers only on the free race line, Pure Pursuit steers around a
+    # box and back to the line; 'mpc' = as before (the MPC steers everywhere, on the planner's own path: it fails, see
+    # anchored_shift); 'anchor' (25 Dec evening) = the MPC steers everywhere, around a box on a shift tied to the race line
+    # and the box, not to the car; Pure Pursuit only where that shift would not clear the box. 'pp' / 'anchor' need
+    # free_line race.
+    mpc_box='mpc',
+    # 25 Dec night (opt-in): speed at a box. 'fixed' = v_avoid_mps, as before; 'space' = from the free room beside the car, the
+    # bend of the path, the braking distance and the wall check (planner_driver_core.space_cap), up to box_v_max_mps.
+    box_speed_mode='fixed', box_v_max_mps=3.0,
     **{k: rd.DEFAULTS[k] for k in FTG_KEYS},
 )
 TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_right_rad', 'lookahead_base_m',
@@ -123,7 +153,7 @@ TRACKER_KEYS = ('speed_mps', 'accel_mps2', 'max_steer_left_rad', 'max_steer_righ
                 'status_ttl_s', 'speed_ttl_s',
                 # 22 Dec: MPC steering on the planned path (controller mpc); the MPC options are pure_pursuit_driver's
                 'controller', 'mpc_delay_s', 'mpc_tau_s', 'mpc_horizon_s', 'mpc_offset_max_rad', 'mpc_r_du',
-                'mpc_ref_x_m')
+                'mpc_ref_x_m', 'mpc_steer_gain', 'mpc_steer_gain_right')
 
 
 class AmclAge:
@@ -189,22 +219,50 @@ def validate(p):
             raise ValueError('moving must be true or false, got %r' % (q['moving'],))
     if q['controller'] not in ('pp', 'mpc'):                               # 22 Dec
         raise ValueError('controller must be pp or mpc, got %r' % (q['controller'],))
-    for k, allowed in (('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
+    if q['mpc_box'] not in ('mpc', 'pp', 'anchor'):                                  # 25 Dec
+        raise ValueError('mpc_box must be mpc, pp or anchor, got %r' % (q['mpc_box'],))
+    if q['mpc_box'] != 'mpc' and not (q['controller'] == 'mpc' and q['free_line'] == 'race'):
+        raise ValueError('mpc_box pp / anchor needs controller mpc and free_line race')
+    if q['box_speed_mode'] not in ('fixed', 'space'):                       # 25 Dec
+        raise ValueError('box_speed_mode must be fixed or space, got %r' % (q['box_speed_mode'],))
+    if q['box_speed_mode'] == 'space' and not (q['controller'] == 'mpc' and q['mpc_box'] == 'anchor' and q['box_on_line'] == 'around' and
+                                               q['free_line'] == 'race' and q['box_a_brake_mps2'] > 0):
+        raise ValueError('box_speed_mode space needs controller mpc, mpc_box anchor, box_on_line around, free_line race and '
+                         'box_a_brake_mps2 > 0 (with Pure Pursuit 1 of 40 simulated laps touched a wall, 25 Dec)')
+    if not 0.5 <= float(q['box_v_max_mps']) <= RACE_CEILING:
+        raise ValueError('box_v_max_mps %r outside 0.5..%g' % (q['box_v_max_mps'], RACE_CEILING))
+    if not isinstance(q['box_align'], bool):
+        if str(q['box_align']).lower() not in ('true', 'false'):
+            raise ValueError('box_align must be true or false, got %r' % (q['box_align'],))
+        q['box_align'] = str(q['box_align']).lower() == 'true'
+    if q['pose_fit'] not in ('off', 'boxes', 'drive'):
+        raise ValueError("pose_fit must be off, boxes or drive, got %r" % (q['pose_fit'],))
+    if q['pose_fit'] != 'off' and not (q['box_detector'] == 'map' and q['box_align']):
+        raise ValueError('pose_fit needs box_detector map and box_align true')
+    if q['free_line'] not in ('plan', 'race'):
+        raise ValueError("free_line must be 'plan' or 'race', got %r" % (q['free_line'],))
+    for k, allowed in (('box_on_line', ('stop', 'around')), ('box_detector', ('shape', 'map')), ('room_check', ('window', 'path'))):
         if q[k] not in allowed:
             raise ValueError('%s must be one of %s, got %r' % (k, allowed, q[k]))
         if q[k] != allowed[0] and not q['map_yaml']:
             raise ValueError('%s %s needs map_yaml' % (k, q[k]))
+    if q['box_on_line'] == 'around' and not (q['box_detector'] == 'map' and q['room_check'] == 'path'):
+        raise ValueError('box_on_line around needs box_detector map and room_check path')
     if not isinstance(q['speed_profile'], bool):
         if str(q['speed_profile']).lower() in ('true', 'false'):
             q['speed_profile'] = str(q['speed_profile']).lower() == 'true'
         else:
             raise ValueError('speed_profile must be true or false, got %r' % (q['speed_profile'],))
-    for k, lo, hi in (('box_a_brake_mps2', 0.0, 4.0), ('box_wall_tol_m', 0.05, 0.30), ('box_d_res_m', 0.3, 3.0), ('accel_up_mps2', 0.0, 3.0),
+    for k, lo, hi in (('box_a_brake_mps2', 0.0, 4.0), ('box_wall_tol_m', 0.05, 0.30), ('blocked_extra_m', 0.0, 0.20), ('box_d_res_m', 0.3, 3.0), ('accel_up_mps2', 0.0, 3.0),
                       ('a_lat_mps2', 0.1, 10.0), ('a_accel_mps2', 0.1, 5.0), ('a_brake_mps2', 0.1, 5.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
         q[k] = v
+    n = float(q['box_clear_scans'])                                        # 24 Dec
+    if n not in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+        raise ValueError('box_clear_scans %r must be 0 (off) or 2 to 10' % (q['box_clear_scans'],))
+    q['box_clear_scans'] = int(n)
     v = float(q['speed_mps'])                                              # 22 Dec: race speeds
     if v > FTG_MAX_MPS:
         if v > RACE_CEILING:
@@ -256,6 +314,17 @@ class NoFtg:
         return dict(speed=0.0, steer=0.0, latch=None, stop=None, selection='OFF')
 
 
+def around_params(pp, grid):
+    """box_on_line around (23 Dec): swerve_core's search + sizes nearer to the real car and box. The planner used 0.155 m
+    half-width (car: 0.0985) + 0.07 m on every box + circles of up to 0.35 m around it, which left no
+    way past a 0.30 m box on the line in most places. Now 0.125 + 0.04 + circles of 0.12 m; planned margin 0.13 m to a box, 0.22 m
+    from the line of travel to a wall, a swerve under way may be finished with 0.03 m of the margin left."""
+    pp.swerve, pp.wall_dist = True, WallDist(grid)
+    pp.half_width, pp.wall_margin, pp.inflate = 0.125, 0.095, 0.04
+    pp.margin, pp.swerve_margin_min, pp.swerve_ld = 0.13, 0.03, 0.5
+    pp.off_map.p.chunk_m = 0.12
+
+
 def build(q, path_x, path_y, closed=True, wheelbase=None):
     """Parameters + path -> BehaviorDriver (planner with this repo's Tracker and guard selection, FTG = this repo's
     reactive_driver in mode ftg, the FSM, the moving layer when moving is on)."""
@@ -273,12 +342,22 @@ def build(q, path_x, path_y, closed=True, wheelbase=None):
                           kappa_right=f * math.tan(q['max_steer_right_rad']) / trk.L, feas_margin=0.0,
                           room=None if grid is None else lane_room(grid, path), wall_map=grid,
                           map_tol=q['map_tol_m'], room_check=q['room_check'],
+                          blocked_extra=q['blocked_extra_m'],
                           offsets=FINE_OFFSETS if q['room_check'] == 'path' else None,
-                          off_map=OffMapDetector(grid, OffMapParams(wall_tol=q['box_wall_tol_m']))
+                          off_map=OffMapDetector(grid, OffMapParams(wall_tol=q['box_wall_tol_m'], align=q['box_align'],
+                                                                     strong=q['pose_fit'] != 'off'))
                           if q['box_detector'] == 'map' else None,
                           v_profile=race_profile(trk, q), box_a_brake=q['box_a_brake_mps2'],
                           box_d_res=q['box_d_res_m'], accel_up=q['accel_up_mps2'])
-    planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp))
+    pp.free_line = q['free_line'] == 'race'
+    pp.pose_fix = q['pose_fit'] == 'drive'
+    pp.clear_scans = q['box_clear_scans']
+    pp.mpc_box_pp = q['mpc_box'] == 'pp'
+    pp.mpc_anchor = q['mpc_box'] == 'anchor'
+    pp.space_speed, pp.space_v_max, pp.space_a_lat = q['box_speed_mode'] == 'space', q['box_v_max_mps'], q['a_lat_mps2']
+    if q['box_on_line'] == 'around':
+        around_params(pp, grid)
+    planner = PlanDriver(path, pp, trk, ppd.make_path, lambda scan, speed, d0: rd.select(scan, speed, d0, rdp, guard_lite))
     # 22 Dec: with fallback_action stop FTG's command is never used, so it is not computed (~40 % of the tick)
     ftg = NoFtg() if q['fallback_action'] == 'stop' else rd.Driver(ftg_dict(q))
     lim = PoseLimits(q['max_xy_std_m'], q['max_yaw_std_deg'], q['max_amcl_age_s'], q['max_pose_age_s'])
@@ -363,6 +442,123 @@ def self_test_22dec_race():
           % ' / '.join('%.2f' % c for c in caps))
 
 
+def self_test_24dec_false_stop():
+    """24 Dec: a remembered box is forgotten when the laser looks through it (box_clear_scans), kept when something hides
+    it or the laser is silent; free_line race comes back from far beside the line instead of standing still"""
+    assert validate({})['box_clear_scans'] == 0, 'box_clear_scans off by default'
+    for bad in (1, -1, 11, 2.5):
+        try:
+            validate(dict(box_clear_scans=bad))
+        except ValueError:
+            continue
+        raise AssertionError('accepted box_clear_scans %r' % bad)
+    xs, pose, ghost = np.arange(-1.0, 12.0, 0.05), (0.0, 0.0, 0.0), (3.0, 0.0)
+
+    def left(clear, after, silent=False):
+        """boxes remembered 6 scans (0.3 s) after the box is replaced by `after`"""
+        pl = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, box_clear_scans=clear)), xs, np.zeros_like(xs),
+                   closed=False, wheelbase=0.26).planner
+        for k in range(10):
+            sc = rd.raycast(_corridor(2.2, box=ghost if k < 4 else after), pose)
+            if k >= 4 and silent:
+                r = np.array(sc.ranges, float)
+                r[np.abs(sc.angle_min + sc.angle_increment * np.arange(r.size)) < 0.15] = np.inf
+                sc.ranges = r
+            pl.update_boxes(sc, pose, 0.05 * k)
+            assert k != 3 or pl.mem[0].size == 1, 'the box is remembered while it is there'
+        return int((np.hypot(pl.mem[0] - ghost[0], pl.mem[1] - ghost[1]) < 0.4).sum())
+    assert left(0, None) == 1, 'default: kept 2 s, as before'
+    assert left(3, None) == 0, 'box_clear_scans 3: seen through = forgotten'
+    assert left(3, ghost) == 1, 'a real box stays'
+    assert left(3, (1.5, 0.0)) == 1, 'a box hidden behind another one is kept'
+    assert left(3, None, silent=True) == 1, 'silent beams prove nothing: kept'
+
+    def beside(d, **kw):
+        bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, fallback_action='stop', free_line='race', **kw)), xs,
+                   np.zeros_like(xs), closed=False, wheelbase=0.26)
+        for k in range(30):
+            p = (0.0, d, 0.0)
+            o = bd.step(rd.raycast(_corridor(2.2), p), 0.05 * k, p, p, 0.3, 0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02,
+                        std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+        return o
+    assert beside(0.05)['state'] == 'FOLLOW' and beside(0.05)['speed'] > 0.2
+    o = beside(0.45)                       # more than max_xte_m 0.4 from the line
+    assert o['speed'] > 0.1 and o['used'] == 'planner', ('0.45 m beside the line: stands still', o)
+    print('PASS 24 Dec false stops: a box seen through is forgotten in 3 scans, a real / hidden / silent one is kept; '
+          'free_line race drives back from 0.45 m beside the line (%s)' % o['state'])
+
+
+def self_test_25dec_space_speed():
+    """25 Dec night (patch Y): the speed at a box comes from the free room; off by default, only with the anchored MPC"""
+    d = validate({})
+    assert d['box_speed_mode'] == 'fixed' and not build(d, np.arange(-1.0, 12.0, 0.05), np.zeros(260), closed=False).planner.p.space_speed
+    for bad in (dict(box_speed_mode='x'), dict(box_speed_mode='space'), dict(box_v_max_mps=0.2), dict(box_v_max_mps=3.5)):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % (bad,))
+    xs = np.arange(-1.0, 12.0, 0.05)
+    pl = build(d, xs, np.zeros_like(xs), closed=False, wheelbase=0.26).planner
+    pl.p.box_a_brake, s0 = 1.0, 2.0
+    s, none = s0 + np.arange(0.0, 7.0, 0.1), np.zeros(0)
+    cap = lambda gap, ahead, dd=0.0: pl.space_cap(s0, dd, s, np.full(s.size, dd), np.array([s0 + ahead]), np.array([gap + dd]),
+                                                  np.array([0.15]), 1.0)
+    assert math.isinf(pl.space_cap(s0, 0.0, s, np.zeros(s.size), none, none, none, 1.0)), 'no box: no limit'
+    v = [cap(g, 0.3) for g in (0.30, 0.45, 0.55, 0.65)]             # box centre beside the path
+    assert v[0] == 0.5 and all(b > a for a, b in zip(v, v[1:])) and 0.9 < v[1] < 2.2 and v[3] <= 3.0, v
+    assert cap(0.30, 3.0) > cap(0.30, 1.5) > cap(0.30, 0.3), 'far from the box: only slow enough to brake in time'
+
+
+def self_test_25dec():
+    """25 Dec: unknown -p names are refused; Zaid's steering gains reach the planner's MPC; mpc_box pp = the MPC steers on
+    the free line and Pure Pursuit around a box; defaults unchanged"""
+    a = ['--ros-args', '-r', '__node:=x', '-p', 'path_csv:=/a.csv', '-p', 'free_line:=race', '-p', 'use_sim_time:=true']
+    assert unknown_ros_params(a) == [] and unknown_ros_params(a + ['-p', 'fre_line:=race']) == ['fre_line']
+    assert unknown_ros_params(['--ros-args', '-p', 'behavior_driver:speed_mps:=1.0']) == []
+    d = validate({})
+    assert d['controller'] == 'pp' and d['mpc_box'] == 'mpc' and d['mpc_steer_gain'] == 1.0 and d['mpc_steer_gain_right'] == 0.0
+    for bad in (dict(mpc_box='x'), dict(mpc_box='pp'), dict(mpc_box='pp', controller='mpc')):
+        try:
+            validate(bad)
+        except ValueError:
+            continue
+        raise AssertionError('accepted %r' % (bad,))
+    xs = np.arange(-1.0, 12.0, 0.05)
+
+    def drive(box, **kw):
+        bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, free_line='race', fallback_action='stop', **kw)), xs,
+                   np.zeros_like(xs), closed=False, wheelbase=0.26)
+        by = []
+        for k in range(20):
+            o = bd.step(rd.raycast(_corridor(2.2, box=box), (0.0, 0.05, 0.0)), 0.05 * k, (0.0, 0.05, 0.0), (0.0, 0.05, 0.0),
+                        0.3, 0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+            by.append(bd.planner.steer_by)
+        return bd, by[-1], o
+    bd, by, o = drive(None, controller='mpc', mpc_box='pp', mpc_steer_gain=1.055, mpc_steer_gain_right=1.24)
+    assert by == 'mpc' and o['speed'] > 0 and (bd.planner.tracker.mpc_gl, bd.planner.tracker.mpc_gr) == (1.055, 1.24), (by, o)
+    bd, by, o = drive((3.0, -0.3), controller='mpc', mpc_box='pp')
+    assert by == 'pp' and o['state'] == 'AVOID' and o['used'] == 'planner', (by, o)
+    steer = o['steer']
+    assert abs(drive((3.0, -0.3))[2]['steer'] - steer) < 1e-9, 'around a box: exactly the Pure Pursuit command'
+    assert drive((3.0, -0.3), controller='mpc')[1] == 'mpc', 'mpc_box mpc: as before'
+    # anchor: the MPC steers around the box too, and its path does not move with the car
+    bd = build(validate(dict(speed_mps=0.3, lane_width_m=2.2, free_line='race', fallback_action='stop', controller='mpc',
+                             mpc_box='anchor')), xs, np.zeros_like(xs), closed=False, wheelbase=0.26)
+    top, sh = [], None
+    for k in range(40):
+        y = 0.05 if k < 20 else -0.10                     # the car is suddenly 0.15 m further from the detour
+        o = bd.step(rd.raycast(_corridor(2.2, box=(3.0, -0.3)), (0.0, y, 0.0)), 0.05 * k, (0.0, y, 0.0), (0.0, y, 0.0), 0.3,
+                    0.05 * k, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=0.05, std_yaw_deg=1.0, amcl_age=0.1)
+        sh = bd.planner.shift
+        if k in (19, 39):
+            assert o['used'] == 'planner' and bd.planner.steer_by == 'mpc' and sh and sh['d'] > 0.05, (o, sh)
+            top.append((sh['s2'], sh['s3'], sh['d']))
+    assert max(abs(a - b) for a, b in zip(*top)) < 0.10, ('the shift moved with the car', top)
+    print('PASS 25 Dec: unknown parameters refused; MPC gains reach the planner; mpc_box pp: MPC on the free line, Pure '
+          'Pursuit around a box; mpc_box anchor: the MPC steers around the box, its path stays when the car moves sideways')
+
+
 def self_test():
     probs = sources_problems()
     assert not probs, 'vendored behaviour files differ from BEHAVIOR_SOURCES: %s' % probs
@@ -430,12 +626,23 @@ def self_test():
     import off_map_core
     off_map_core.self_test()
     assert q['box_detector'] == 'shape' and q['room_check'] == 'window', 'new box options off by default'
-    for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x')):
+    import guard_lite as _gl
+    _gl.self_test()
+    import swerve_core
+    swerve_core.self_test()
+    assert q['blocked_extra_m'] == 0.0 and q['box_align'] is False, 'new 23 Dec options off by default'
+    assert q['pose_fit'] == 'off' and q['free_line'] == 'plan' and q['box_on_line'] == 'stop', 'new 23 Dec options off by default'
+    for bad in (dict(box_detector='map'), dict(room_check='path'), dict(box_detector='x'), dict(room_check='x'),
+                dict(box_on_line='around'), dict(box_on_line='x'), dict(free_line='x'), dict(pose_fit='x'),
+                dict(pose_fit='drive'), dict(box_on_line='around', map_yaml='m.yaml')):
         try:
             validate(bad)
         except ValueError:
             continue
         raise AssertionError('accepted %r' % (bad,))
+    self_test_24dec_false_stop()
+    self_test_25dec()
+    self_test_25dec_space_speed()
     for bad in (dict(fallback_action='wall'),):
         try:
             validate(bad)
@@ -495,6 +702,18 @@ def _pose_of(msg):
     return (p.position.x, p.position.y, _yaw_q(p.orientation))
 
 
+def _stamp(msg):
+    return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+
+def stamped_odom(odom):
+    """odom_at(t): odometry pose at a STAMP, interpolated, as the TF buffer gives it to the node"""
+    st = np.array([_stamp(m) for _, m in odom])
+    P = np.array([_pose_of(m) for _, m in odom])
+    P[:, 2] = np.unwrap(P[:, 2])
+    return lambda t: tuple(float(np.interp(t, st, P[:, k])) for k in range(3))
+
+
 def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
     """Step the behaviour driver on a recorded run (data = {topic: [(t, msg)]}) at every recorded AUTO_ACTIVE scan.
     Pose = the latest AMCL pose (q['amcl_pose_topic']) composed with the odometry (odom_topic) at the scan stamp, as
@@ -506,19 +725,18 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
     spd = data.get(q['speed_topic']) or []
     if not scans or not amcl or not odom:
         raise SystemExit('replay needs %s, %s and %s in the bag' % (q['scan_topic'], q['amcl_pose_topic'], odom_topic))
-    ot = [t for t, _ in odom]
+    # 23 Dec: the AMCL correction needs the odometry at the AMCL STAMP. The record time is 53-89 ms later (R1): at 1 m/s and
+    # 1 rad/s that alone is 5-9 cm and 3-5 deg, and walls became boxes that the car never saw (R1: 16 % -> 0 %).
     at = [t for t, _ in amcl]
     vt = [t for t, _ in spd]
     st_t, st_v = rd.status_series(data)
     bd = build(q, path_x, path_y, closed=True)
 
-    def odom_at(t):
-        i = max(0, bisect.bisect_right(ot, t) - 1)
-        return _pose_of(odom[i][1])
+    odom_at = stamped_odom(odom)
     corr = []
     for t, m in amcl:
         c = m.pose.covariance
-        corr.append((ppd.correction(_pose_of(m), odom_at(t)),
+        corr.append((ppd.correction(_pose_of(m), odom_at(_stamp(m))),
                      math.sqrt(max(c[0], c[7], 0.0)), math.degrees(math.sqrt(max(c[35], 0.0)))))
     rows, t0 = [], scans[0][0]
     amcl_age_of = AmclAge()
@@ -530,7 +748,7 @@ def replay_rows(data, q, path_x, path_y, odom_topic='/ekf/odom', every=1):
         if k < 0:
             continue
         C, sxy, syaw = corr[k]
-        pose = ppd.compose(C, odom_at(t))
+        pose = ppd.compose(C, odom_at(_stamp(sc)))
         i = bisect.bisect_right(vt, t) - 1
         v = spd[i][1].twist.twist.linear.x if i >= 0 else 0.0
         r = bd.step(sc, t, pose, pose, v, t, 'AUTO_ACTIVE', True, pose_age=0.02, std_xy=sxy, std_yaw_deg=syaw,
@@ -865,6 +1083,7 @@ def main_node():
             self.pub.publish(out)
             st = {k: (round(v_, 4) if isinstance(v_, float) else v_) for k, v_ in r.items()}
             st.update(n_boxes=int(self.bd.planner.mem[0].size), n_on_wall=self.bd.planner.n_on_wall,
+                      steer_by=self.bd.planner.steer_by, **self.bd.planner.space_info,
                       map_sha12=self.map_sha,
                       pose_source=src, pose_age_s=None if age is None else round(age, 3), mux_mode=mux_mode,
                       mux_fresh=fresh, v_meas=round(v, 3), amcl_age_eff_s=None if amcl_age is None else round(amcl_age, 3),
@@ -883,6 +1102,18 @@ def main_node():
         node.tf_exec.shutdown(timeout_sec=1.0)
         node.destroy_node()
         rclpy.try_shutdown()
+
+
+def unknown_ros_params(argv):
+    """25 Dec: names given with -p / --param that this node does not have. ROS 2 ignores them without a word: on 23 Dec
+    free_line:=race was passed to a version that did not know it and three runs tested nothing."""
+    out = []
+    for a, b in zip(argv, argv[1:]):
+        if a in ('-p', '--param') and ':=' in b:
+            k = b.split(':=', 1)[0].rsplit(':', 1)[-1]
+            if k not in DEFAULTS and k != 'use_sim_time' and not k.startswith('qos_overrides.'):
+                out.append(k)
+    return out
 
 
 def main():
@@ -915,6 +1146,11 @@ def main():
     if pre:
         print('behavior_driver.py: unknown argument(s) %s; use --self-test, --replay or --ros-args -p path_csv:=<csv>'
               % ' '.join(pre))
+        return 2
+    bad = unknown_ros_params(sys.argv[1:])
+    if bad:
+        print('behavior_driver.py: unknown parameter(s) %s: wrong name, or this branch is older than the command. '
+              'Node not started.' % ', '.join(bad))
         return 2
     main_node()
     return 0

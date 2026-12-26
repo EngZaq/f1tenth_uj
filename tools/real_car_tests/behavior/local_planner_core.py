@@ -76,14 +76,11 @@ def make_candidates(path, s0, d0, offsets, L, hold, ds=0.1, L_back=None, slope0=
     offsets = np.atleast_1d(np.asarray(offsets, dtype=float))
     total = L + hold + Lb
     u = np.arange(0.0, total + ds / 2, ds)                 # distance ahead of the car
-    k, n = offsets.size, u.size
-    d = np.empty((k, n)); d1 = np.empty((k, n)); d2 = np.empty((k, n))
     out_ = u <= L + hold
-    for j, tgt in enumerate(offsets):                      # loop over a handful of candidates
-        a = quintic_offset(d0, tgt, L, u, slope0)
-        b = quintic_offset(tgt, 0.0, Lb, u - (L + hold))
-        for arr, i in ((d, 0), (d1, 1), (d2, 2)):
-            arr[j] = np.where(out_, a[i], b[i])
+    tgt = offsets[:, None]                                 # 23 Dec: all candidates at once (was a loop, 40 % of a tick)
+    a = quintic_offset(d0, tgt, L, u, slope0)
+    b = quintic_offset(tgt, 0.0, Lb, u - (L + hold))
+    d, d1, d2 = (np.where(out_, a[i], b[i]) for i in range(3))
     s = s0 + u
     x, y = sd_to_xy(path, np.broadcast_to(s, d.shape), d)
     return {"s": s, "d": d, "d1": d1, "d2": d2, "x": np.asarray(x), "y": np.asarray(y),

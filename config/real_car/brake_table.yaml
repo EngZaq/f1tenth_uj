@@ -18,15 +18,29 @@
 #   1.83-2.01 m); 2.83 m/s 1.66 m, 2.06 m/s 1.27 m (AMCL); about 2.1 m/s^2 + 0.1 s -> 3.0: 2.3, 2.5: 1.6, 2.0: 1.1,
 #   1.5: 0.69 -> 0.75 (the bends of the 3.0 race run at 1.3-1.5 m/s). Same day: session.sh guard path default plan
 #   (the race line), so the longer rows do not reach the walls in the bends.
+# 23 Dec 13:40 (Moatasem, after G3a 20261223_134033: MPC 2.0, a person stepped in from the side): the guard fired
+#   with the person 0.93 m past the bumper (1.05 m from the LiDAR); 2.00 m/s -> rest 0.98 m (EKF), 1.1 s; the bumper
+#   would have reached his spot. 15 A rows = measured brake distance + v x 0.1 s (detection / latency) + 0.25 m:
+#   1.0: 0.30 -> 0.65, 1.5: 0.55 -> 0.95, 2.0: 0.98 -> 1.45, 2.5: ~1.45 -> 1.95, 3.0: ~1.95 -> 2.50 m.
+#   A step-in closer than the brake distance cannot be stopped by any length: walk-ins only at <= 1.0 m/s.
+# 23 Dec 14:41 (Moatasem, after G3 20261223_142220: MPC 3.0, auto-resume): the car needed ~10 cm more to stop
+#   short of him (he stepped back). Clean 3.0 m/s stops: fired 2.09 / 2.27 m past the bumper, rest 2.06 / 2.21 m (EKF).
+#   Only the 3.0 m/s 15 A row + 0.10 m: 2.50 -> 2.60 m (Moatasem 14:43: the other rows are good).
+# 23 Dec 17:10 (Moatasem): 15 A rows BACK to the 22 Dec values 0.50 / 0.50 / 0.85 / 1.10 / 1.50 m with the arc guard as
+#   the race default. Today: the arc with the 2.60 m row stopped in the bends; replay of G2 (20261223_152617, ~13 laps
+#   at 3.0) on the arc: 1.50 m 0 false stops, 1.75 m 2, 2.00 m 9, 2.60 m 34. G3f (arc, 1.50 m, accel_mps2 1.5): 5 clean
+#   laps. 1.50 m is shorter than the ~2.2 m stop from 3.0: it does NOT stop in time for a person or a box at 3.0 -
+#   nobody on the track and an empty track above 1.0 m/s. The race-line guard (plan) moves its zone by the commanded
+#   steer before the car turns (false stops at the hose, 4 stops reproduced); off until fixed.
 length_is_total: true
 rows:
   - {current_a: 5, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
   - {current_a: 5, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 17 Dec (total)"}
-  - {current_a: 15, speed_mps: 1.5, length_m: 0.75, source: "Moatasem 23 Dec: ~2.1 m/s^2 + 0.1 s = 0.69 m (bend speed of the 3.0 race)"}
-  - {current_a: 15, speed_mps: 2.0, length_m: 1.10, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
-  - {current_a: 15, speed_mps: 2.5, length_m: 1.60, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
-  - {current_a: 15, speed_mps: 3.0, length_m: 2.30, source: "Moatasem 23 Dec: 22 Dec GA-4 stop 2.96 m/s -> 1.6 (LiDAR) / 1.9 (EKF) / 2.0 m (AMCL); ~2.1 m/s^2 + 0.1 s"}
+  - {current_a: 15, speed_mps: 1.0, length_m: 0.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 1.5, length_m: 0.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 2.0, length_m: 0.85, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 2.5, length_m: 1.10, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
+  - {current_a: 15, speed_mps: 3.0, length_m: 1.50, source: "Moatasem 23 Dec 17:10: back to the 22 Dec rows (arc guard, G3f 20261223 5 clean laps)"}
 d_brake_rows:
   - {current_a: 5, speed_mps: 1.0, d_brake_m: 0.45, source: "5 Dec 132103 RF2O"}
   - {current_a: 5, speed_mps: 1.5, d_brake_m: 0.81, source: "12 Dec 113039 RF2O max"}

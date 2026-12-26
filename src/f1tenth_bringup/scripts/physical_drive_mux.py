@@ -89,7 +89,7 @@ GUARD_DECEL_RANGE = (1.0, 5.0)
 # guard_impl (14 Dec, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default python = unchanged): cpp = the per-ray
 #   matrix of swept_path_guard in C++ (src/control/f1tenth_guard_cpp, bit-identical farthest / hit; 0 mismatches on
 #   every scan of 4 runs at 7 speeds). The mux refuses to start when cpp is asked and the library cannot be loaded.
-#   Every verdict, margin, the 40 ms deadline and the report are unchanged. swept_path.cpu_ms (thread CPU time of the
+#   Every verdict, margin, the compute deadline (GUARD_DEADLINE_MS) and the report are unchanged. swept_path.cpu_ms (thread CPU time of the
 #   guard call, time.thread_time) is reported next to compute_ms (wall), report only.
 # forward_on_arrival (14 Dec, Moatasem, FOR ZAID'S REVIEW; start-up parameter, default false = unchanged): an
 #   /exploration/drive arrival runs the same tick() at once (at most 50 per second, ARRIVAL_TICK_MIN_S apart), so a
@@ -111,6 +111,9 @@ ARRIVAL_TICK_MIN_S = 0.02
 #   length, or absent (FTG / wall follower publish no plan: always arc). Needs guard_length_mode brake_table.
 GUARD_SPEED_TTL = 0.30
 WHEELBASE_M_MUX = 0.260   # = physical_path_guard.WHEELBASE_M (self-test corridor steer only)
+GUARD_DEADLINE_MS = 50.0   # 23 Dec 15:10 (Moatasem): was 40. Wall time of one guard call; above it the tick fails closed
+#   (SWEEP_COMPUTE_DEADLINE_EXCEEDED). 23 Dec G3b / G3 / G3c: 3 stops at 40.2-42.2 ms with the guard computing only 8-10 ms
+#   (cpu_ms): the thread waited for the CPU (MPC, AMCL, EKF, bag at 3.0 m/s). 50 ms = one 20 Hz mux tick; the scan is 30 Hz.
 
 
 def validate_guard_length(mode, source, table_path, current_a):
@@ -744,8 +747,8 @@ def self_test_guard_length():
     total_want = {}
     for a, v, L, ext in ((5.0, 0.5, 0.20, False), (5.0, 1.0, 0.50, False), (5.0, 1.5, 0.50, False),
                          (5.0, 2.0, 0.50 * (2.0 / 1.5) ** 2, True), (15.0, 0.5, 0.20, False), (15.0, 0.7, 0.245, False),
-                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.75, False), (15.0, 1.75, 0.925, False),
-                         (15.0, 2.0, 1.10, False), (15.0, 2.5, 1.60, False), (15.0, 3.0, 2.30, False)):   # 23 Dec rows
+                         (15.0, 1.0, 0.50, False), (15.0, 1.5, 0.50, False), (15.0, 1.75, 0.675, False),
+                         (15.0, 2.0, 0.85, False), (15.0, 2.5, 1.10, False), (15.0, 3.0, 1.50, False)):   # 23 Dec 17:10 = 22 Dec
         kw, st = guard_call('brake_table', 'arc', tt, a, v, 0.0, None, None, True, 2.2)
         assert abs(st['length_m'] - L) < 1e-4 and st['length_extrapolated'] == ext, (a, v, st)
         assert abs(kw['lookahead_travel_m'] - L) < 1e-9, (a, v, kw)
@@ -1350,7 +1353,7 @@ def run_ros():
                 guard_ms = (time.perf_counter()-guard_started)*1000.
                 path['compute_ms'] = round(guard_ms,2)
                 path['cpu_ms'] = round((time.thread_time()-guard_cpu)*1000.,2)   # 14 Dec: report only
-                if guard_ms >= 40.:
+                if guard_ms >= GUARD_DEADLINE_MS:
                     # No stale positive clearance on a starved control loop.
                     path['ready'] = False
                     path['reason'] = 'SWEEP_COMPUTE_DEADLINE_EXCEEDED'

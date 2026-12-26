@@ -64,7 +64,11 @@ ps4_teleop:
   # (no feature report: the controller stays in reduced mode 0x01, joy_node's mapping unchanged). Needs
   # config/real_car/udev/99-ds4-hidraw.rules (READ-only for ftenth; a hidraw writable by the user is refused).
   # Measured 28 Nov, controller still: 198 reports/s, 10-byte reports (0x01).
-  hidraw_ttl_s: 0.10                # no hidraw report for this long = link LOST = CONTROLLER_LOST -> brake
+  hidraw_ttl_s: 0.20                # no hidraw report for this long = link LOST = CONTROLLER_LOST -> brake
+                                    # 26 Dec (Moatasem), was 0.10: 23 Dec stopped 3 times on gaps of 0.10-0.199 s; 13 of
+                                    # the 15 health windows with a gap >= 0.10 s stayed below 0.20 s. 0.20 = link_ttl_s /
+                                    # joy_ttl_s; + runner 0.02 + mux 0.05 + converter 0.02 = 0.29 s < 0.3 s. Cost of a real
+                                    # loss: 0.10 s later = 0.30 m more at 3.0 m/s
   hidraw_min_rate_hz: 50.0          # controller check 1/4 (hands off 1.5 s): fewer reports/s = refused
   check_max_gap_s: 0.10             # controller check: /ps4/joy max gap at rest (autorepeat 50 Hz -> 0.02 s)
   check_timeout_s: 30.0             # each controller-check step
