@@ -91,7 +91,8 @@ DEFAULTS = dict(
     lookahead_curv_k=0.0, lookahead_min_from_xte=False,
     controller='pp', mpc_delay_s=0.10, mpc_tau_s=0.12, mpc_horizon_s=1.2, mpc_offset_max_rad=0.08, mpc_r_du=30.0,
     yaw_rate_topic='/ekf_shadow/in/imu', yaw_rate_ttl_s=0.1, mpc_ref_x_m=-1.0, mpc_steer_gain=1.0,
-    mpc_steer_gain_right=0.0,
+    mpc_steer_gain_right=0.0, mpc_play_rad=0.0, mpc_play_deadband_rad=0.004, mpc_q_e=10.0,
+    mpc_cg_front_m=0.0,
     box_speed='off', box_a_brake_mps2=2.0, box_d_stop_m=0.7, box_range_m=4.0, box_corridor_m=0.30,
     box_t_react_s=0.30, box_map_yaml='', scan_topic='/scan',
     fuzzy_speed='off',
@@ -114,6 +115,17 @@ DEFAULTS = dict(
 #   box_speed shadow = computed and in the status (box_cap_mps, box_gap_m), not applied. box_a_brake_mps2 must be
 #   at or below the car's measured braking at that speed (box_speed_core self-test: 3 m/s with the car braking
 #   1.5 m/s^2 against a cap of 2.0 reaches the box). box_map_yaml: the race map (map filter); '' = no filter.
+# 26 Dec (opt-in, defaults 0.0 / 10.0 = today's MPC exactly): mpc_play_rad = free play of the steering (servo -> wheels),
+#   radians of command. Fitted on run 20261226_140456 (MPC 3.0, gyro yaw rate, 54 s): delay 0.107 s, lag 0.055 s, play
+#   0.051 rad, gain left 1.04 / right 1.39; without play in the model the fit is 30 % worse (yaw rate RMSE 0.128 ->
+#   0.167 rad/s). The 20-23 Dec runs gave 0.055. The MPC without it crosses the play again and again: the car weaves on
+#   the straights (at the guard stop of that run: +0.11 to -0.10 m within 0.5 s at 3 m/s, steering 0.10 to 0.01 rad).
+#   With it the command goes play / 2 past the wanted angle on the side the wheels must move to (class PlayInverse), and
+#   the MPC is told the angle the wheels have. A change below mpc_play_deadband_rad keeps the last command. Use it with
+#   mpc_steer_gain 1.04, mpc_steer_gain_right 1.39, mpc_delay_s 0.05, mpc_tau_s 0.06 (the play was hidden in the old
+#   0.10 / 0.12 s). mpc_cg_front_m = front axle -> centre of mass (0 = mid wheelbase, as before); measured 26 Dec: 0.122 m
+#   (67 mm high, car 2.5886 kg). The mass itself has no parameter: the tyre stiffness is per kg of load, so it cancels
+#   out of the MPC's model (3.5 or 2.5886 kg with the inertia in proportion: the same commands). mpc_q_e = the MPC's weight on the lateral error (CAR_TUNING 10).
 # 23 Dec (opt-in, default 1.0 = today's MPC exactly): mpc_steer_gain = road-wheel angle the car really gets per radian
 #   commanded, used inside the MPC's model only (Zaid, from the 22 Dec bags GA-1b / GA-3 / GA-5: gyro yaw rate vs
 #   v tan(steer)/L gives 1.10-1.14; the gyro itself agrees with the map, slope 0.985; commanded curvature is 0.85 of
@@ -194,7 +206,8 @@ def validate(p):
         raise ValueError('controller %r: pp, mpc, mpc_shadow or ann' % (q['controller'],))
     for k, lo, hi in (('mpc_delay_s', 0.0, 0.5), ('mpc_tau_s', 0.01, 0.5), ('mpc_horizon_s', 0.5, 3.0),
                       ('mpc_offset_max_rad', 0.0, 0.15), ('yaw_rate_ttl_s', 0.01, 1.0), ('mpc_ref_x_m', -1.0, 0.5),
-                      ('mpc_r_du', 1.0, 200.0), ('mpc_steer_gain', 0.8, 1.4)):
+                      ('mpc_r_du', 1.0, 200.0), ('mpc_steer_gain', 0.8, 1.4), ('mpc_play_rad', 0.0, 0.08),
+                      ('mpc_play_deadband_rad', 0.0, 0.02), ('mpc_q_e', 1.0, 200.0)):
         v = float(q[k])
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ValueError('%s %r outside [%g, %g]' % (k, q[k], lo, hi))
@@ -203,6 +216,10 @@ def validate(p):
     if not (math.isfinite(gr) and (gr == 0.0 or 0.8 <= gr <= 1.4)):
         raise ValueError('mpc_steer_gain_right %r: 0 (= mpc_steer_gain) or within [0.8, 1.4]' % (q['mpc_steer_gain_right'],))
     q['mpc_steer_gain_right'] = gr
+    cg = float(q['mpc_cg_front_m'])                                        # 26 Dec: 0 = mid wheelbase
+    if not (math.isfinite(cg) and (cg == 0.0 or 0.05 <= cg <= 0.25)):
+        raise ValueError('mpc_cg_front_m %r: 0 (= mid wheelbase) or within [0.05, 0.25]' % (q['mpc_cg_front_m'],))
+    q['mpc_cg_front_m'] = cg
     if q['fuzzy_speed'] is True or q['fuzzy_speed'] is False:             # 23 Dec: -p fuzzy_speed:=on arrives as a bool
         q['fuzzy_speed'] = 'on' if q['fuzzy_speed'] else 'off'
     if q['fuzzy_speed'] not in ('off', 'shadow', 'on'):                    # 23 Dec
@@ -337,6 +354,27 @@ def correction(amcl_pose, odom_at_amcl):
 
 # ---------------------------------------------------------------- tracker (pure; node, sim and replay share it)
 
+class PlayInverse:
+    """26 Dec mpc_play_rad: the inverse of the free play between the servo and the wheels. The wheels only follow once
+    the servo has crossed the play, so after a change of direction the command goes play / 2 past the wanted angle on
+    that side. A change of the wanted angle smaller than the dead band keeps the last command (no hunting on noise).
+    call(want) -> (command to send, angle the wheels then have; both in command units, before the steering gain)"""
+
+    def __init__(self, play, deadband, lo, hi):
+        self.h, self.db, self.lo, self.hi = 0.5 * play, deadband, lo, hi
+        self.reset(0.0)
+
+    def reset(self, cmd):
+        self.cmd = self.wheel = min(self.hi, max(self.lo, float(cmd)))
+
+    def __call__(self, want):
+        d = want - self.wheel
+        if abs(d) > self.db:
+            self.cmd = min(self.hi, max(self.lo, want + math.copysign(self.h, d)))
+        self.wheel = min(max(self.wheel, self.cmd - self.h), self.cmd + self.h)
+        return self.cmd, self.wheel
+
+
 class Tracker:
     def __init__(self, path, params, wheelbase=None):
         self.p = validate(params)
@@ -362,8 +400,9 @@ class Tracker:
             v = self.profile if self.profile is not None else np.full(path['n'], p.speed_mps)
             self.mpc_gl = p.mpc_steer_gain                                    # 23 Dec: left (and right if no right)
             self.mpc_gr = p.mpc_steer_gain_right or p.mpc_steer_gain
-            model = dict(mpc_core.CAR, lf=self.L / 2, lr=self.L / 2,          # base_link = rear axle (car)
-                         ref_x=-self.L / 2 if p.mpc_ref_x_m == -1.0 else p.mpc_ref_x_m)
+            lf = p.mpc_cg_front_m or self.L / 2                               # 26 Dec: centre of mass (0 = middle)
+            model = dict(mpc_core.CAR, lf=lf, lr=self.L - lf,                 # base_link = rear axle (car)
+                         ref_x=-(self.L - lf) if p.mpc_ref_x_m == -1.0 else p.mpc_ref_x_m)
             dt = 1.0 / p.publish_hz
             kap = np.asarray(path['kappa'], float)
             if not np.any(kap):                     # a path without a curvature column: from the heading
@@ -380,7 +419,9 @@ class Tracker:
                                     tau=p.mpc_tau_s, steer_left=p.max_steer_left_rad * self.mpc_gl,
                                     steer_right=p.max_steer_right_rad * self.mpc_gr, xte_stop=1e9, herr_stop=1e9,
                                     bias_max=p.mpc_offset_max_rad, max_age=p.max_pose_age_s,
-                                    **dict(mpc_core.CAR_TUNING, r_du=p.mpc_r_du))
+                                    **dict(mpc_core.CAR_TUNING, r_du=p.mpc_r_du, q_e=p.mpc_q_e))
+            self.play = PlayInverse(p.mpc_play_rad, p.mpc_play_deadband_rad, -p.max_steer_right_rad,
+                                    p.max_steer_left_rad) if p.mpc_play_rad > 0 else None        # 26 Dec
         self.fuzzy = None                           # 23 Dec (AI project): fuzzy speed supervisor
         if self.p.fuzzy_speed != 'off':
             from fuzzy_speed import FuzzySpeed
@@ -564,13 +605,20 @@ class Tracker:
                 steer_mpc = max(-p.max_steer_right_rad, min(p.max_steer_left_rad, u / (self.mpc_gl if u > 0 else self.mpc_gr)))
                 if p.controller in ('mpc', 'ann'):
                     steer = steer_mpc
+                    if self.play is not None:       # 26 Dec: steering play taken up before the command is sent
+                        steer, wheel = self.play(steer_mpc)
+                        self.mpc.correct_last(wheel * (self.mpc_gl if wheel > 0 else self.mpc_gr))
                 else:                               # mpc_shadow: PP drives, the MPC is told what was really sent
                     self.mpc.correct_last(steer * (self.mpc_gl if steer > 0 else self.mpc_gr))
             else:
                 self.mpc.reset()                    # its delay pipe only knows commands the car really got
+                if self.play is not None:
+                    self.play.reset(steer)
             self.last_steer = steer
             extra.update(controller=p.controller, steer_pp=steer_pp, steer_mpc=steer_mpc,
                          mpc_offset_rad=round(self.mpc.bias, 4), yaw_rate=yaw_rate)
+            if self.play is not None:               # 26 Dec: the wheel angle the play model expects (command units)
+                extra.update(steer_wheel=self.play.wheel)
         if self.box is not None:                    # 21 Dec: lowers the speed only; steering untouched
             vcap, binfo = self.box.cap(k, v, now)
             binfo['box_speed'] = p.box_speed
@@ -1150,6 +1198,51 @@ def self_test_23dec_gain(wheelbase):
               both['xte_rms'], both['xte_max'], sides['xte_rms'], sides['xte_max']))
 
 
+def self_test_26dec_play(wheelbase):
+    """26 Dec mpc_play_rad: the inverse puts the wheels on the wanted angle; the defaults send exactly the commands of
+    explicit zeros; on a car with the steering fitted to run 20261226_140456 (delay 0.107 s, lag 0.055 s, play 0.051 rad,
+    gain 1.04) the compensated MPC has a lower XTE RMS and max than the settings of that run, also when the real play is
+    0.03 / 0.07 rad."""
+    from steer_nn import PhysPlant
+    for bad in (dict(mpc_play_rad=-0.01), dict(mpc_play_rad=0.1), dict(mpc_play_deadband_rad=0.05), dict(mpc_q_e=0.0),
+                dict(mpc_cg_front_m=0.3)):
+        try:
+            validate(bad)
+            raise AssertionError('%r accepted' % bad)
+        except ValueError:
+            pass
+    inv, pos = PlayInverse(0.05, 0.004, -0.315, 0.349), 0.0
+    for i in range(200):                                    # the wheels of a car with 0.05 rad play follow the wish
+        want = 0.15 * math.sin(0.13 * i)
+        cmd, wheel = inv(want)
+        pos = min(max(pos, cmd - 0.025), cmd + 0.025)
+        assert abs(pos - want) <= 0.004 + 1e-9 and abs(pos - wheel) < 1e-9, (i, want, pos, wheel)
+    assert inv(1.0)[0] == 0.349 and inv(-1.0)[0] == -0.315   # never past the car's lock
+    path = load_path(HERE / 'testdata/path_20261222_ga.csv')
+    q0 = dict(controller='mpc', speed_mps=3.0, accel_mps2=1.5, speed_profile=True, v_max_mps=3.0, a_lat_mps2=2.0,
+              a_accel_mps2=1.5, lookahead_gain_s=0.8, lookahead_max_m=2.2, max_xte_m=0.6, max_heading_err_deg=45.0)
+    old = dict(mpc_steer_gain=1.055, mpc_steer_gain_right=1.24)
+    new = dict(mpc_steer_gain=1.04, mpc_steer_gain_right=1.04, mpc_play_rad=0.05, mpc_delay_s=0.05, mpc_tau_s=0.06)
+
+    def run(kw, play, laps=2.0):
+        q = dict(q0, **kw)
+        o, _ = simulate(path, q, wheelbase, laps=laps, noise=(0.015, 0.3, 0.3), seed=0,
+                        plant=PhysPlant(0.107, 0.055, 1.04, play_rad=play, grip_mps2=3.8, wheelbase=wheelbase))
+        m = metrics(o, dict(DEFAULTS, **q), settle_m=0.3 * path['length'])
+        assert o['s'][-1] >= (laps - 0.01) * path['length'], (kw, play, m)
+        return o, m
+
+    a, b = run({}, 0.051, 1.0)[0], run(dict(mpc_play_rad=0.0, mpc_q_e=10.0), 0.051, 1.0)[0]
+    assert np.array_equal(a['cmd_steer'], b['cmd_steer'])
+    out = []
+    for play in (0.03, 0.051, 0.07):
+        m0, m1 = run(old, play)[1], run(new, play)[1]
+        assert m1['xte_rms'] < m0['xte_rms'] and m1['xte_max'] < m0['xte_max'], (play, m0, m1)
+        out.append('%.3f rad %.3f / %.3f -> %.3f / %.3f' % (play, m0['xte_rms'], m0['xte_max'], m1['xte_rms'], m1['xte_max']))
+    print('PASS 26 Dec mpc_play_rad (default 0 = the MPC as before; the wheels follow within the dead band; 22 Dec GA line, '
+          '3 m/s, XTE RMS / max m, run settings of 20261226_140456 -> with play compensation, car play %s)' % '; '.join(out))
+
+
 def self_test_23dec_fuzzy(wheelbase):
     """23 Dec fuzzy_speed (AI project): off (default) builds no supervisor; shadow computes it and puts it in the status
     but sends exactly what off sends; on, on the 22 Dec GA line with GA-5's settings, mpc_steer_gain 1.15, base a_lat
@@ -1292,6 +1385,7 @@ def self_test():
     self_test_20dec_mpc(wheelbase)
     self_test_21dec_box(wheelbase)
     self_test_23dec_gain(wheelbase)
+    self_test_26dec_play(wheelbase)
     self_test_23dec_fuzzy(wheelbase)
     self_test_24dec_ann(wheelbase)
     # parameters
@@ -1581,7 +1675,8 @@ def main_node():
                     'from %s (max %.3f rad), steering gain left %.3f / right %.3f; status: steer_pp, steer_mpc, mpc_offset_rad.' % (
                         'MPC' if p.controller == 'mpc' else 'PP, MPC IN SHADOW (computed, not sent)',
                         MPC_CORE_SOURCE, p.mpc_delay_s, p.mpc_tau_s, p.mpc_horizon_s, p.yaw_rate_topic,
-                        p.mpc_offset_max_rad, p.mpc_steer_gain, p.mpc_steer_gain_right or p.mpc_steer_gain)))
+                        p.mpc_offset_max_rad, p.mpc_steer_gain, p.mpc_steer_gain_right or p.mpc_steer_gain)
+                    + (' Steering play %.3f rad compensated.' % p.mpc_play_rad if p.mpc_play_rad > 0 else '')))
 
         def on_scan(self, msg):                     # 21 Dec: newest scan only; the work is done in tick()
             self.scan = msg
