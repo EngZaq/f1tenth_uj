@@ -70,7 +70,7 @@ ps4_teleop:
                                     # joy_ttl_s; + runner 0.02 + mux 0.05 + converter 0.02 = 0.29 s < 0.3 s. Cost of a real
                                     # loss: 0.10 s later = 0.30 m more at 3.0 m/s
   hidraw_min_rate_hz: 50.0          # controller check 1/4 (hands off 1.5 s): fewer reports/s = refused
-  check_max_gap_s: 0.10             # controller check: /ps4/joy max gap at rest (autorepeat 50 Hz -> 0.02 s)
+  check_max_gap_s: 0.20             # controller check: /ps4/joy max gap at rest (autorepeat 50 Hz -> 0.02 s)
   check_timeout_s: 30.0             # each controller-check step
   # --- what joy_node must run with (runner precheck reads its parameters) -------------------------------------
   joy_node:

@@ -1462,11 +1462,11 @@ for name, R in (('c05', 0.5), ('c10', 1.0)):
     local fp fo
     python3 "$fk/fake.py" "$fk/log" & fp=$!
     for _ in $(seq 1 50); do [ -e "$fk/log.up" ] && break; sleep 0.1; done
-    fo=$( pids_for() { case "$1" in auto*) kill -0 "$fp" 2>/dev/null && echo "$fp" ;; esac; }; SESSION_FINISH_S=10 finish_run ); wait "$fp" 2>/dev/null
+    fo=$( pids_for() { case "$1" in (auto*) kill -0 "$fp" 2>/dev/null && echo "$fp" ;; esac; }; SESSION_FINISH_S=10 finish_run ); wait "$fp" 2>/dev/null
     [[ "$fo" == *"run closed after"* ]] && [ "$(cat "$fk/log" 2>/dev/null)" = closed ] || { echo "FAIL 25 Dec finish_run: $fo"; f25=1; }
     python3 -c 'import signal, time, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], "w").close(); time.sleep(60)' "$fk/hung.up" & fp=$!
     for _ in $(seq 1 50); do [ -e "$fk/hung.up" ] && break; sleep 0.1; done
-    fo=$( pids_for() { case "$1" in auto*) echo "$fp" ;; esac; }; SESSION_FINISH_S=2 finish_run ); wait "$fp" 2>/dev/null
+    fo=$( pids_for() { case "$1" in (auto*) echo "$fp" ;; esac; }; SESSION_FINISH_S=2 finish_run ); wait "$fp" 2>/dev/null
     [[ "$fo" == *"did not close in 2 s: killed"* ]] && ! kill -0 "$fp" 2>/dev/null || { echo "FAIL 25 Dec finish_run on a hung run: $fo"; f25=1; }
     [ -z "$( pids_for() { :; }; finish_run )" ] || { echo "FAIL 25 Dec finish_run with no run"; f25=1; }
     [ $f25 = 0 ] && echo "PASS: session.sh 25 Dec: Jetson battery reminder from the uptime (75 min default, 0 = off); stop / clean ask an open run to close as q does and wait for it before Ctrl-C / pkill (nothing printed when no run is open)."

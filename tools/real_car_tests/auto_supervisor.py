@@ -62,8 +62,9 @@ program dying = the mux stops after 0.2 s (AUTO_HOLD_TTL).
 only, never KILL / link / EKF / other latches) with drive still on, state RESUME_WAIT: hold off; once the car has
 stood AUTO_RESUME_MIN_S and the line ahead (/pure_pursuit/plan, the brake-table length at the run's speed and brake
 current, the mux's own swept_path_guard + auto_path_gate) is clear for AUTO_RESUME_CLEAR_S, AUTO is requested again
-(event AUTO_RESUME) and the car drives on. No plan (behavior driver) = never clear = it waits. R1 (toggle: a press;
-hold: release) cancels; circle / key = KILL.
+(event AUTO_RESUME) and the car drives on. No plan = never clear = it waits. R1 (toggle: a press; hold: release)
+cancels; circle / key = KILL. 26 Dec: the behaviour driver publishes its own path (around a box) on that topic too, only
+while the car stands outside AUTO; no way past the box = no path = it waits.
   python3 auto_supervisor.py [--out-root DIR] [--note TEXT] [--driver reactive|pure_pursuit|behavior]
                              [--arm-scan-check-m M] [--arm-scan-check-deg DEG] [--r1-mode toggle|hold]
                              [--auto-resume 0|1]
@@ -101,6 +102,7 @@ AUTO_RESUME_LATCH = 'LATCH_STOP_FRONT_SCAN_NOT_CLEAR'   # 23 Dec: the only stop 
 AUTO_RESUME_MIN_S = 2.5              # 23 Dec: standing time first (the converter's brake hold is 2.0 s)
 AUTO_RESUME_CLEAR_S = 1.0            # 23 Dec: the line ahead clear this long, continuously
 AUTO_RESUME_SCAN_TTL_S = 0.3
+AUTO_RESUME_PLAN_AGE_BEHAVIOR_S = 0.40   # 26 Dec: planner ticks take up to 0.17 s; the car stands, so the plan does not move
 # 23 Dec automatic start (--start-locate PATH_CSV): one scan searched along the whole race line. Tuned / checked on
 # 1,395 scans of the 22 Dec GA runs (AMCL pose of the same scan stamp as the reference): in the bends every
 # accepted scan within 0.30 m of AMCL (7 above 0.20 m, AMCL's own noise at 3 m/s: there the search fits the map
@@ -404,7 +406,8 @@ class ResumeCheck:
     of the run's speed (the car stands, so the plan is not shifted), then the mux's own AUTO verdict (auto_path_gate,
     low visibility on as session.sh runs the mux). update() -> (clear for clear_s continuously, detail dict)."""
 
-    def __init__(self, table, current_a, speed, clear_s=AUTO_RESUME_CLEAR_S):
+    def __init__(self, table, current_a, speed, clear_s=AUTO_RESUME_CLEAR_S, plan_age_s=ppg.PLAN_MAX_AGE_S):
+        self.plan_age_s = float(plan_age_s)
         self.table, self.current, self.speed, self.clear_s = table, float(current_a), float(speed), float(clear_s)
         self.length = ppg.brake_table_length(table, self.current, self.speed, self.speed)['length_m']
         self.since = None
@@ -418,7 +421,7 @@ class ResumeCheck:
         px, py, frame = plan
         if frame != 'base_link' or len(px) < 2:
             return dict(ok=False, why='PLAN_BAD')
-        if not (-0.05 <= plan_age <= ppg.PLAN_MAX_AGE_S) or arrival_age > ppg.PLAN_MAX_AGE_S:
+        if not (-0.05 <= plan_age <= self.plan_age_s) or arrival_age > self.plan_age_s:
             return dict(ok=False, why='PLAN_STALE(%.3f s)' % max(plan_age, arrival_age))
         qx, qy = ppg.plan_to_current(px, py, max(0.0, plan_age), 0.0, 0.0)
         traj = ppg.plan_trajectory(qx, qy, self.length)
@@ -2132,13 +2135,14 @@ def main_run(args):
         rcheck = None                                   # 23 Dec auto-resume
         if args.auto_resume:
             rcheck = ResumeCheck(ppg.load_brake_table(str(Path(vp.REPO) / 'config' / 'real_car' / 'brake_table.yaml')),
-                                 brake_a, float(drv['speed_param']))
+                                 brake_a, float(drv['speed_param']),
+                                 plan_age_s=AUTO_RESUME_PLAN_AGE_BEHAVIOR_S if args.driver == 'behavior' else ppg.PLAN_MAX_AGE_S)
         rt.say('R1: %s | auto-resume: %s' % (
             'TOGGLE (press = drive, press again = brake)' if args.r1_mode == 'toggle' else 'HOLD (deadman)',
             ('ON: after a guard stop the car drives on once the line ahead (/pure_pursuit/plan, %.2f m at %.2f m/s, '
              '%g A) is clear for %.1f s, after %.1f s standing; R1 = cancel%s' % (
                  rcheck.length, rcheck.speed, rcheck.current, AUTO_RESUME_CLEAR_S, AUTO_RESUME_MIN_S,
-                 '' if args.driver == 'pure_pursuit' else ' (NO PLAN with driver %s: it will wait)' % args.driver))
+                 '' if args.driver in ('pure_pursuit', 'behavior') else ' (NO PLAN with driver %s: it will wait)' % args.driver))
             if rcheck else 'off'))
         info['r1_mode'] = args.r1_mode
         info['auto_resume'] = dict(on=bool(rcheck), latch=AUTO_RESUME_LATCH, min_s=AUTO_RESUME_MIN_S,
