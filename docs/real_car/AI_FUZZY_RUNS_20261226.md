@@ -1,10 +1,13 @@
 # 26 Dec: AI project on the car, 3 short runs
 
+**27 Dec: do not use the commands below.** The steering play correction (`mpc_play_rad`) did not help on the car (run
+20261226_144237 against 140456: larger maximum error and larger steering jumps). Keep `mpc_play_rad` at 0.
+
 ## Update 14:30: new MPC settings, use these commands
 
 Run 20261226_140456 (MPC 3.0, gains 1.055 / 1.24): XTE RMS 0.069 m in laps 2-3, max 0.162 m, one guard stop. The steering has
 0.051 rad of free play the MPC did not know, and the MPC assumed too much delay for it: the car weaves on the straights (the
-guard stopped it in such a swing: XTE +0.11 to -0.10 m within 0.5 s). New, opt-in: `mpc_play_rad` 0.05, gains 1.04 / 1.39,
+guard stopped it in such a swing: XTE +0.110 to -0.046 m in 0.43 s). New, opt-in: `mpc_play_rad` 0.05, gains 1.04 / 1.39,
 `mpc_delay_s` 0.05, `mpc_tau_s` 0.06, `mpc_cg_front_m` 0.122 (measured). Branch `zaid/mpc-play-20261226`.
 Simulator (today's line and fitted car, 6 seeds): XTE RMS 0.050 -> 0.022 m, max 0.131 -> 0.056 m, lap 16.44 -> 16.50 s.
 

@@ -119,7 +119,9 @@ DEFAULTS = dict(
 #   radians of command. Fitted on run 20261226_140456 (MPC 3.0, gyro yaw rate, 54 s): delay 0.107 s, lag 0.055 s, play
 #   0.051 rad, gain left 1.04 / right 1.39; without play in the model the fit is 30 % worse (yaw rate RMSE 0.128 ->
 #   0.167 rad/s). The 20-23 Dec runs gave 0.055. The MPC without it crosses the play again and again: the car weaves on
-#   the straights (at the guard stop of that run: +0.11 to -0.10 m within 0.5 s at 3 m/s, steering 0.10 to 0.01 rad).
+#   the straights (at the guard stop of that run: +0.110 to -0.046 m in 0.43 s at 3 m/s).
+#   27 Dec, car result: it did NOT help (run 20261226_144237 against 140456: larger maximum error, larger steering
+#   jumps). Leave mpc_play_rad at 0.
 #   With it the command goes play / 2 past the wanted angle on the side the wheels must move to (class PlayInverse), and
 #   the MPC is told the angle the wheels have. A change below mpc_play_deadband_rad keeps the last command. Use it with
 #   mpc_steer_gain 1.04, mpc_steer_gain_right 1.39, mpc_delay_s 0.05, mpc_tau_s 0.06 (the play was hidden in the old
@@ -269,11 +271,14 @@ def load_path(fn):
     rows = []
     with open(fn) as f:
         for r in csv.DictReader(f):
-            rows.append([float(r['x']), float(r['y']), float(r['yaw']), float(r['s']), float(r['curvature'])])
+            rows.append([float(r['x']), float(r['y']), float(r['yaw']), float(r['s']), float(r['curvature']),
+                         float(r.get('xte_expected_m') or 0.0)])
     a = np.array(rows)
     if len(a) < 10:
         raise ValueError('%s: %d points (need >= 10)' % (fn, len(a)))
-    return make_path(a[:, 0], a[:, 1], a[:, 2], a[:, 4])
+    p = make_path(a[:, 0], a[:, 1], a[:, 2], a[:, 4])
+    p['xte_expected'] = a[:, 5]     # 27 Dec: 0 without the column (every line before today)
+    return p
 
 
 def make_path(x, y, yaw=None, kappa=None, closed=True):
@@ -582,7 +587,10 @@ class Tracker:
         if self.fuzzy is not None:                  # 23 Dec (AI project): fuzzy speed supervisor (fuzzy_speed.py)
             if active and reason is None:
                 a_dem = self.demand_ahead(k, max(0.5, v * FUZZY_LOOKAHEAD_S))
-                scale = self.fuzzy.update(a_dem, abs(xte), std_xy if std_xy is not None else 0.0, now)
+                # 27 Dec: a line corrected from the car's own laps is moved on purpose; its usual, wanted offset is not an
+                # error (column xte_expected_m of the path CSV; 0 = as before)
+                e_fz = xte - (float(P['xte_expected'][k]) if 'xte_expected' in P else 0.0)
+                scale = self.fuzzy.update(a_dem, abs(e_fz), std_xy if std_xy is not None else 0.0, now)
             else:
                 a_dem, scale = None, self.fuzzy.reset()
             fz = dict(fuzzy_speed=p.fuzzy_speed, fuzzy_scale=round(scale, 3), fuzzy_raw=round(self.fuzzy.raw, 3),
